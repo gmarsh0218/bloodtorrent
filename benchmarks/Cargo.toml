@@ -1,0 +1,10 @@
+[package]
+name = "rqbit-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+librqbit-core = "=9.1.0"
+librqbit-sha1-wrapper = "=9.1.0"
+librqbit-bencode = "=9.1.0"

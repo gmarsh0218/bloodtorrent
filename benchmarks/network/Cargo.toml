@@ -1,0 +1,9 @@
+[package]
+name = "rqbit-download"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -155,3 +155,17 @@ test "update recomputes 1s rates and allocates global limits on Tick1s" {
     assert s.torrents[2].allocated_down == 4000
     assert fx.push_orders.len() == 3
 }
+
+test "a torrent's first orders already carry its share of the limit" {
+    let s = AppState { global_max_down: 6000 }
+    let paused = dummy_torrent(1, "Paused")
+    paused.paused = true
+    let high = dummy_torrent(3, "High")
+    high.priority = Priority.High
+    s.torrents.push(paused)
+    s.torrents.push(dummy_torrent(2, "Norm"))
+    s.torrents.push(high)
+    s.share_limits()
+    assert s.orders_for(1).paused
+    assert s.orders_for(2).max_down == 2000 && s.orders_for(3).max_down == 4000
+}

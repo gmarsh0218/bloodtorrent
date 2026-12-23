@@ -1,0 +1,57 @@
+/// In-memory benchmark worker driven by benchmarks/run.py.
+namespace btbench
+
+priv fn checksum(digest: [u8; 20]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..20 { sum += (i + 1) * digest[i].to_u64() }
+    sum
+}
+
+priv fn encode(doc: bt.bencode.Doc, data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    bt.bencode.encode_into(doc, data, mut out)
+    out
+}
+
+priv fn measure(data: [u8], mode: str, count: u64) -> (u64, u64)
+    needs { std.sys.Clock } fails { bt.metainfo.MetaError, bt.bencode.DecodeError } {
+    let sum: u64 = 0
+    if mode == "encode" || mode == "decode" {
+        let doc = bt.bencode.decode(data, bt.bencode.DecodeLimits {})?
+        if !(std.bytes.cmp(encode(doc, data).view_of(), data) is .Equal) { return (0, 0) }
+        let start = std.sys.Clock.now()
+        if mode == "encode" {
+            for _ in 0..count { sum += encode(doc, data).len() }
+        } else {
+            for _ in 0..count {
+                let parsed = bt.bencode.decode(data, bt.bencode.DecodeLimits {})?
+                sum += parsed.raw(data, 0).len()
+            }
+        }
+        return (std.sys.Clock.now() - start, sum)
+    }
+    let hash = mode == "hash"
+    let start = std.sys.Clock.now()
+    for _ in 0..count {
+        if hash {
+            sum += checksum(std.crypto.sha1(data))
+        } else {
+            let meta = bt.metainfo.parse(data)?
+            sum += checksum(meta.info_hash) + meta.files.len() + meta.pieces.len()
+        }
+    }
+    (std.sys.Clock.now() - start, sum)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() != 3 { return 1 }
+        let data = std.sys.Fs.read(args[1]) ?? { return 1 }
+        let count = std.num.parse_u64(args[2]) ?? { return 1 }
+        let _ = measure(data, args[0], 1) ?? { return 1 }
+        let (elapsed, sum) = measure(data, args[0], count) ?? { return 1 }
+        std.sys.Stdio.write_out("$elapsed $sum\n") ?? { return 1 }
+        0
+    }
+}

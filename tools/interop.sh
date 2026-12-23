@@ -68,13 +68,18 @@ head -c 12345 /dev/urandom > "$work/seed/data/sub/small.bin"
 : > "$work/seed/data/sub/empty"
 printf x > "$work/seed/data/z"
 
-# A libtorrent peer: what to add, and optionally whom to call.
+# A libtorrent peer: what to add, and optionally whom to call. One that calls nobody has the data already,
+# and must be ready before bt dials it, since bt waits 30 seconds or more before trying a peer again.
 start_peer() { # dir address source [peer]
+    # Or the last peer's "done" could be taken for this one's.
+    rm -f "$work/peer.log"
     python3 tools/peer.py run "$1" "$2" "$3" ${4:+"$4"} > "$work/peer.log" 2>&1 &
     pids+=($!)
+    if [ $# -lt 4 ]; then wait_done; fi
 }
+wait_done() { for _ in $(seq 400); do grep -qs "^done" "$work/peer.log" && break; sleep 0.1; done; }
 wait_for_peer() {
-    for _ in $(seq 400); do grep -q "^done" "$work/peer.log" && break; sleep 0.1; done
+    wait_done
     diff -r "$work/seed/data" "$work/tm/data"
 }
 wait_seeding() { for _ in $(seq 100); do grep -q seeding "$work/bt.log" && break; sleep 0.1; done; }

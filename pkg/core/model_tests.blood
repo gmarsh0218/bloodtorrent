@@ -48,6 +48,8 @@ priv fn replay(m: Swarm, move turns: Vec<Turn>) -> History {
     for peer in 1u64..3 {
         t.step(T0, Event.Joined { peer, fast: peer == 2 && m.fast }, mut out)
         t.peers[peer - 1].pipeline = 1
+        // With slow answers below, this keeps the pipeline from growing.
+        t.peers[peer - 1].quickest_ns = 0
         t.step(T0, Event.Interested { peer }, mut out)
         t.step(T0, Event.Bitfield { peer, bits: [224u8] }, mut out)
         t.step(T0, Event.Unchoked { peer }, mut out)
@@ -61,6 +63,7 @@ priv fn replay(m: Swarm, move turns: Vec<Turn>) -> History {
             .Honest | .Other => {
                 let peer = if turn == Turn.Honest { 1u64 } else { 2u64 }
                 let req = t.peers[peer - 1].in_flight[0].req
+                now += PROMPT
                 t.step(now, Event.Block { peer, req }, mut out)
                 if !observe(t, out) { s.broken = true }
                 if out.contains(Action.VerifyPiece { piece: req.piece.to_u64() }) {

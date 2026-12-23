@@ -21,10 +21,16 @@ const KEEP_ALIVE: u64 = 100 * SECOND
 /// Transmission 4.0 leaves bytes that arrive together with our handshake unread until more come,
 /// so a bitfield can sit there unseen. One early keep-alive, sent in its own packet, gets it read.
 const NUDGE_AFTER: u64 = SECOND / 2
-const MAX_DIALING: u64 = 20
+const MAX_DIALING: u64 = 64
+/// Dials one turn may see fail outright, so a list of bad addresses cannot hold up the peers we have.
+const MAX_FAILED_DIALS: u64 = 16
 const MAX_CANDIDATES: u64 = 2000
 /// Bytes read from one peer before the others get a turn.
 const READ_BUDGET: u64 = 262144
+/// Most read at once into a connection's own buffer before its messages can go through `scratch`.
+const GREETING_READ: u64 = 4096
+/// Most bytes of piece buffers kept for reuse.
+const SPARE_BYTES: u64 = 8388608
 /// A peer's unsent bytes above which no more of its blocks are read from disk.
 const TX_HIGH: u64 = 262144
 const MAX_QUEUED_UPLOADS: u64 = 1000
@@ -82,6 +88,7 @@ struct Conn {
     last_rx_ns: u64,
     last_tx_ns: u64,
     nudged: bool,
+    /// The start of a message whose rest has not arrived.
     rx: std.bytes.Bytes,
     tx: std.bytes.Bytes,
     sent: u64 = 0,
@@ -138,6 +145,10 @@ pub struct Status {
     /// Missing bytes in the files that are wanted.
     pub wanted_left: u64 = 0,
     pub paused: bool = false,
+    /// Block bytes that arrived but were already here or no longer wanted.
+    pub duplicate: u64 = 0,
+    /// Block bytes asked for and then cancelled.
+    pub cancelled: u64 = 0,
 }
 
 /// `close` it when done: it owns the listener and every peer socket.
@@ -193,8 +204,15 @@ pub linear struct Engine {
     conns: Vec<Conn>,
     next_id: u64,
     candidates: Vec<Candidate>,
+    /// A slot or a candidate may have come free since the last dial.
+    dial_due: bool = false,
     banned_ids: Vec<[u8; 20]>,
     buffers: Vec<Buffer>,
+    /// Full-length piece buffers to use again. They still hold old data, which is safe because a piece is
+    /// only hashed once every block has been overwritten.
+    spare: Vec<Vec<u8>>,
+    /// Every socket is read into this one, so an idle peer costs no more than its unfinished message.
+    scratch: std.bytes.Bytes,
     actions: Vec<bt.core.Action>,
     /// Connections closed but not yet reported to `torrent`.
     left: Vec<u64>,
@@ -370,6 +388,8 @@ priv fn listen_only(info_hash: [u8; 20], move tiers: Vec<Vec<str>>, options: Opt
         candidates: [],
         banned_ids: [],
         buffers: [],
+        spare: [],
+        scratch: std.bytes.Bytes.new(),
         actions: [],
         left: [],
         reads_out: 0,
@@ -430,6 +450,8 @@ pub fn Engine.status(e: Engine) -> Status {
         total_length: e.total_length,
         wanted_left: e.torrent.wanted_left(),
         paused: e.orders.paused,
+        duplicate: e.torrent.duplicate_bytes(),
+        cancelled: e.torrent.cancelled_bytes(),
     }
 }
 
@@ -465,6 +487,7 @@ pub fn Engine.add_peer(mut e: Engine, addr: std.sys.SocketAddr, source: Source) 
     }
     if e.candidates.len() >= MAX_CANDIDATES { return }
     e.candidates.push(Candidate { addr, source, veiled: e.options.encryption is .Prefer | .Require })
+    e.dial_due = true
 }
 
 /// Strangers must not be able to point us at ourselves, or at addresses that are no single host.
@@ -510,7 +533,8 @@ pub fn Engine.turn(mut e: Engine, q: Queues, max_wait_ns: u64) needs { std.sys.N
     e.take_done(q)
     e.move_bytes(q)
     let ready = std.mem.take(mut e.ready)
-    let wait = e.longest_wait(std.sys.Clock.now(), max_wait_ns)
+    let now = std.sys.Clock.now()
+    let wait = if e.dial_due && e.may_dial() { 0 } else { e.longest_wait(now, max_wait_ns) }
     let _ = std.sys.Poll.wait_timers(mut e.poller, mut e.timers, mut ready, .Some(wait))?
     for ev in ready {
         if ev.token == LISTENER {
@@ -534,6 +558,7 @@ pub fn Engine.turn(mut e: Engine, q: Queues, max_wait_ns: u64) needs { std.sys.N
     e.ready = ready
     e.take_done(q)
     e.move_bytes(q)
+    e.dial_more(std.sys.Clock.now())
 }
 
 /// Reads and writes whatever the limits allow by now.
@@ -567,6 +592,7 @@ pub fn Engine.obey(mut e: Engine, q: Queues, orders: Orders) needs { std.sys.Net
             c.tries = 0
             c.next_try_ns = 0
         }
+        e.dial_due = true
         e.owes_stopped = false
         e.announce_event = bt.tracker.Event.Started
         e.announce_due_ns = 0
@@ -628,7 +654,8 @@ priv fn Engine.tick(mut e: Engine, q: Queues, now: u64) needs { std.sys.Net, std
         }
         return
     }
-    e.dial_more(now)
+    // Some candidate's retry may have come due.
+    e.dial_due = true
     if !e.announcing && now >= e.announce_due_ns {
         if e.announce_job(e.announce_event) is .Some(job) {
             e.announcing = true
@@ -639,13 +666,23 @@ priv fn Engine.tick(mut e: Engine, q: Queues, now: u64) needs { std.sys.Net, std
     }
 }
 
+priv fn Engine.may_dial(e: Engine) -> bool { !e.stopping && !e.orders.paused }
+
+/// Fills free connection slots, if anything has changed since the last time.
 priv fn Engine.dial_more(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !e.dial_due || !e.may_dial() { return }
+    e.dial_due = false
+    let failed: u64 = 0
     let dialing: u64 = 0
     for c in e.conns { if c.phase is .Connecting { dialing += 1 } }
     for i in 0..e.candidates.len() {
         if e.conns.len() >= e.options.max_peers || dialing >= MAX_DIALING { return }
         let c = e.candidates[i]
         if c.connected || c.banned || now < c.next_try_ns { continue }
+        if failed >= MAX_FAILED_DIALS {
+            e.dial_due = true
+            return
+        }
         e.candidates[i].tries += 1
         // Doubles from 30 seconds to 32 minutes.
         e.candidates[i].next_try_ns = now + (30 * SECOND << std.num.min(c.tries, 6).to_u32())
@@ -656,9 +693,9 @@ priv fn Engine.dial_more(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.P
         }
         let started = try std.sys.Net.connect_start(c.addr)
         match move started {
-            .Err(_) => {}
-            .Ok(std.os.TcpConnectStart.Connected { fd }) => { if e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Greeting, now) { dialing += 1 } }
-            .Ok(std.os.TcpConnectStart.InProgress { fd }) => { if e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Connecting, now) { dialing += 1 } }
+            .Err(_) => failed += 1,
+            .Ok(std.os.TcpConnectStart.Connected { fd }) => { if !e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Greeting, now) { failed += 1 } }
+            .Ok(std.os.TcpConnectStart.InProgress { fd }) => { if e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Connecting, now) { dialing += 1 } else { failed += 1 } }
         }
     }
 }
@@ -730,6 +767,7 @@ fn Engine.drop_conn(mut e: Engine, id: u64, ban: bool) needs { std.sys.Net, std.
     if ban && e.banned_ids.len() < MAX_CANDIDATES { e.banned_ids.push(e.conns[last].peer_id) }
     if e.conns[last].phase is .Open { e.left.push(id) }
     e.conns.truncate(last)
+    e.dial_due = true
     if fd == NO_FD {
         if e.utp_index(id) is .Some(k) {
             e.utps[k].conn.close()
@@ -764,6 +802,7 @@ priv fn Engine.on_ready(mut e: Engine, q: Queues, ev: std.sys.PollEvent) needs {
         if !fd_connected(e.conns[i].fd) { return e.drop_conn(id, false) }
         e.conns[i].phase = Phase.Greeting
         e.conns[i].since_ns = std.sys.Clock.now()
+        e.dial_due = true
         if !e.watch(i, true, false) { e.drop_conn(id, false) }
         return
     }
@@ -788,8 +827,12 @@ fn Engine.read_from(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.
         }
         // Under a limit, small helpings let every peer have some.
         let helping = std.num.min(budget, if e.down.rate == 0 { budget } else { std.num.min(allowed, bt.wire.BLOCK_LEN) })
+        // Past the greeting, new messages go through `scratch`; only one already begun is finished in `rx`.
+        let settled = e.conns[i].veil is .Settled && e.conns[i].phase is .Open
+        let shared = settled && e.conns[i].rx.is_empty()
+        if !shared { helping = std.num.min(helping, if settled { e.conns[i].missing() } else { GREETING_READ }) }
         let before = e.conns[i].rx.len()
-        match e.pull(i, helping) {
+        match (if shared { e.pull_shared(i, helping) } else { e.pull(i, helping) }) {
             .Blocked => { return }
             .Closed => { return e.drop_conn(id, false) }
             .Moved { bytes } => {
@@ -799,11 +842,25 @@ fn Engine.read_from(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.
                 e.conns[i].last_rx_ns = std.sys.Clock.now()
             }
         }
-        if !e.unveil(i, before) { return e.drop_conn(id, false) }
+        let clear = if shared { e.unveil_shared(i) } else { e.unveil(i, before) }
+        if !clear {
+            e.scratch.clear()
+            return e.drop_conn(id, false)
+        }
         if !(e.conns[i].veil is .Settled) { continue }
         if e.conns[i].phase is .Greeting && !e.greet(q, i) { return }
         e.read_messages(q, id)
     }
+}
+
+/// How much to read to finish the message `rx` has the start of.
+priv fn Conn.missing(c: Conn) -> u64 {
+    let have = c.rx.len()
+    if have < 4 { return 4 - have }
+    let head = c.rx.view_range(0, 4)
+    let len = (head[0].to_u64() << 24) | (head[1].to_u64() << 16) | (head[2].to_u64() << 8) | head[3].to_u64()
+    // `read_messages` has already refused a length over the limit and taken out whole messages.
+    4 + len - have
 }
 
 /// Handles the peer's handshake. False means there is nothing more to read yet, or no peer.
@@ -855,27 +912,36 @@ priv fn Engine.greet(mut e: Engine, q: Queues, i: u64) -> bool needs { std.sys.N
     e.find(id).is_some()
 }
 
-/// Handles every complete message in the peer's buffer.
+/// Handles every complete message just read, and keeps the start of an incomplete one.
 fn Engine.read_messages(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some(start) = e.find(id) else { return }
-    // Taken out so message bodies can be read while the engine changes.
-    let rx = std.mem.take(mut e.conns[start].rx)
+    // At most one of the two holds anything. It is taken out so message bodies can be read while the
+    // engine changes.
+    let shared = e.conns[start].rx.is_empty()
+    let rx = if shared { std.mem.take(mut e.scratch) } else { std.mem.take(mut e.conns[start].rx) }
     let bitfield_len = (e.piece_count() + 7) / 8
     let max_len = if e.fetch.is_some() { MAX_EARLY_FRAME } else { std.num.max(bitfield_len, bt.wire.MAX_BLOCK_LEN + 8) + 1 }
     let at: u64 = 0
     loop {
         let rest = rx.view_range(at, rx.len())
         match (try bt.wire.decode(rest, max_len)) {
-            .Err(_) => { return e.drop_and_report(q, id) }
+            .Err(_) => {
+                e.drop_and_report(q, id)
+                break
+            }
             .Ok(bt.wire.Decoded.NeedMore) => { break }
             .Ok(bt.wire.Decoded.Frame { msg, consumed }) => {
                 e.on_message(q, id, msg, rest[..consumed])
                 at += consumed
             }
         }
-        if e.find(id).is_none() { return }
+        if e.find(id).is_none() { break }
     }
-    if e.find(id) is .Some(i) {
+    if shared {
+        if e.find(id) is .Some(i) { e.conns[i].rx.push_bytes(rx.view_range(at, rx.len())) }
+        rx.clear()
+        e.scratch = rx
+    } else if e.find(id) is .Some(i) {
         rx.consume(at)
         e.conns[i].rx = rx
     }
@@ -986,7 +1052,7 @@ priv fn Engine.perform(mut e: Engine, q: Queues, action: bt.core.Action, body: [
         .SendReject { peer, req } => { if e.find(peer) is .Some(i) { bt.wire.push_reject(mut e.conns[i].tx, req) } }
         .KeepBlock { req } => e.keep_block(req, body),
         .VerifyPiece { piece } => { if e.take_buffer(piece) is .Some(data) { let _ = q.jobs.send(Job.Commit { piece, data }) } }
-        .DropPiece { piece } => { let _ = e.take_buffer(piece) }
+        .DropPiece { piece } => { if e.take_buffer(piece) is .Some(data) { e.recycle(data) } }
         .Upload { peer, req } => {
             if e.find(peer) is .Some(i) {
                 if e.conns[i].uploads.len() >= MAX_QUEUED_UPLOADS { return e.drop_conn(peer, false) }
@@ -1031,15 +1097,21 @@ priv fn Engine.perform(mut e: Engine, q: Queues, action: bt.core.Action, body: [
     }
 }
 
-priv fn Engine.keep_block(mut e: Engine, req: bt.wire.BlockReq, body: [u8]) {
+fn Engine.keep_block(mut e: Engine, req: bt.wire.BlockReq, body: [u8]) {
     let piece = req.piece.to_u64()
     let at = for i in 0..e.buffers.len() { if e.buffers[i].piece == piece { break i } } else { e.buffers.len() }
     if at == e.buffers.len() {
         let size = e.piece_size(piece)
-        e.buffers.push(Buffer { piece, data: std.bytes.Bytes.zeroed(size).into_vec() })
+        let spare: Option<Vec<u8>> = if size == e.piece_length { (try e.spare.pop()).ok() } else { .None }
+        e.buffers.push(Buffer { piece, data: spare ?? std.bytes.Bytes.zeroed(size).into_vec() })
     }
     let begin = req.begin.to_u64()
     e.buffers[at].data.copy_from_slice(begin, body, 0, body.len())
+}
+
+/// Keeps a piece buffer nobody else is using for the next piece, within [[bt.engine.SPARE_BYTES]].
+fn Engine.recycle(mut e: Engine, move data: Vec<u8>) {
+    if data.len() == e.piece_length && (e.spare.len() + 1) * e.piece_length <= SPARE_BYTES { e.spare.push(data) }
 }
 
 priv fn Engine.take_buffer(mut e: Engine, piece: u64) -> Option<Vec<u8>> {
@@ -1065,7 +1137,10 @@ fn Engine.take_done(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll,
     while q.mappings.try_recv() is .Ok(status) { e.on_mapping(status) }
     while q.done.try_recv() is .Ok(done) {
         match move done {
-            .Committed { piece, ok } => e.apply(q, bt.core.Event.Verified { piece, ok }, []),
+            .Committed { piece, ok, data } => {
+                e.recycle(data)
+                e.apply(q, bt.core.Event.Verified { piece, ok }, [])
+            }
             .DiskFailed { detail } => { e.failure = .Some(detail) }
             .Read { peer, reqs, data } => {
                 e.reads_out -= reqs.len()
