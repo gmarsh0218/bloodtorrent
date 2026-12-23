@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Blood
         run: |
           archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
@@ -27,6 +27,7 @@ jobs:
           mkdir blood
           tar -xzf "$archive" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood lint
       - run: blood test

@@ -13,6 +13,7 @@ v1 `.torrent` files over TCP with HTTP trackers. Magnet links, DHT and UDP track
 Needs Blood v0.0.19 and Clang 16 or newer.
 
 ```sh
+blood pkg fetch
 blood build bt.main -o target/bt
 target/bt -o downloads some.torrent   # downloads, then seeds until Ctrl-C
 target/bt --help
