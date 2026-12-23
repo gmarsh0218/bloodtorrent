@@ -7,6 +7,8 @@ namespace bt.core
 enum PieceState { Missing, Active, Verifying, Have }
 
 const NO_PEER: u64 = std.u64.MAX
+const BACKLOG: u64 = 33554432
+const NO_SLOT: u32 = std.u32.MAX
 
 /// A piece being downloaded or verified. `from[b]` is the peer whose data was kept for block `b`, or `NO_PEER`;
 /// `asked[b]` counts the peers with an open request for it.
@@ -36,6 +38,8 @@ struct Picker {
     limit: u64,
     availability: Vec<u32>,
     active: Vec<Partial>,
+    /// Where each piece is in `active`, or `NO_SLOT`.
+    slots: Vec<u32>,
     missing: u64,
     have: u64,
     /// Bytes not verified yet, and those of them selected for download.
@@ -60,6 +64,7 @@ fn Picker.new(config: Config, have: [bool]) -> Picker {
         have: count,
         state,
         active: [],
+        slots: [NO_SLOT for _ in 0..have.len()],
         candidates: [],
         best: .None,
         spare: [],
@@ -102,25 +107,33 @@ fn Picker.block(p: Picker, piece: u64, block: u64) -> bt.wire.BlockReq {
     bt.wire.BlockReq { piece: piece.to_u32(), begin: begin.to_u32(), len: len.to_u32() }
 }
 
-/// Whether pieces waiting to be hashed and written take up half the memory bound.
-fn Picker.is_backed_up(p: Picker) -> bool { p.verifying > 0 && p.verifying >= p.limit / 2 }
+/// How much may wait to be hashed and written before requests stop: enough to keep the disk busy.
+priv fn Picker.backlog(p: Picker) -> u64 { std.num.min(p.limit / 2, std.num.max(BACKLOG, 4 * std.num.min(p.piece_length, p.limit / 8))) }
+
+/// Whether the disk has fallen behind.
+fn Picker.is_backed_up(p: Picker) -> bool { p.verifying > 0 && p.verifying >= p.backlog() / 2 }
+
+/// Whether it is so far behind that more data should not be asked for.
+fn Picker.is_swamped(p: Picker) -> bool { p.verifying > 0 && p.verifying >= p.backlog() }
 
 fn Picker.find_active(p: Picker, piece: u64) -> Option<u64> {
-    for i in 0..p.active.len() {
-        if p.active[i].piece == piece { return .Some(i) }
-    }
-    .None
+    if piece >= p.slots.len() || p.slots[piece] == NO_SLOT { .None } else { .Some(p.slots[piece].to_u64()) }
 }
 
-/// Chooses a block to request from a peer that has the pieces in `has` and already has `mine`
-/// outstanding, and counts it as asked for. `rng` breaks ties.
-fn Picker.pick(mut p: Picker, has: [bool], mine: [InFlight], mut rng: Rng, mut dropped: Vec<u64>) -> Option<bt.wire.BlockReq> {
+/// Takes entry `i` out of `active` for reuse; the last one takes its place.
+priv fn Picker.close(mut p: Picker, i: u64) {
+    p.slots[p.active[i].piece] = NO_SLOT
+    if (try p.active.swap_remove(i)) is .Ok(a) { p.spare.push(move a) }
+    if i < p.active.len() { p.slots[p.active[i].piece] = i.to_u32() }
+}
+
+/// Chooses a block nobody was asked for, to request from a peer that has the pieces in `has`, and counts it
+/// as asked for. `rng` breaks ties.
+fn Picker.pick(mut p: Picker, has: [bool], mut rng: Rng, mut dropped: Vec<u64>) -> Option<bt.wire.BlockReq> {
     let partial: Option<u64> = .None
     let level: u8 = 0
-    let idle = false
     for i in 0..p.active.len() {
         if p.active[i].idle == 0 { continue }
-        idle = true
         let piece = p.active[i].piece
         if has[piece] && p.levels[piece] > level {
             partial = .Some(i)
@@ -138,30 +151,25 @@ fn Picker.pick(mut p: Picker, has: [bool], mine: [InFlight], mut rng: Rng, mut d
             }
         }
     }
-    if partial is .Some(i) { return p.take_idle(i) }
-    if idle || !p.candidates.is_empty() { return .None }
-    p.pick_duplicate(has, mine)
+    if partial is .Some(i) { p.take_idle(i) } else { .None }
 }
 
-/// Endgame: every missing block is already asked for, so ask this peer for the least-asked one too.
-fn Picker.pick_duplicate(mut p: Picker, has: [bool], mine: [InFlight]) -> Option<bt.wire.BlockReq> {
-    let best: Option<(u64, u64)> = .None
-    let best_asked: u32 = std.u32.MAX
-    for i in 0..p.active.len() {
-        let piece = p.active[i].piece
-        if !has[piece] { continue }
-        for b in 0..p.active[i].from.len() {
-            let asked = p.active[i].asked[b]
-            if p.active[i].from[b] != NO_PEER || asked >= best_asked { continue }
-            if find_request(mine, p.block(piece, b)).is_none() {
-                best = .Some((i, b))
-                best_asked = asked
-            }
-        }
-    }
-    let .Some((i, b)) = best else { return .None }
-    p.active[i].asked[b] += 1
-    .Some(p.block(p.active[i].piece, b))
+/// Whether every missing block has been asked for.
+fn Picker.is_endgame(p: Picker) -> bool {
+    if !p.candidates.is_empty() { return false }
+    for a in p.active { if a.idle > 0 { return false } }
+    true
+}
+
+/// How many peers were asked for the block.
+fn Picker.asked_of(p: Picker, req: bt.wire.BlockReq) -> u32 {
+    let .Some(i) = p.find_active(req.piece.to_u64()) else { return 0 }
+    p.active[i].asked[req.begin.to_u64() / bt.wire.BLOCK_LEN]
+}
+
+/// Counts one more request for a block already asked for.
+fn Picker.ask_again(mut p: Picker, req: bt.wire.BlockReq) {
+    if p.find_active(req.piece.to_u64()) is .Some(i) { p.active[i].asked[req.begin.to_u64() / bt.wire.BLOCK_LEN] += 1 }
 }
 
 fn Picker.take_idle(mut p: Picker, i: u64) -> Option<bt.wire.BlockReq> {
@@ -222,6 +230,7 @@ fn Picker.open(mut p: Picker, piece: u64) {
         a.from.push(NO_PEER)
         a.asked.push(0)
     }
+    p.slots[piece] = p.active.len().to_u32()
     p.active.push(move a)
     p.buffered += p.piece_size(piece)
     p.state[piece] = PieceState.Active
@@ -248,7 +257,7 @@ fn Picker.reopen(mut p: Picker, i: u64) {
     p.buffered -= p.piece_size(piece)
     if p.levels[piece] > 0 { p.candidates.push(piece) }
     p.best = .None
-    if (try p.active.swap_remove(i)) is .Ok(a) { p.spare.push(move a) }
+    p.close(i)
 }
 
 /// Gives up one open request, so the block can be asked for again.
@@ -290,12 +299,11 @@ fn Picker.finish(mut p: Picker, piece: u64, ok: bool) -> Vec<u64> {
     let sources: Vec<u64> = []
     if p.state[piece] != PieceState.Verifying { return sources }
     p.verifying -= p.piece_size(piece)
-    let at = p.find_active(piece) ?? p.active.len()
-    if (try p.active.swap_remove(at)) is .Ok(done) {
-        for peer in done.from {
+    if p.find_active(piece) is .Some(at) {
+        for peer in p.active[at].from {
             if !sources.contains(peer) { sources.push(peer) }
         }
-        p.spare.push(move done)
+        p.close(at)
     }
     p.buffered -= p.piece_size(piece)
     if ok {
@@ -318,6 +326,8 @@ struct InFlight {
     at_ns: u64,
     /// Blocks the peer had delivered when this was asked for.
     delivered: u64,
+    /// Rises with each request to the peer. `in_flight` itself is in no order.
+    seq: u64,
 }
 
 /// Removes element `i`; the last element takes its place.

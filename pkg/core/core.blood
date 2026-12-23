@@ -16,6 +16,12 @@ const MIN_PIPELINE: u64 = 16
 const EARLY_PIPELINE: u64 = 32
 const PROMPT: u64 = SECOND
 const MAX_PIPELINE: u64 = 250
+/// Blocks that the queues of all peers may add up to, beyond what their paths hold: 64 MiB.
+const QUEUED: u64 = 4096
+/// Duplicates asked of a peer at once. Each block it delivers brings a chance to ask for more.
+const DUPLICATES: u64 = 4
+/// What to expect of a peer that has not delivered anything yet.
+const UNPROVEN: u64 = SECOND / 2
 /// Bad pieces a peer may share the blame for before it is banned.
 const MAX_STRIKES: u32 = 3
 
@@ -104,6 +110,12 @@ priv struct Peer {
     quickest_ns: u64 = std.u64.MAX,
     /// The deepest pipeline the path could use, as measured since the last tick.
     useful: u64 = 0,
+    /// Nanoseconds between blocks while its last request was out.
+    pace_ns: u64 = 0,
+    /// Requests sent since it joined.
+    issued: u64 = 0,
+    /// When it was last asked for something while owing nothing.
+    asked_ns: u64 = 0,
     blocks_this_tick: u64 = 0,
     down_bytes: u64 = 0,
     up_bytes: u64 = 0,
@@ -387,21 +399,71 @@ priv fn Torrent.update_interest(mut t: Torrent, i: u64, mut out: Vec<Action>) {
 /// Tops up the peer's outstanding requests.
 priv fn Torrent.fill(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
     if t.peers[i].choking_us || !t.peers[i].am_interested { return }
-    let depth = if t.peers[i].stalled || t.peers[i].snubbed { 1 } else if t.picker.is_backed_up() { MIN_PIPELINE } else { t.peers[i].pipeline }
+    // Each verified piece brings everyone back here, so a backlog may stop requests altogether.
+    let depth = if t.picker.is_swamped() { 0 } else if t.peers[i].stalled || t.peers[i].snubbed { 1 } else if t.picker.is_backed_up() { MIN_PIPELINE } else { t.peers[i].pipeline }
+    let duplicates: u64 = 0
     while t.peers[i].in_flight.len() < depth {
-        let pick = t.picker.pick(t.peers[i].has, t.peers[i].in_flight, mut t.rng, mut t.dropped)
+        let pick = t.picker.pick(t.peers[i].has, mut t.rng, mut t.dropped)
         for piece in t.dropped { out.push(Action.DropPiece { piece }) }
         t.dropped.clear()
+        if pick.is_none() {
+            if duplicates == DUPLICATES || !t.picker.is_endgame() { return }
+            duplicates += 1
+            pick = t.pick_late(i, now_ns)
+        }
         let .Some(req) = pick else { return }
-        t.peers[i].in_flight.push(InFlight { req, at_ns: now_ns, delivered: t.peers[i].delivered })
+        t.peers[i].issued += 1
+        if t.peers[i].in_flight.is_empty() { t.peers[i].asked_ns = now_ns }
+        t.peers[i].in_flight.push(InFlight { req, at_ns: now_ns, delivered: t.peers[i].delivered, seq: t.peers[i].issued })
         out.push(Action.SendRequest { peer: t.peers[i].id, req })
     }
 }
 
-/// Offers freed blocks to everyone, the responsive peers first.
+/// When the block `ahead` requests down its queue should arrive, in nanoseconds from now.
+priv fn Peer.expected(p: Peer, ahead: u64, now_ns: u64) -> u64 {
+    // Not since it unchoked us: one that chokes and unchokes without sending anything is as silent as any.
+    let silent = now_ns - std.num.max(p.asked_ns, p.last_block_ns)
+    if p.delivered == 0 { return 2 * UNPROVEN + silent }
+    let due = std.num.max(p.quickest_ns, p.pace_ns * ahead)
+    // One that has gone quiet may stay quiet about as long again.
+    if silent > 2 * std.num.max(p.quickest_ns, p.pace_ns) { due + silent } else { due }
+}
+
+/// Endgame: every missing block is already asked for. Finds the one that would arrive last, if peer `i`
+/// can clearly beat that, and counts it as asked for. The loser's request is cancelled on arrival, so the
+/// newest request of a long queue costs nothing, while one about to be answered would arrive twice.
+priv fn Torrent.pick_late(mut t: Torrent, i: u64, now_ns: u64) -> Option<bt.wire.BlockReq> {
+    let mine = if t.peers[i].delivered == 0 { UNPROVEN } else { std.num.max(t.peers[i].quickest_ns, t.peers[i].pace_ns * (t.peers[i].in_flight.len() + 1)) }
+    let worst = mine + mine / 2
+    let found: Option<bt.wire.BlockReq> = .None
+    for k in 0..t.peers.len() {
+        if k == i || t.peers[k].expected(t.peers[k].in_flight.len(), now_ns) <= worst { continue }
+        let newest: Option<InFlight> = .None
+        for r in t.peers[k].in_flight {
+            if newest is .Some(n) { if r.seq < n.seq { continue } }
+            if !t.peers[i].has[r.req.piece.to_u64()] { continue }
+            // A second copy at once, more only as the wait grows.
+            if t.picker.asked_of(r.req).to_u64() > 1 + (now_ns - r.at_ns) / (2 * SECOND) { continue }
+            if find_request(t.peers[i].in_flight, r.req).is_none() { newest = .Some(r) }
+        }
+        let .Some(n) = newest else { continue }
+        let ahead: u64 = 0
+        for r in t.peers[k].in_flight { if r.seq <= n.seq { ahead += 1 } }
+        let when = t.peers[k].expected(ahead, now_ns)
+        if when > worst {
+            worst = when
+            found = .Some(n.req)
+        }
+    }
+    if found is .Some(req) { t.picker.ask_again(req) }
+    found
+}
+
+/// Offers freed blocks to everyone, the responsive peers first. One that let its requests time out must not
+/// be the first to get them back.
 priv fn Torrent.fill_all(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
-    for i in 0..t.peers.len() { if !t.peers[i].snubbed { t.fill(i, now_ns, mut out) } }
-    for i in 0..t.peers.len() { if t.peers[i].snubbed { t.fill(i, now_ns, mut out) } }
+    for i in 0..t.peers.len() { if !t.peers[i].snubbed && !t.peers[i].stalled { t.fill(i, now_ns, mut out) } }
+    for i in 0..t.peers.len() { if t.peers[i].snubbed || t.peers[i].stalled { t.fill(i, now_ns, mut out) } }
 }
 
 /// Learns from a request that has just been answered how deep a pipeline the path can use: twice the
@@ -412,6 +474,7 @@ priv fn Peer.widen(mut p: Peer, asked: InFlight, now_ns: u64) {
     let took = std.num.max(now_ns - asked.at_ns, 1)
     p.delivered += 1
     p.quickest_ns = std.num.min(p.quickest_ns, took)
+    p.pace_ns = took / (p.delivered - asked.delivered)
     let held = (p.delivered - asked.delivered) * p.quickest_ns / took
     p.useful = std.num.max(p.useful, std.num.min(2 * held, MAX_PIPELINE))
     p.pipeline = std.num.max(p.pipeline, p.useful)
@@ -509,9 +572,14 @@ priv fn Torrent.verified(mut t: Torrent, piece: u64, ok: bool, now_ns: u64, mut 
 }
 
 priv fn Torrent.tick(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
+    let pace: u64 = 0
+    for p in t.peers { pace += p.blocks_this_tick }
     for i in 0..t.peers.len() {
-        // Enough requests to cover two seconds at the last second's pace, or the path if that takes more.
-        t.peers[i].pipeline = std.num.clamp(std.num.max(MIN_PIPELINE + 2 * t.peers[i].blocks_this_tick, t.peers[i].useful), MIN_PIPELINE, MAX_PIPELINE)
+        // Up to two seconds at the last second's pace, since a queue keeps a lossy path busy while it recovers.
+        // A piece stays in memory for as long as the longest queue it waits in, so everyone's is equally
+        // long, and shorter the faster the whole torrent moves.
+        let queue = std.num.min(2 * t.peers[i].blocks_this_tick, QUEUED * t.peers[i].blocks_this_tick / std.num.max(pace, 1))
+        t.peers[i].pipeline = std.num.clamp(std.num.max(MIN_PIPELINE + queue, t.peers[i].useful), MIN_PIPELINE, MAX_PIPELINE)
         t.peers[i].useful = 0
         t.peers[i].blocks_this_tick = 0
         let last = std.num.max(t.peers[i].unchoked_ns, t.peers[i].last_block_ns)

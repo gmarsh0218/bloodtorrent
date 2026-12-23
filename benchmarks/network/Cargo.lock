@@ -2405,6 +2405,8 @@ dependencies = [
 name = "rqbit-download"
 version = "0.1.0"
 dependencies = [
+ "crypto-hash",
+ "libc",
  "librqbit",
  "tokio",
 ]

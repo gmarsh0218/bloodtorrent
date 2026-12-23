@@ -115,7 +115,8 @@ impl verify.Model<History, Turn> for Swarm {
                 if m.fast { out.push(.Reject) }
             }
         }
-        if s.pending || (!s.honest && !s.other) { out.push(.Timeout) }
+        // The clock never stops, and peer 1 may be waiting for it to show that peer 2 is late.
+        if s.pending || !s.honest { out.push(.Timeout) }
     }
     fn step(m: Self, s: History, a: Turn) -> Option<History> {
         if a == Turn.Wait { return .Some(s.clone()) }

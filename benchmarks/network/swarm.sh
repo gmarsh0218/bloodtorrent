@@ -9,7 +9,13 @@ if [ "${1:-}" = "--rate" ]; then
     RATE=$2
     shift 2
 fi
-export RATE
+# Large files from the native swarm instead of 32 MiB from the Python one.
+RUN="run.py --peers 64 --mib 32 --netem-stats"
+if [ "${1:-}" = "--large" ]; then
+    RUN="large.py --peers 32"
+    shift
+fi
+export RATE RUN
 profile() {
     if [ "$1" = mixed ]; then
         printf '\nMixed peers: 10, 40 and 100 ms RTT with 0, 0.1 and 0.5%% loss\n'
@@ -39,7 +45,7 @@ profile() {
         if [ "$1" = mixed ]; then label=mixed; else label="$1ms-$2%"; fi
         label=$label${RATE:+-$RATE}
         shift 2
-        exec python3 benchmarks/network/run.py --peers 64 --mib 32 --netem-stats --profile "$label" "$@"
+        exec python3 benchmarks/network/$RUN --profile "$label" "$@"
     ' swarm "$@"
 }
 if [ "${1:-}" = "--only" ]; then

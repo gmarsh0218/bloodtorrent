@@ -88,8 +88,9 @@ priv fn disk_matches(root: str, m: bt.metainfo.TorrentMeta, data: [u8]) -> bool 
 }
 
 /// Runs one seed and two empty leechers until both hold the right bytes and answers how many of them
-/// the leechers uploaded, or `None` if that takes more than `limit` rounds.
-priv fn swarm(limit: u64, utp: bool, encryption: Encryption) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+/// the leechers uploaded, or `None` if that takes more than `limit` rounds. The seed sends at most `seed_up`
+/// bytes a second, unless that is 0.
+priv fn swarm(limit: u64, seed_up: u64, utp: bool, encryption: Encryption) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
     let data = payload()
     let m = meta(data)
     let tracker: Vec<std.sys.SocketAddr> = []
@@ -99,6 +100,7 @@ priv fn swarm(limit: u64, utp: bool, encryption: Encryption) -> Option<u64> need
     defer Node.close(move one)
     let two = node("/two", m, .None, false, utp, encryption)?
     defer Node.close(move two)
+    seed.engine.obey(seed.q, Orders { max_up: seed_up })
     let done = false
     for _ in 0..limit {
         seed.turn(mut tracker)?
@@ -113,10 +115,10 @@ priv fn swarm(limit: u64, utp: bool, encryption: Encryption) -> Option<u64> need
     .Some(one.engine.status().uploaded + two.engine.status().uploaded)
 }
 
-test "3-peer swarm completes over a clean network and the leechers share" {
+test "leechers fetch from each other what a slow seed has yet to send them" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
         std.sim.Env.seed(1)
-        assert (swarm(3000, false, Encryption.Off)? ?? 0) > 0
+        assert (swarm(3000, 100000, false, Encryption.Off)? ?? 0) > TOTAL / 4
     }
 }
 
@@ -124,7 +126,7 @@ test "3-peer swarm completes under short writes, jitter, lost chunks and resets"
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
         std.sim.Env.seed(seed)
         std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 6, reset_one_in: 150, drop_one_in: 150, base_delay_ns: 2000000, max_jitter_ns: 30000000 })
-        assert swarm(60000, seed % 2 == 0, [Encryption.Off, Encryption.Accept, Encryption.Prefer, Encryption.Require][seed / 2 % 4])?.is_some()
+        assert swarm(60000, 0, seed % 2 == 0, [Encryption.Off, Encryption.Accept, Encryption.Prefer, Encryption.Require][seed / 2 % 4])?.is_some()
     }
 }
 
