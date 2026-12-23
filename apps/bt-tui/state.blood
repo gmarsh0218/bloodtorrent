@@ -3,6 +3,10 @@ namespace bt.tui
 
 pub const RATE_HISTORY_CAP: u64 = 180
 
+/// Non-zero rate ceiling (bytes/s) assigned to inactive torrents while a global limit is active,
+/// so handshakes and control traffic proceed without ever passing `0` ("unlimited") to the engine.
+pub const STANDBY_RATE_LIMIT: u64 = 4096
+
 /// Strips terminal control sequences, C0/C1 characters, and BiDi overrides from untrusted strings.
 pub fn sanitize_display(s: str) -> str {
     if !terminal.has_term_hazard(s) { return s.clone() }
@@ -202,6 +206,10 @@ pub struct TorrentEntry {
     pub prev_tick_uploaded: u64 = 0,
     pub allocated_down: u64 = 0,
     pub allocated_up: u64 = 0,
+    was_active_down: bool = false,
+    was_active_up: bool = false,
+    down_measured: bool = false,
+    up_measured: bool = false,
     pub paused: bool = false,
     pub stopping: bool = false,
     pub running: bool = true,
@@ -416,29 +424,78 @@ priv fn recompute_allocations(mut s: AppState, mut fx: UpdateEffect) {
     let up_inputs: Vec<AllocInput> = []
     for t in s.torrents {
         let can_run = t.running && !t.paused && !t.stopping && !(t.state is .Error)
-        let active_down = can_run && !(t.state is .Seeding) && !t.status.fetching
+        let active_down = can_run && !(t.state is .Seeding)
         let active_up = can_run && !t.status.fetching && t.status.peers > 0
         let w = t.priority.weight()
         down_inputs.push(AllocInput {
             active: active_down,
             weight: w,
-            cap: if active_down { estimate_demand(t.down_bps, t.allocated_down) } else { .Some(0) },
+            cap: if active_down {
+                if t.down_measured { estimate_demand(t.down_bps, t.allocated_down) } else { .None }
+            } else {
+                .Some(0)
+            },
         })
         up_inputs.push(AllocInput {
             active: active_up,
             weight: w,
-            cap: if active_up { estimate_demand(t.up_bps, t.allocated_up) } else { .Some(0) },
+            cap: if active_up {
+                if t.up_measured { estimate_demand(t.up_bps, t.allocated_up) } else { .None }
+            } else {
+                .Some(0)
+            },
         })
     }
     let down_limits = allocate_limits(s.global_max_down, down_inputs.view_of())
     let up_limits = allocate_limits(s.global_max_up, up_inputs.view_of())
     for i in 0..n {
-        if s.torrents[i].allocated_down != down_limits[i] || s.torrents[i].allocated_up != up_limits[i] {
-            s.torrents[i].allocated_down = down_limits[i]
-            s.torrents[i].allocated_up = up_limits[i]
-            if s.torrents[i].running { fx.push_orders.push(s.torrents[i].id) }
+        let active_down = down_inputs[i].active
+        let active_up = up_inputs[i].active
+        let next_down = if s.global_max_down == 0 {
+            0u64
+        } else if active_down {
+            std.num.max(1, down_limits[i])
+        } else if s.torrents[i].state is .Seeding {
+            s.global_max_down
+        } else {
+            std.num.min(s.global_max_down, STANDBY_RATE_LIMIT)
+        }
+        let next_up = if s.global_max_up == 0 {
+            0u64
+        } else if active_up {
+            std.num.max(1, up_limits[i])
+        } else {
+            std.num.min(s.global_max_up, STANDBY_RATE_LIMIT)
+        }
+        s.torrents[i].was_active_down = active_down
+        s.torrents[i].was_active_up = active_up
+        let changed = s.torrents[i].allocated_down != next_down || s.torrents[i].allocated_up != next_up
+        if s.torrents[i].allocated_down != next_down {
+            s.torrents[i].allocated_down = next_down
+            s.torrents[i].down_measured = false
+        }
+        if s.torrents[i].allocated_up != next_up {
+            s.torrents[i].allocated_up = next_up
+            s.torrents[i].up_measured = false
+        }
+        if changed && s.torrents[i].running && !fx.push_orders.contains(s.torrents[i].id) {
+            fx.push_orders.push(s.torrents[i].id)
         }
     }
+}
+
+priv fn apply_file_priority(mut s: AppState, mut fx: UpdateEffect, next_p: FilePriority) {
+    let old_p = s.torrents[s.selected].files[s.file_selected].priority
+    s.torrents[s.selected].files[s.file_selected].priority = next_p
+    if (old_p is .Skip) && !(next_p is .Skip) && (s.torrents[s.selected].state is .Seeding) && s.torrents[s.selected].status.bytes_left > 0 {
+        s.torrents[s.selected].state = .Downloading
+        s.torrents[s.selected].down_measured = false
+        recompute_allocations(mut s, mut fx)
+    }
+    if s.torrents[s.selected].running && !fx.push_orders.contains(s.torrents[s.selected].id) {
+        fx.push_orders.push(s.torrents[s.selected].id)
+    }
+    fx.save_list = true
 }
 
 /// Shares the limits out before any engine starts. Until then every share is 0, which an engine takes
@@ -518,6 +575,8 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
             if !s.quitting && s.selected < s.torrents.len() {
                 let p = s.torrents[s.selected].priority
                 s.torrents[s.selected].priority = if forward { p.next() } else { p.prev() }
+                s.torrents[s.selected].down_measured = false
+                s.torrents[s.selected].up_measured = false
                 recompute_allocations(mut s, mut fx)
                 fx.save_list = true
             }
@@ -525,16 +584,12 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
         .CycleFilePriority { forward } => {
             if !s.quitting && s.selected < s.torrents.len() && s.file_selected < s.torrents[s.selected].files.len() {
                 let p = s.torrents[s.selected].files[s.file_selected].priority
-                s.torrents[s.selected].files[s.file_selected].priority = if forward { p.next() } else { p.prev() }
-                if s.torrents[s.selected].running { fx.push_orders.push(s.torrents[s.selected].id) }
-                fx.save_list = true
+                apply_file_priority(mut s, mut fx, if forward { p.next() } else { p.prev() })
             }
         }
         .SetFilePriority { priority } => {
             if !s.quitting && s.selected < s.torrents.len() && s.file_selected < s.torrents[s.selected].files.len() {
-                s.torrents[s.selected].files[s.file_selected].priority = priority
-                if s.torrents[s.selected].running { fx.push_orders.push(s.torrents[s.selected].id) }
-                fx.save_list = true
+                apply_file_priority(mut s, mut fx, priority)
             }
         }
         .OpenAddModal => {
@@ -694,11 +749,17 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
                 t.down_bps = d_rate
                 t.up_bps = u_rate
                 t.history.push(d_rate, u_rate)
+                t.down_measured = t.was_active_down
+                t.up_measured = t.was_active_up
             }
             if !s.quitting { recompute_allocations(mut s, mut fx) }
         }
         .EngineReported { id, report } => {
             if find_torrent(s.torrents.view_of(), id) is .Some(idx) {
+                let prev_fetching = s.torrents[idx].status.fetching
+                let prev_has_peers = s.torrents[idx].status.peers > 0
+                let prev_seeding = s.torrents[idx].state is .Seeding
+                let prev_paused = s.torrents[idx].state is .Paused
                 s.torrents[idx].seen_report = true
                 s.torrents[idx].status = move report.status
                 if !report.name.is_empty() {
@@ -719,6 +780,18 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
                     }
                 }
                 s.torrents[idx].state = derive_state_kind(s.torrents[idx])
+                let now_fetching = s.torrents[idx].status.fetching
+                let now_has_peers = s.torrents[idx].status.peers > 0
+                let now_seeding = s.torrents[idx].state is .Seeding
+                let now_paused = s.torrents[idx].state is .Paused
+                if prev_fetching && !now_fetching {
+                    s.torrents[idx].down_measured = false
+                }
+                let down_changed = s.global_max_down > 0 && (prev_fetching != now_fetching || prev_seeding != now_seeding || prev_paused != now_paused)
+                let up_changed = s.global_max_up > 0 && (prev_fetching != now_fetching || prev_has_peers != now_has_peers || prev_paused != now_paused)
+                if !s.quitting && (down_changed || up_changed) {
+                    recompute_allocations(mut s, mut fx)
+                }
             }
         }
         .EngineFinished { id, error } => {
@@ -739,6 +812,8 @@ pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
                 } else {
                     s.quit_notice = "Stopping ${s.alive_engines} of ${s.stopping_total} engine(s)..."
                 }
+            } else {
+                recompute_allocations(mut s, mut fx)
             }
         }
         .TorrentAdded { entry } => {
@@ -785,8 +860,14 @@ priv fn apply_limits_modal(mut s: AppState, move fx: UpdateEffect) -> UpdateEffe
                     return out
                 }
             }
+            let down_changed = s.global_max_down != down
+            let up_changed = s.global_max_up != up
             s.global_max_down = down
             s.global_max_up = up
+            for t in mut s.torrents {
+                if down_changed { t.down_measured = false }
+                if up_changed { t.up_measured = false }
+            }
             s.modal = Modal.None
             recompute_allocations(mut s, mut out)
             out.save_list = true
