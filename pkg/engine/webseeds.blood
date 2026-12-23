@@ -1,0 +1,177 @@
+/// Web seeds (BEP 19): HTTP servers that hold the files. To the core each is one more peer, which
+/// has everything and never asks for anything; its requests become range fetches on a worker.
+namespace bt.engine
+
+const MAX_WEB_SEEDS: u64 = 16
+/// Blocks one fetch may cover: how many to try first, and at most.
+const FIRST_FETCH: u64 = 16
+const MAX_FETCH: u64 = 256
+/// Bounds how long a stop can take, too, since a fetch cannot be interrupted.
+const FETCH_TIMEOUT_MS: u64 = 10000
+
+struct WebSeed {
+    url: bt.webseed.Url,
+    health: bt.webseed.SeedState,
+    /// Its peer id while in use, else 0.
+    id: u64 = 0,
+    wanted: std.VecDeque<bt.wire.BlockReq>,
+    /// What the fetch under way covers; it goes on even if the seed is no longer in use.
+    flight: Vec<bt.wire.BlockReq>,
+    busy: bool = false,
+    began_ns: u64 = 0,
+    reach: u64 = FIRST_FETCH,
+    not_before_ns: u64 = 0,
+}
+
+/// One contiguous range, as the file requests that make it up.
+pub struct FetchJob { seed: u64, peer: u64, length: u64, parts: Vec<bt.webseed.Request> }
+
+pub enum FetchResult {
+    Data { bytes: Vec<u8> },
+    Failed { kind: bt.webseed.FailureKind, retry_after_s: u64, detail: str },
+}
+
+/// Fetches ranges one at a time until the queues close.
+priv fn fetch_worker(jobs: std.sync.Channel<FetchJob>, done: std.sync.Channel<Done>, waker: std.sys.Waker, allow_private_ips: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, bt.tls_ffi.Native } {
+    let options = bt.webfetch.Options { allow_private_ips, total_timeout_ms: FETCH_TIMEOUT_MS }
+    loop {
+        let next: Option<FetchJob> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(job) = move next else { return }
+        // Bytes no part covers are padding, which is zeros.
+        let bytes = std.bytes.Bytes.zeroed(job.length).into_vec()
+        let result = try {
+            for part in job.parts {
+                let body = bt.webfetch.fetch(part, options)?
+                bytes.copy_from_slice(part.buf_offset, body, 0, body.len())
+            }
+            FetchResult.Data { bytes }
+        } catch { err => FetchResult.Failed { kind: err.failure_kind(), retry_after_s: err.retry_after_s() ?? 0, detail: std.text.show(err) } }
+        let _ = done.send(Done.Fetched { seed: job.seed, peer: job.peer, result })
+        waker.wake()
+    }
+}
+
+/// Where each byte of the torrent is under a web seed's URL, or nothing if it cannot be said.
+fn web_layout(meta: bt.metainfo.TorrentMeta) -> Option<bt.webseed.TorrentLayout> {
+    if meta.files.len() == 1 && meta.files[0].path.len() == 1 {
+        return (try bt.webseed.TorrentLayout.single_file(meta.files[0].path[0], meta.files[0].length, meta.piece_length)).ok()
+    }
+    let files = [bt.webseed.FileSpec { path: f.path.clone(), length: f.length, offset: .Some(f.offset) } for f in meta.files]
+    (try bt.webseed.TorrentLayout.multi_file(files, meta.piece_length)).ok()
+}
+
+/// The usable ones among `urls`.
+fn web_seeds(urls: [str]) -> Vec<WebSeed> {
+    let seeds: Vec<WebSeed> = []
+    for text in urls {
+        let .Ok(url) = (try bt.webseed.parse_url(text)) else { continue }
+        if seeds.len() == MAX_WEB_SEEDS { break }
+        let policy = bt.webseed.SeedPolicy { max_bad_pieces: 1 }
+        seeds.push(WebSeed { url, health: bt.webseed.SeedState.new(policy), wanted: std.VecDeque.new(), flight: [] })
+    }
+    seeds
+}
+
+fn Engine.web_seed(e: Engine, peer: u64) -> Option<u64> {
+    for k in 0..e.seeds.len() { if e.seeds[k].id == peer { return .Some(k) } }
+    .None
+}
+
+/// Once a second: puts web seeds to use while there is something to download, and retires them.
+fn Engine.tick_web_seeds(mut e: Engine, q: Queues, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if e.seeds.is_empty() || e.fetch.is_some() { return }
+    let useful = !e.orders.paused && !e.torrent.is_satisfied()
+    for k in 0..e.seeds.len() {
+        if e.seeds[k].id != 0 {
+            if !useful { e.retire_web_seed(q, k) }
+        } else if useful && !e.seeds[k].busy && now >= e.seeds[k].not_before_ns && e.seeds[k].health.can_request(now) {
+            let id = e.next_id
+            e.next_id += 1
+            e.seeds[k].id = id
+            e.apply(q, bt.core.Event.Joined { peer: id, fast: true }, [])
+            e.apply(q, bt.core.Event.HaveAll { peer: id }, [])
+            e.apply(q, bt.core.Event.Unchoked { peer: id }, [])
+        }
+    }
+}
+
+/// Stops using a web seed. The core gives whatever it had been asked for to somebody else.
+fn Engine.retire_web_seed(mut e: Engine, q: Queues, k: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let peer = e.seeds[k].id
+    if peer == 0 { return }
+    e.seeds[k].id = 0
+    e.seeds[k].wanted.clear()
+    e.apply(q, bt.core.Event.Left { peer }, [])
+}
+
+/// Turns what the core asked of each idle web seed into one fetch.
+fn Engine.start_fetches(mut e: Engine, q: Queues, now: u64) {
+    for k in 0..e.seeds.len() {
+        if e.seeds[k].id == 0 || e.seeds[k].busy || e.seeds[k].wanted.is_empty() || e.down.allowance() == 0 { continue }
+        // Under a limit, at most half a second's worth, paid for when it arrives.
+        let cap = if e.down.rate == 0 { MAX_FETCH } else { std.num.max(1, e.down.rate / 2 / bt.wire.BLOCK_LEN) }
+        let reach = std.num.min(e.seeds[k].reach, cap)
+        let flight: Vec<bt.wire.BlockReq> = []
+        let start: u64 = 0
+        let length: u64 = 0
+        while flight.len() < reach {
+            let .Some(req) = e.seeds[k].wanted.pop_front() else { break }
+            let at = req.piece.to_u64() * e.piece_length + req.begin.to_u64()
+            if flight.is_empty() {
+                start = at
+            } else if at != start + length {
+                e.seeds[k].wanted.push_front(req)
+                break
+            }
+            length += req.len.to_u64()
+            flight.push(req)
+        }
+        let .Some(layout) = e.web_layout else { continue }
+        let .Ok(parts) = (try bt.webseed.map_range(layout, e.seeds[k].url, start, length)) else { continue }
+        if q.fetches.try_send(FetchJob { seed: k, peer: e.seeds[k].id, length, parts }).is_err() {
+            while flight.len() > 0 {
+                e.seeds[k].wanted.push_front(flight[flight.len() - 1])
+                flight.truncate(flight.len() - 1)
+            }
+            continue
+        }
+        e.seeds[k].flight = flight
+        e.seeds[k].busy = true
+        e.seeds[k].began_ns = now
+    }
+}
+
+fn Engine.on_fetched(mut e: Engine, q: Queues, k: u64, peer: u64, move result: FetchResult) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let took = now - e.seeds[k].began_ns
+    let flight = std.mem.take(mut e.seeds[k].flight)
+    e.seeds[k].busy = false
+    match move result {
+        .Data { bytes } => {
+            e.seed_note = ""
+            e.seeds[k].health.on_success()
+            if took < SECOND {
+                e.seeds[k].reach = std.num.min(e.seeds[k].reach * 2, MAX_FETCH)
+            } else if took > 4 * SECOND {
+                e.seeds[k].reach = std.num.max(e.seeds[k].reach / 2, 1)
+            }
+            e.down.spend(bytes.len())
+            let at: u64 = 0
+            for req in flight {
+                // Retired since, perhaps for the very block before this one.
+                if peer == 0 || e.seeds[k].id != peer { return }
+                let end = at + req.len.to_u64()
+                e.downloaded += end - at
+                e.apply(q, bt.core.Event.Block { peer, req }, bytes.view_of()[at..end])
+                at = end
+            }
+        }
+        .Failed { kind, retry_after_s, detail } => {
+            e.seed_note = "web seed: $detail"
+            e.seeds[k].reach = std.num.max(e.seeds[k].reach / 4, 1)
+            e.seeds[k].not_before_ns = now + std.num.min(retry_after_s, 3600) * SECOND
+            e.seeds[k].health.on_failure(now, kind)
+            if e.seeds[k].id == peer { e.retire_web_seed(q, k) }
+        }
+    }
+}

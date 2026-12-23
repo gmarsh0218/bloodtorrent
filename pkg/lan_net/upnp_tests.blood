@@ -1,0 +1,120 @@
+namespace bt.lan_net
+
+priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..80 {
+        let n = std.sys.Net.recv_upto(conn, mut bytes, 4096) ?? 0
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+        let text = bytes.to_str() ?? ""
+        if text.ends_with("</s:Envelope>") || (text.starts_with("GET ") && text.ends_with("\r\n\r\n")) { return text }
+    }
+    ""
+}
+
+priv fn fake_response(i: u64) -> str {
+    let status = if i == 1 || i == 3 { "500 Error" } else { "200 OK" }
+    let inner = match i {
+        1 | 3 => {
+            let code = if i == 1 { "725" } else { "718" }
+            "<s:Fault><detail><UPnPError><errorCode>$code</errorCode><errorDescription>fault</errorDescription></UPnPError></detail></s:Fault>"
+        },
+        4 | 8 | 9 => "<u:DeletePortMappingResponse/>",
+        7 => "<u:GetExternalIPAddressResponse><NewExternalIPAddress>198.51.100.42</NewExternalIPAddress></u:GetExternalIPAddressResponse>",
+        _ => "<u:AddPortMappingResponse/>",
+    }
+    let service = bt.lan.UPNP_ST_WANIP1
+    let body = if i == 0 {
+        "<root><device><serviceList><service><serviceType>$service</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>"
+    } else {
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:u=\"$service\"><s:Body>$inner</s:Body></s:Envelope>"
+    }
+    let len = body.len()
+    "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: $len\r\n\r\n$body"
+}
+
+priv fn exercise_igd(stall: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = fake_socket()?
+    defer std.sys.Net.close_quiet(move fd)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    let options = Options { gateway: .Some(to), ssdp: .Some(to) }
+    let ch: std.sync.Channel<Status> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move ch)
+    let poller = std.sys.Poll.open()?
+    let wake = poller.waker(std.sys.Token { raw: 5 })?
+    defer std.sys.Waker.release(move wake)
+    let seen: Vec<str> = []
+    let mapped = false
+    let packet = std.bytes.Bytes.new()
+    let held: i32 = -1
+    let stopped: u64 = 0
+    scope {
+        let worker = fork { map_ports(6881, options, ch, wake) }
+        let until = std.sys.Clock.now() + 5 * SECOND
+        while std.sys.Clock.now() < until && seen.len() < 10 {
+            if ch.try_recv() is .Ok(status) {
+                if status is .Mapped { method: .Upnp, tcp, udp } {
+                    mapped = tcp.port() == 6882 && udp == tcp && tcp.ip().text() == "198.51.100.42"
+                }
+                ch.close()
+                if !mapped { break }
+            }
+            packet.clear()
+            if (try std.sys.Net.recv_from(fd, mut packet, 1500)) is .Ok(info) {
+                if (packet.to_str() ?? "").starts_with("M-SEARCH ") {
+                    let location = "http://127.0.0.1:$port/desc"
+                    let response = "HTTP/1.1 200 OK\r\nST: ssdp:all\r\nLOCATION: $location\r\n\r\n"
+                    let _ = std.sys.Net.send_to(fd, info.addr, response) ?? 0
+                } else {
+                    let _ = std.sys.Net.send_to(fd, info.addr, answer(packet, .Upnp, 17, 4567)) ?? 0
+                }
+            }
+            let .Ok(conn) = try std.sys.Net.accept_nonblocking(listener) else {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            let req = read_request(conn)
+            if stall {
+                held = std.os.into_raw(move conn)
+                stopped = std.sys.Clock.now()
+                break
+            }
+            let reply = fake_response(seen.len())
+            seen.push(req)
+            if (try std.sys.Net.send(conn, reply)).is_err() { seen.clear() }
+            std.sys.Net.close_quiet(move conn)
+        }
+        ch.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    let elapsed = std.sys.Clock.now() - stopped
+    if held >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(held)) }
+    std.sys.Poll.close(mut poller)?
+    if stall { return held >= 0 && elapsed < SECOND }
+    mapped && seen.len() == 10 && seen[0].starts_with("GET /desc ")
+        && seen[1].contains("<NewLeaseDuration>3600") && seen[2].contains("<NewLeaseDuration>0<")
+        && seen[3].contains("<NewProtocol>UDP") && seen[4].contains("#DeletePortMapping")
+        && seen[4].contains("<NewProtocol>TCP") && seen[5].contains("<NewExternalPort>6882")
+        && seen[6].contains("<NewInternalClient>127.0.0.1") && seen[7].contains("#GetExternalIPAddress")
+        && seen[8].contains("#DeletePortMapping") && seen[9].contains("#DeletePortMapping")
+}
+
+test "SSDP accepts local responders and limits loopback to explicit tests" {
+    let target = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bt.lan.SSDP_MULTICAST_V4), bt.lan.SSDP_PORT)
+    let local = std.sys.SocketAddr.localhost(1900)
+    assert !local_responder(local, target)
+    assert local_responder(local, local)
+    assert !local_responder(std.sys.SocketAddr.parse_ip("203.0.113.1", 1900)?, target)
+    assert local_responder(std.sys.SocketAddr.parse_ip("192.168.1.1", 1900)?, target)
+}
+
+test "SSDP, description, permanent lease, conflict rollback, alternate port and deletion" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert exercise_igd(false)? }
+}
+
+test "closing during a stalled description fetch joins within one second" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert exercise_igd(true)? }
+}

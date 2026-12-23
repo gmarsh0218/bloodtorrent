@@ -4,14 +4,17 @@ namespace bt.core
 priv fn choke(mut t: Torrent, i: u64, mut out: Vec<Action>) {
     if t.peers[i].am_choking { return }
     let peer = t.peers[i].id
+    t.peers[i].slot_since = t.round
     t.peers[i].am_choking = true
     if t.optimistic == peer { t.optimistic = NO_PEER }
-    out.push(Action.DropUploads { peer })
+    // The choke goes first, or a fast peer would answer each reject by asking again.
     out.push(Action.SendChoke { peer })
+    out.push(Action.DropUploads { peer })
 }
 
 priv fn unchoke(mut t: Torrent, i: u64, mut out: Vec<Action>) {
     if !t.peers[i].am_choking { return }
+    t.peers[i].slot_since = t.round
     t.peers[i].am_choking = false
     out.push(Action.SendUnchoke { peer: t.peers[i].id })
 }
@@ -22,7 +25,7 @@ priv fn fill_slots(mut t: Torrent, mut out: Vec<Action>) {
     for p in t.peers { if !p.am_choking { used += 1 } }
     for i in 0..t.peers.len() {
         if used >= t.slots { return }
-        if t.peers[i].interested && t.peers[i].am_choking {
+        if t.peers[i].interested && t.peers[i].am_choking && (!t.peers[i].snubbed || t.is_complete()) {
             unchoke(mut t, i, mut out)
             used += 1
         }
@@ -33,52 +36,83 @@ priv fn fill_slots(mut t: Torrent, mut out: Vec<Action>) {
 /// halve every ten seconds, so they cover roughly the last twenty.
 priv fn rechoke(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
     let seeding = t.is_complete()
-    let ranked: Vec<(u64, u64)> = []
+    t.round += 1
+    let ranked: Vec<(u64, u64, u64)> = []
     for i in 0..t.peers.len() {
         t.peers[i].down_rate = (t.peers[i].down_rate + t.peers[i].down_bytes) / 2
         t.peers[i].up_rate = (t.peers[i].up_rate + t.peers[i].up_bytes) / 2
         t.peers[i].down_bytes = 0
         t.peers[i].up_bytes = 0
         if t.peers[i].interested && (seeding || !t.peers[i].snubbed) {
-            ranked.push((if seeding { t.peers[i].up_rate } else { t.peers[i].down_rate }, i))
+            ranked.push((if seeding { t.peers[i].up_rate } else { t.peers[i].down_rate }, if t.peers[i].am_choking { 2u64 } else if t.peers[i].id == t.optimistic { 1u64 } else { 0u64 }, i))
         }
     }
-    ranked.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
-        if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) }
+    ranked.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> std.Ordering =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
     }
-    if now_ns >= t.next_optimistic_ns {
-        t.next_optimistic_ns = now_ns + OPTIMISTIC_INTERVAL
-        t.optimistic = NO_PEER
-    }
-    let optimistic = find_peer(t, t.optimistic)
+    let rotate = now_ns >= t.next_optimistic_ns
+    let previous = t.optimistic
     let keep: Vec<bool> = [false for _ in 0..t.peers.len()]
-    if optimistic is .Some(i) { keep[i] = true }
     let regular: u64 = 0
+    // Every third round a seed lends its longest-held slot to the longest waiting peer.
+    let retired = if seeding && rotate && t.next_optimistic_ns > 0 && t.slots > 1 {
+        rotate_seed(t, mut keep)
+    } else { NO_PEER }
+    if retired != NO_PEER { regular += 1 }
     for r in ranked {
         if regular + 1 >= t.slots { break }
-        if !keep[r.1] {
-            keep[r.1] = true
+        if !keep[r.2] && t.peers[r.2].id != retired {
+            keep[r.2] = true
             regular += 1
         }
     }
-    if optimistic.is_none() {
-        if choose_optimistic(mut t, keep, now_ns) is .Some(i) {
-            keep[i] = true
+    if rotate { t.next_optimistic_ns = now_ns + OPTIMISTIC_INTERVAL }
+    t.optimistic = NO_PEER
+    if !rotate {
+        if find_peer(t, previous) is .Some(i) {
+            if !keep[i] && t.peers[i].interested { t.optimistic = previous }
+        }
+    }
+    if t.optimistic == NO_PEER {
+        if choose_optimistic(mut t, keep, now_ns, previous, retired) is .Some(i) {
             t.optimistic = t.peers[i].id
         }
     }
+    if find_peer(t, t.optimistic) is .Some(i) { keep[i] = true }
     for i in 0..keep.len() { if !keep[i] { choke(mut t, i, mut out) } }
     for i in 0..keep.len() { if keep[i] { unchoke(mut t, i, mut out) } }
     fill_slots(mut t, mut out)
 }
 
+priv fn rotate_seed(t: Torrent, mut keep: Vec<bool>) -> u64 {
+    let oldest = t.peers.len()
+    let waiting = t.peers.len()
+    for i in 0..t.peers.len() {
+        if !t.peers[i].interested { continue }
+        if t.peers[i].am_choking {
+            if waiting == t.peers.len() || t.peers[i].slot_since < t.peers[waiting].slot_since { waiting = i }
+        } else if t.peers[i].id != t.optimistic {
+            if oldest == t.peers.len() || t.peers[i].slot_since < t.peers[oldest].slot_since { oldest = i }
+        }
+    }
+    if waiting == t.peers.len() || oldest == t.peers.len() { return NO_PEER }
+    keep[waiting] = true
+    t.peers[oldest].id
+}
+
 /// A random interested peer without a slot; new ones get three tickets, since they have had no
 /// chance to give anything back.
-priv fn choose_optimistic(mut t: Torrent, taken: [bool], now_ns: u64) -> Option<u64> {
+priv fn choose_optimistic(mut t: Torrent, taken: [bool], now_ns: u64, previous: u64, retired: u64) -> Option<u64> {
     let tickets: Vec<u64> = []
+    let fallback: Option<u64> = .None
     for i in 0..t.peers.len() {
         if taken[i] || !t.peers[i].interested { continue }
+        if t.peers[i].id == retired { continue }
+        if t.peers[i].id == previous {
+            fallback = .Some(i)
+            continue
+        }
         for _ in 0..if now_ns - t.peers[i].joined_ns < NEW_PEER_NS { 3u64 } else { 1u64 } { tickets.push(i) }
     }
-    if tickets.is_empty() { .None } else { .Some(tickets[t.rng.below(tickets.len())]) }
+    if tickets.is_empty() { fallback } else { .Some(tickets[t.rng.below(tickets.len())]) }
 }

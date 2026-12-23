@@ -1,0 +1,152 @@
+namespace bt.lan_net
+
+enum Mapper { Pcp(bt.lan.PcpMapper), Pmp(bt.lan.NatPmpMapper) }
+
+struct Lease {
+    mapper: Mapper,
+    external: Option<std.sys.SocketAddr> = .None,
+    due: u64 = 0,
+}
+
+fn lease(method: Method, client: std.sys.Ipv4Addr, proto: bt.lan.TransportProto, port: u16) -> Lease
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    if method == .NatPmp {
+        return Lease { mapper: .Pmp(bt.lan.NatPmpMapper.new(proto, port, port, bt.lan.NATPMP_DEFAULT_LIFETIME_S, 3)) }
+    }
+    let bytes = std.sys.Random.bytes(12) catch { std.os.Errno { code } => fail std.sys.io_of(code, "PCP nonce") }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = bytes[i] }
+    Lease { mapper: .Pcp(bt.lan.PcpMapper.new(bt.lan.ipv4_to_mapped_v6(client), nonce, proto, port, port, bt.lan.PCP_DEFAULT_LIFETIME_S, 3)) }
+}
+
+priv fn public_addr(ip: [u8; 16], port: u16) -> std.sys.SocketAddr {
+    let v4 = std.sys.Ipv4Addr.from_octets([ip[12], ip[13], ip[14], ip[15]])
+    if bt.lan.ipv4_to_mapped_v6(v4) == ip { return std.sys.SocketAddr.v4(v4, port) }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port)
+}
+
+@derive(Copy)
+enum Change { Same, Reset, Failed }
+
+/// The codec owns the retry schedule and the suggested endpoint across renewals.
+fn Lease.step(mut l: Lease, now: u64, packet: [u8], mut out: std.bytes.Bytes, deleting: bool) -> Change {
+    out.clear()
+    let change = Change.Same
+    match l.mapper {
+        .Pcp(state) => {
+            let m = state
+            if deleting { m.shutdown() }
+            else if packet.len() > 0 {
+                match m.receive(now, packet) {
+                    .Some(.Mapped { external_ip, external_port, .. }) => l.external = .Some(public_addr(external_ip, external_port)),
+                    .Some(.EpochReset { .. }) => change = .Reset,
+                    .Some(.Error { .. }) => change = .Failed,
+                    _ => (),
+                }
+            }
+            if m.poll(now, mut out) is .Failed { .. } { change = .Failed }
+            l.due = m.next_poll_ns() ?? now
+            l.mapper = .Pcp(move m)
+        },
+        .Pmp(state) => {
+            let m = state
+            if deleting { m.shutdown() }
+            else if packet.len() > 0 {
+                match m.receive(now, packet) {
+                    .Some(.Mapped { external_port, .. }) => l.external = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), external_port)),
+                    .Some(.EpochReset { .. }) => change = .Reset,
+                    .Some(.Error { .. }) => change = .Failed,
+                    _ => (),
+                }
+            }
+            if m.poll(now, mut out) is .Failed { .. } { change = .Failed }
+            l.due = m.next_poll_ns() ?? now
+            l.mapper = .Pmp(m)
+        },
+    }
+    change
+}
+
+fn datagram() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn Lease.remove(mut l: Lease, fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let _ = l.step(0, [], mut out, true)
+    if !out.is_empty() { let _ = std.sys.Net.send_to(fd, to, out) ?? 0 }
+}
+
+fn run_udp(to: std.sys.SocketAddr, port: u16, method: Method, ch: std.sync.Channel<Status>, wake: std.sys.Waker, mut last: Option<Status>) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError }
+{
+    let client = local_ip(to)?
+    let fd = datagram()?
+    defer std.sys.Net.close_quiet(move fd)
+    let tcp = lease(method, client, .Tcp, port)?
+    let udp = lease(method, client, .Udp, port)?
+    defer {
+        tcp.remove(fd, to)
+        udp.remove(fd, to)
+    }
+    let packet = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let public: Option<std.sys.Ipv4Addr> = .None
+    let query_due: u64 = 0
+    let queries: u64 = 0
+    let active = false
+    while !ch.is_closed() {
+        let now = std.sys.Clock.now()
+        if method == .NatPmp && now >= query_due {
+            if queries >= 3 { break }
+            out.clear()
+            bt.lan.encode_public_address_request(mut out)
+            let _ = std.sys.Net.send_to(fd, to, out)?
+            query_due = now + SECOND / 2
+            queries += 1
+        }
+        packet.clear()
+        if (try std.sys.Net.recv_from(fd, mut packet, 1101)) is .Ok(info) {
+            if info.addr != to || packet.len() > 1100 { packet.clear() }
+        }
+        if method == .NatPmp && !packet.is_empty() {
+            if (try bt.lan.decode_natpmp_response(packet)) is .Ok(.PublicAddress { result: .Success, external_ip, .. }) {
+                public = .Some(external_ip)
+                queries = 0
+                query_due = now + 60 * SECOND
+            }
+        }
+        let a = tcp.step(now, packet, mut out, false)
+        if a is .Same && !out.is_empty() { let _ = std.sys.Net.send_to(fd, to, out)? }
+        let b = udp.step(now, packet, mut out, false)
+        if b is .Same && !out.is_empty() { let _ = std.sys.Net.send_to(fd, to, out)? }
+        if a is .Failed || b is .Failed { break }
+        if a is .Reset || b is .Reset {
+            report(ch, wake, mut last, .Unavailable { reason: "Gateway epoch reset" })
+            return true
+        }
+        if tcp.external is .Some(t) {
+            if udp.external is .Some(u) {
+                if method == .Pcp {
+                    report(ch, wake, mut last, .Mapped { method, tcp: t, udp: u })
+                    active = true
+                } else if public is .Some(ip) {
+                    report(ch, wake, mut last, .Mapped { method, tcp: std.sys.SocketAddr.v4(ip, t.port()), udp: std.sys.SocketAddr.v4(ip, u.port()) })
+                    active = true
+                }
+            }
+        }
+        if packet.is_empty() {
+            let due = std.num.min(tcp.due, udp.due)
+            let next = if method == .NatPmp { std.num.min(query_due, due) } else { due }
+            if active && next > now + SECOND { pause_until(ch, std.num.min(next, now + SECOND)) }
+            else { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+    }
+    if active { report(ch, wake, mut last, .Unavailable { reason: "Gateway renewal failed" }) }
+    false
+}

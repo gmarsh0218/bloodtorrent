@@ -1,0 +1,121 @@
+/// BEP 52. A missing leaf is 32 zero bytes, not the digest of a zero-filled block.
+namespace bt.hashtree
+
+pub const bt.hashtree.BLOCK_SIZE: u64 = 16384
+
+pub fn valid_piece_length(size: u64) -> bool {
+    size >= BLOCK_SIZE && (size & (size - 1)) == 0
+}
+
+priv fn ceil_units(size: u64, unit: u64) -> u64 {
+    if size == 0 { 0 } else { 1 + (size - 1) / unit }
+}
+
+priv fn height(count: u64) -> u64 {
+    let h: u64 = 0
+    while (1u64 << h) < count { h += 1 }
+    h
+}
+
+pub fn tree_height(file_size: u64) -> u64 {
+    height(ceil_units(file_size, BLOCK_SIZE))
+}
+
+priv fn parent(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let pair = [0u8; 64]
+    for i in 0..32 {
+        pair[i] = left[i]
+        pair[32 + i] = right[i]
+    }
+    std.crypto.sha256(pair)
+}
+
+priv fn padding(level: u64) -> [u8; 32] {
+    let hash = [0u8; 32]
+    for _ in 0..level { hash = parent(hash, hash) }
+    hash
+}
+
+/// Verify one received block independently, including its exact final-block length.
+pub fn verify_block(data: [u8], index: u64, file_size: u64, expected: [u8; 32]) -> bool {
+    if index >= ceil_units(file_size, BLOCK_SIZE) { return false }
+    data.len() == std.num.min(BLOCK_SIZE, file_size - index * BLOCK_SIZE) && std.crypto.sha256(data) == expected
+}
+
+/// Reduce only populated subtrees. This keeps memory logarithmic even for large files.
+priv fn data_root(data: [u8], level: u64) -> [u8; 32] {
+    if data.len() == 0 { return padding(level) }
+    if level == 0 { return std.crypto.sha256(data) }
+    let mid = std.num.min(data.len(), BLOCK_SIZE << (level - 1))
+    parent(data_root(data[..mid], level - 1), data_root(data[mid..], level - 1))
+}
+
+pub fn file_root(data: [u8]) -> Option<[u8; 32]> {
+    if data.len() == 0 { return .None }
+    .Some(data_root(data, tree_height(data.len())))
+}
+
+/// A single-piece file uses its own tree height. A short tail of a larger file uses the full piece height.
+pub fn piece_root(data: [u8], piece_length: u64, file_size: u64) -> Option<[u8; 32]> {
+    if !valid_piece_length(piece_length) || data.len() == 0 || data.len() > file_size { return .None }
+    if data.len() != piece_length && data.len() != file_size % piece_length { return .None }
+    .Some(data_root(data, tree_height(std.num.min(file_size, piece_length))))
+}
+
+priv fn digest(raw: [u8], i: u64) -> [u8; 32] {
+    let hash = [0u8; 32]
+    for j in 0..32 { hash[j] = raw[i * 32 + j] }
+    hash
+}
+
+priv fn subtree(raw: [u8], base: u64, index: u64, level: u64) -> [u8; 32] {
+    if index >= raw.len() / 32 { return padding(base + level) }
+    if level == 0 { return digest(raw, index) }
+    let mid = index + (1u64 << (level - 1))
+    parent(subtree(raw, base, index, level - 1), subtree(raw, base, mid, level - 1))
+}
+
+pub fn verify_piece_layer(raw: [u8], piece_length: u64, file_size: u64, root: [u8; 32]) -> bool {
+    if !valid_piece_length(piece_length) || file_size <= piece_length { return false }
+    let count = ceil_units(file_size, piece_length)
+    raw.len() == count * 32 && subtree(raw, tree_height(piece_length), 0, height(count)) == root
+}
+
+priv fn valid_range(index: u64, count: u64, levels: u64) -> bool {
+    count >= 2 && count <= 512 && (count & (count - 1)) == 0 && index % count == 0
+        && levels <= 50 && index < (1u64 << levels) && count <= (1u64 << levels)
+}
+
+/// Build the hashes payload (base hashes followed by uncles). Input omits right padding.
+/// For a full proof request tree_height(file_size) - base - 1 proof layers.
+pub fn prove(raw: [u8], base: u64, index: u64, count: u64, proof_layers: u64) -> Option<Vec<u8>> {
+    if raw.len() % 32 != 0 || base > 50 { return .None }
+    let levels = height(raw.len() / 32)
+    if !valid_range(index, count, levels) || proof_layers >= levels || base + levels > 50 { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in index..(index + count) { out.push_bytes(subtree(raw, base, i, 0)) }
+    let level = height(count)
+    while level <= proof_layers {
+        let sibling = ((index >> level) ^ 1) << level
+        out.push_bytes(subtree(raw, base, sibling, level))
+        level += 1
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Authenticate a hashes payload against a trusted ancestor (the file root for a full proof).
+/// Levels counts edges from the base layer to that ancestor, with index relative to its subtree.
+pub fn verify_proof(payload: [u8], index: u64, count: u64, levels: u64, root: [u8; 32]) -> bool {
+    if !valid_range(index, count, levels) { return false }
+    let level = height(count)
+    if payload.len() != (count + levels - level) * 32 { return false }
+    let hash = subtree(payload, 0, 0, level)
+    let at = count
+    while level < levels {
+        let uncle = digest(payload, at)
+        hash = if ((index >> level) & 1) == 0 { parent(hash, uncle) } else { parent(uncle, hash) }
+        level += 1
+        at += 1
+    }
+    hash == root
+}

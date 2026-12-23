@@ -1,0 +1,524 @@
+/// BEP 19 (GetRight-style `url-list`) WebSeed URL builder, piece/range mapper,
+/// HTTP response validator, and failure/corruption backoff policy.
+namespace bt.webseed
+
+priv const MAX_TOTAL_LENGTH: u64 = 9223372036854775807 // i64.MAX
+priv const MAX_FILES: u64 = 100000
+priv const MAX_URL_LEN: u64 = 8192
+
+/// One file in a torrent layout, given as plain path components and byte length.
+@derive(Eq, Show)
+pub struct FileSpec {
+    pub path: Vec<str>,
+    pub length: u64,
+    /// Where the file starts in the torrent; by default right after the last one.
+    pub offset: Option<u64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+priv struct NonEmptySpan {
+    file_idx: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Validated torrent file layout for BEP 19 byte-range mapping.
+@derive(Eq, Show)
+pub struct TorrentLayout {
+    priv files: Vec<FileSpec>,
+    priv non_empty: Vec<NonEmptySpan>,
+    priv piece_length: u64,
+    priv total_length: u64,
+    priv piece_count: u64,
+    priv is_multi_file: bool,
+}
+
+/// Validated `http://` or `https://` WebSeed base URL without userinfo.
+@derive(Eq, Show)
+pub struct Url {
+    pub href: str,
+    pub trailing_slash: bool,
+}
+
+/// One HTTP byte-range request targeting a single non-empty file.
+@derive(Eq, Show)
+pub struct Request {
+    pub url: str,
+    pub file_idx: u64,
+    pub file_offset: u64,
+    pub len: u64,
+    pub file_length: u64,
+    pub buf_offset: u64,
+}
+
+/// Errors from validating WebSeed URLs, layouts, or mapping byte ranges.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadUrl,
+    UnsupportedScheme,
+    HasUserinfo,
+    InvalidLayout,
+    OutOfBounds,
+}
+
+/// Errors from validating an HTTP WebSeed response.
+@derive(Copy, Eq, Show)
+pub enum ResponseError {
+    UnexpectedStatus { status: u16 },
+    MissingContentRange,
+    BadContentRange,
+    RangeMismatch,
+    UnexpectedFullBody,
+    LengthMismatch,
+}
+
+/// Failure category driving [[SeedState]] backoff.
+@derive(Copy, Eq, Show)
+pub enum FailureKind {
+    Transient,
+    Permanent,
+}
+
+/// Reason a WebSeed has been permanently disabled.
+@derive(Copy, Eq, Show)
+pub enum DisableReason {
+    PermanentFailure,
+    TooManyFailures,
+    BadPieces,
+}
+
+/// Current scheduling status of a WebSeed.
+@derive(Copy, Eq, Show)
+pub enum SeedStatus {
+    Ready,
+    Backoff { until_ns: u64 },
+    Disabled { reason: DisableReason },
+}
+
+/// Policy parameters for WebSeed backoff and bad-piece bans.
+@derive(Copy, Eq, Show)
+pub struct SeedPolicy {
+    pub initial_backoff_ns: u64 = 5_000_000_000u64,
+    pub max_backoff_ns: u64 = 300_000_000_000u64,
+    pub max_failures: u32 = 8u32,
+    pub max_bad_pieces: u32 = 2u32,
+}
+
+/// Pure per-WebSeed health and backoff tracker.
+@derive(Copy, Eq, Show)
+pub struct SeedState {
+    priv policy: SeedPolicy,
+    priv consecutive_failures: u32,
+    priv bad_pieces: u32,
+    priv backoff_until_ns: u64,
+    priv disabled: Option<DisableReason>,
+}
+
+priv fn valid_component(c: str) -> bool {
+    if c.is_empty() || c == "." || c == ".." { return false }
+    let bs: [u8] = c
+    for b in bs {
+        if b == 0u8 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Constructs a single-file layout for BEP 19 mapping.
+pub fn TorrentLayout.single_file(name: str, length: u64, piece_length: u64) -> TorrentLayout fails { Error } {
+    if !valid_component(name) || length == 0 || length > MAX_TOTAL_LENGTH || piece_length == 0 {
+        fail Error.InvalidLayout
+    }
+    let files: Vec<FileSpec> = [FileSpec { path: [name.clone()], length }]
+    let non_empty: Vec<NonEmptySpan> = [NonEmptySpan { file_idx: 0, start: 0, end: length }]
+    let piece_count = (length - 1) / piece_length + 1
+    TorrentLayout {
+        files,
+        non_empty,
+        piece_length,
+        total_length: length,
+        piece_count,
+        is_multi_file: false,
+    }
+}
+
+/// Constructs a multi-file layout for BEP 19 mapping. Zero-length files are permitted
+/// provided at least one file has non-zero length; every path must contain non-empty components.
+pub fn TorrentLayout.multi_file(move files: Vec<FileSpec>, piece_length: u64) -> TorrentLayout fails { Error } {
+    if piece_length == 0 || files.is_empty() || files.len() > MAX_FILES {
+        fail Error.InvalidLayout
+    }
+    let non_empty: Vec<NonEmptySpan> = []
+    let total: u64 = 0
+    for i in 0..files.len() {
+        let len = files[i].length
+        if files[i].path.is_empty() { fail Error.InvalidLayout }
+        for comp in files[i].path {
+            if !valid_component(comp) { fail Error.InvalidLayout }
+        }
+        if len == 0 { continue }
+        let start = files[i].offset ?? total
+        if start < total || start > MAX_TOTAL_LENGTH || len > MAX_TOTAL_LENGTH - start { fail Error.InvalidLayout }
+        total = start + len
+        non_empty.push(NonEmptySpan { file_idx: i, start, end: total })
+    }
+    if total == 0 { fail Error.InvalidLayout }
+    let piece_count = (total - 1) / piece_length + 1
+    TorrentLayout {
+        files,
+        non_empty,
+        piece_length,
+        total_length: total,
+        piece_count,
+        is_multi_file: true,
+    }
+}
+
+pub fn TorrentLayout.total_length(l: TorrentLayout) -> u64 { l.total_length }
+pub fn TorrentLayout.piece_length(l: TorrentLayout) -> u64 { l.piece_length }
+pub fn TorrentLayout.piece_count(l: TorrentLayout) -> u64 { l.piece_count }
+
+pub fn TorrentLayout.piece_size(l: TorrentLayout, index: u64) -> u64 {
+    if index >= l.piece_count { return 0 }
+    if index + 1 < l.piece_count { return l.piece_length }
+    let rem = l.total_length % l.piece_length
+    if rem == 0 { l.piece_length } else { rem }
+}
+
+priv fn has_ctrl_or_ws(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b <= 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn check_authority(raw_url: str) fails { Error } {
+    let bs: [u8] = raw_url
+    let colon = std.bytes.find_byte(bs, 0, bs.len(), ':')
+    if colon == 0 || colon + 3 > bs.len() || bs[colon + 1] != '/' || bs[colon + 2] != '/' {
+        fail Error.BadUrl
+    }
+    let auth_start = colon + 3
+    if auth_start >= bs.len() || bs[auth_start] == '/' || bs[auth_start] == '?' || bs[auth_start] == '#' {
+        fail Error.BadUrl
+    }
+    let auth_end = bs.len()
+    for i in auth_start..bs.len() {
+        let c = bs[i]
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if std.bytes.find_byte(bs, auth_start, auth_end, '@') < auth_end {
+        fail Error.HasUserinfo
+    }
+}
+
+/// Validates and normalizes a BEP 19 `url-list` URL (`http` or `https` only, no userinfo).
+pub fn parse_url(raw_url: str) -> Url fails { Error } {
+    if raw_url.is_empty() || raw_url.len() > MAX_URL_LEN || has_ctrl_or_ws(raw_url) {
+        fail Error.BadUrl
+    }
+    let parsed = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => fail Error.BadUrl,
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail Error.UnsupportedScheme
+    }
+    if parsed.userinfo.len() > 0 {
+        fail Error.HasUserinfo
+    }
+    check_authority(raw_url)?
+    if parsed.host.is_empty() || parsed.fragment.is_some() {
+        fail Error.BadUrl
+    }
+
+    let trailing_slash = raw_url.byte(raw_url.len() - 1) == '/'
+    Url {
+        href: parsed.href(),
+        trailing_slash,
+    }
+}
+
+priv fn build_file_url(seed: Url, is_multi_file: bool, path: Vec<str>) -> str {
+    if !is_multi_file && !seed.trailing_slash {
+        return seed.href.clone()
+    }
+
+    // Split off `?query` if present so appended path segments stay before the query string.
+    let href_bs: [u8] = seed.href
+    let q_at = std.bytes.find_byte(href_bs, 0, href_bs.len(), '?')
+    let base_part = seed.href[0..q_at]
+    let query_part = seed.href[q_at..href_bs.len()]
+
+    let out = std.text.with_capacity(seed.href.len() + 64)
+    out.push(base_part)
+    let need_slash = base_part.len() == 0 || base_part.byte(base_part.len() - 1) != '/'
+    for comp in path {
+        if need_slash {
+            out.push_byte('/')
+        }
+        need_slash = true
+        std.enc.push_percent_bytes(mut out, comp, std.enc.PercentSet.Component)
+    }
+    out.push(query_part)
+    out
+}
+
+priv fn find_first_span(spans: Vec<NonEmptySpan>, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].end <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Maps a contiguous torrent byte range `[offset, offset + len)` to HTTP file requests.
+///
+/// Skips zero-length files and gaps between files, splits ranges spanning multiple files, and appends percent-encoded
+/// path components per BEP 19.
+pub fn map_range(
+    layout: TorrentLayout,
+    seed: Url,
+    offset: u64,
+    len: u64,
+) -> Vec<Request> fails { Error } {
+    if len == 0 || offset >= layout.total_length || len > layout.total_length - offset {
+        fail Error.OutOfBounds
+    }
+
+    let reqs: Vec<Request> = []
+    let rem = len
+    let cur = offset
+    let buf_off: u64 = 0
+    let idx = find_first_span(layout.non_empty, cur)
+
+    while rem > 0 && idx < layout.non_empty.len() {
+        let span = layout.non_empty[idx]
+        if cur < span.start {
+            let gap = std.num.min(span.start - cur, rem)
+            cur += gap
+            buf_off += gap
+            rem -= gap
+            if rem == 0 { break }
+        }
+        let file_off = cur - span.start
+        let avail = span.end - cur
+        let take = if rem < avail { rem } else { avail }
+        let file_len = layout.files[span.file_idx].length
+        let url = build_file_url(seed, layout.is_multi_file, layout.files[span.file_idx].path)
+
+        reqs.push(Request {
+            url,
+            file_idx: span.file_idx,
+            file_offset: file_off,
+            len: take,
+            file_length: file_len,
+            buf_offset: buf_off,
+        })
+
+        cur += take
+        buf_off += take
+        rem -= take
+        idx += 1
+    }
+
+    reqs
+}
+
+/// Maps an entire piece `piece_index` (accounting for a shorter final piece) to HTTP requests.
+pub fn map_piece(
+    layout: TorrentLayout,
+    seed: Url,
+    piece_index: u64,
+) -> Vec<Request> fails { Error } {
+    if piece_index >= layout.piece_count {
+        fail Error.OutOfBounds
+    }
+    let offset = piece_index * layout.piece_length
+    let len = layout.piece_size(piece_index)
+    map_range(layout, seed, offset, len)?
+}
+
+/// Inclusive HTTP Range start byte offset.
+pub fn Request.range_start(r: Request) -> u64 { r.file_offset }
+
+/// Inclusive HTTP Range end byte offset (`file_offset + len - 1`).
+pub fn Request.range_end(r: Request) -> u64 { r.file_offset + r.len - 1 }
+
+/// Formatted HTTP `Range` header value (`bytes=<start>-<end>`).
+pub fn Request.range_header(r: Request) -> str {
+    "bytes=${r.range_start()}-${r.range_end()}"
+}
+
+/// True when this request covers the entire target file (`0..file_length`).
+pub fn Request.wants_whole_file(r: Request) -> bool {
+    r.file_offset == 0 && r.len == r.file_length
+}
+
+priv fn parse_u64_span(bs: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// Parses an RFC 9110 `Content-Range: bytes <first>-<last>/<total>` header value.
+pub fn parse_content_range(header: str) -> (u64, u64, u64) fails { ResponseError } {
+    let trimmed = header.trim()
+    let bs: [u8] = trimmed
+    if bs.len() < 10 || !std.bytes.eq_ignore_ascii_case(bs, 0, 5, "bytes") {
+        fail ResponseError.BadContentRange
+    }
+    let pos: u64 = 5
+    if bs[pos] != ' ' && bs[pos] != '\t' { fail ResponseError.BadContentRange }
+    while pos < bs.len() && (bs[pos] == ' ' || bs[pos] == '\t') { pos += 1 }
+
+    let dash = std.bytes.find_byte(bs, pos, bs.len(), '-')
+    if dash == bs.len() { fail ResponseError.BadContentRange }
+    let slash = std.bytes.find_byte(bs, dash + 1, bs.len(), '/')
+    if slash == bs.len() { fail ResponseError.BadContentRange }
+
+    let .Some(first) = parse_u64_span(bs, pos, dash) else { fail ResponseError.BadContentRange }
+    let .Some(last) = parse_u64_span(bs, dash + 1, slash) else { fail ResponseError.BadContentRange }
+    let .Some(total) = parse_u64_span(bs, slash + 1, bs.len()) else { fail ResponseError.BadContentRange }
+
+    if first > last || last >= total { fail ResponseError.BadContentRange }
+    (first, last, total)
+}
+
+/// Validates an HTTP response for `req`:
+/// - `206` requires an exact `Content-Range: bytes <start>-<end>/<file_length>` and `body_len == req.len`.
+/// - `200` is accepted only when the entire file was requested and `body_len == req.len`.
+/// - Any other status or mismatch fails.
+pub fn validate_response(
+    req: Request,
+    status: u16,
+    content_range: Option<str>,
+    body_len: u64,
+) fails { ResponseError } {
+    if status == 206u16 {
+        let .Some(cr_str) = content_range else { fail ResponseError.MissingContentRange }
+        let (first, last, total) = parse_content_range(cr_str)?
+        if first != req.range_start() || last != req.range_end() || total != req.file_length {
+            fail ResponseError.RangeMismatch
+        }
+        if body_len != req.len { fail ResponseError.LengthMismatch }
+        return
+    }
+    if status == 200u16 {
+        if !req.wants_whole_file() { fail ResponseError.UnexpectedFullBody }
+        if body_len != req.len { fail ResponseError.LengthMismatch }
+        return
+    }
+    fail ResponseError.UnexpectedStatus { status }
+}
+
+/// Classifies an HTTP status code as permanent or transient for backoff purposes.
+pub fn classify_http_status(status: u16) -> FailureKind {
+    if status == 401u16 || status == 403u16 || status == 404u16 || status == 410u16 || status == 416u16 {
+        FailureKind.Permanent
+    } else if status >= 400u16 && status < 500u16 && status != 408u16 && status != 429u16 {
+        FailureKind.Permanent
+    } else {
+        FailureKind.Transient
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn backoff_delay_ns(policy: SeedPolicy, failure_count: u32) -> u64 {
+    if policy.initial_backoff_ns == 0 || failure_count == 0u32 { return 0 }
+    let shift: u32 = if failure_count - 1u32 > 30u32 { 30u32 } else { failure_count - 1u32 }
+    let delay = policy.initial_backoff_ns
+    for _ in 0u32..shift {
+        if delay >= policy.max_backoff_ns || delay > std.u64.MAX / 2 {
+            return policy.max_backoff_ns
+        }
+        delay *= 2
+    }
+    if delay > policy.max_backoff_ns { policy.max_backoff_ns } else { delay }
+}
+
+/// Initializes a [[SeedState]] with `policy`.
+pub fn SeedState.new(policy: SeedPolicy) -> SeedState {
+    SeedState {
+        policy,
+        consecutive_failures: 0u32,
+        bad_pieces: 0u32,
+        backoff_until_ns: 0u64,
+        disabled: .None,
+    }
+}
+
+pub fn SeedState.status(s: SeedState, now_ns: u64) -> SeedStatus {
+    if s.disabled is .Some(reason) {
+        return SeedStatus.Disabled { reason }
+    }
+    if now_ns < s.backoff_until_ns {
+        return SeedStatus.Backoff { until_ns: s.backoff_until_ns }
+    }
+    SeedStatus.Ready
+}
+
+pub fn SeedState.can_request(s: SeedState, now_ns: u64) -> bool {
+    s.status(now_ns) is .Ready
+}
+
+pub fn SeedState.next_ready_ns(s: SeedState) -> Option<u64> {
+    if s.disabled.is_some() { .None } else { .Some(s.backoff_until_ns) }
+}
+
+/// Resets consecutive transient failure count after a valid piece or response.
+pub fn SeedState.on_success(mut s: SeedState) {
+    if s.disabled.is_none() {
+        s.consecutive_failures = 0u32
+        s.backoff_until_ns = 0u64
+    }
+}
+
+/// Records an HTTP/network failure, applying exponential backoff or permanent disablement.
+pub fn SeedState.on_failure(mut s: SeedState, now_ns: u64, kind: FailureKind) {
+    if s.disabled.is_some() { return }
+    if kind is .Permanent {
+        s.disabled = .Some(DisableReason.PermanentFailure)
+        return
+    }
+    s.consecutive_failures += 1u32
+    if s.policy.max_failures > 0u32 && s.consecutive_failures >= s.policy.max_failures {
+        s.disabled = .Some(DisableReason.TooManyFailures)
+        return
+    }
+    let delay = backoff_delay_ns(s.policy, s.consecutive_failures)
+    s.backoff_until_ns = sat_add(now_ns, delay)
+}
+
+/// Records a piece delivered by this seed that failed hash verification.
+pub fn SeedState.on_bad_piece(mut s: SeedState, now_ns: u64) {
+    if s.disabled.is_some() { return }
+    s.bad_pieces += 1u32
+    if s.policy.max_bad_pieces == 0u32 || s.bad_pieces >= s.policy.max_bad_pieces {
+        s.disabled = .Some(DisableReason.BadPieces)
+        return
+    }
+    s.consecutive_failures += 1u32
+    let delay = backoff_delay_ns(s.policy, s.consecutive_failures)
+    s.backoff_until_ns = sat_add(now_ns, delay)
+}

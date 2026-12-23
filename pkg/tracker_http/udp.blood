@@ -1,0 +1,142 @@
+/// BEP 15 announces over a socket of their own, so nothing here touches the reactor.
+namespace bt.tracker_http
+
+/// Above any useful reply: 20 bytes and 1000 peers (up to 18 bytes each for IPv6).
+const MAX_UDP_REPLY: u64 = 20480
+/// Stray packets read in one go before the clock is looked at again.
+const UDP_BURST: u64 = 64
+
+priv fn unbracket_v6(host: str) -> Option<str> {
+    if host.len() >= 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+        .Some(host[1..host.len() - 1].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn is_private_ip_literal(text: str) -> bool {
+    let bare = unbracket_v6(text) ?? text.clone()
+    if bare.contains("%") { return true }
+    http.is_private(bare)
+}
+
+priv fn resolve_texts(host: str, allow_private_ips: bool) -> Vec<str> needs { std.sys.Dns } fails { AnnounceError } {
+    if unbracket_v6(host) is .Some(bare) {
+        if bare.contains("%") {
+            if !allow_private_ips {
+                fail AnnounceError.Http { detail: "$host is a private address" }
+            }
+            fail AnnounceError.Http { detail: "cannot resolve $host" }
+        }
+        if (try std.sys.Ipv6Addr.parse(bare)).is_ok() {
+            return [bare]
+        }
+        fail AnnounceError.Http { detail: "cannot resolve $host" }
+    }
+    if host.contains("%") {
+        if !allow_private_ips {
+            fail AnnounceError.Http { detail: "$host is a private address" }
+        }
+        fail AnnounceError.Http { detail: "cannot resolve $host" }
+    }
+    if (try std.sys.IpAddr.parse(host)).is_ok() {
+        return [host.clone()]
+    }
+    std.sys.Dns.resolve(host) catch { _ => fail AnnounceError.Http { detail: "cannot resolve $host" } }
+}
+
+/// Resolves `host` to usable IPv4 and IPv6 addresses, refusing private ones unless allowed.
+pub fn resolve(host: str, port: u16, allow_private_ips: bool) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { AnnounceError } {
+    let texts = resolve_texts(host, allow_private_ips)?
+    let out: Vec<std.sys.SocketAddr> = []
+    let refused = false
+    for text in texts {
+        let .Ok(ip) = (try std.sys.IpAddr.parse(text)) else {
+            if !allow_private_ips && is_private_ip_literal(text) { refused = true }
+            continue
+        }
+        if allow_private_ips || !is_private_ip_literal(text) {
+            out.push(std.sys.SocketAddr.from_ip(ip, port))
+        } else {
+            refused = true
+        }
+    }
+    if out.len() > 0 { return out }
+    fail AnnounceError.Http { detail: if refused { "$host is a private address" } else { "$host has no usable address" } }
+}
+
+/// Resolves `host` to its first usable IPv4 address, refusing private ones unless allowed.
+pub fn resolve_v4(host: str, port: u16, allow_private_ips: bool) -> std.sys.SocketAddr needs { std.sys.Dns } fails { AnnounceError } {
+    let texts = resolve_texts(host, allow_private_ips)?
+    let refused = false
+    for text in texts {
+        let .Ok(ip) = (try std.sys.Ipv4Addr.parse(text)) else { continue }
+        if allow_private_ips || !is_private_ip_literal(text) { return std.sys.SocketAddr.v4(ip, port) }
+        refused = true
+    }
+    fail AnnounceError.Http { detail: if refused { "$host is a private address" } else { "$host has no IPv4 address" } }
+}
+
+priv fn pick_udp_addr(addrs: Vec<std.sys.SocketAddr>) -> Option<std.sys.SocketAddr> {
+    for a in addrs {
+        if a.is_v4() { return .Some(a) }
+    }
+    for a in addrs {
+        if a.is_v6() { return .Some(a) }
+    }
+    .None
+}
+
+/// Runs one whole announce, giving up after `options.total_timeout_ms`.
+priv fn announce_udp(url: str, req: bt.tracker.AnnounceRequest, options: HttpOptions) -> bt.tracker.AnnounceResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { AnnounceError } {
+    let end = bt.tracker.parse_udp_url(url) catch { e => fail AnnounceError.Http { detail: "bad tracker address: ${std.text.show(e)}" } }
+    let addrs = resolve(end.host, end.port, options.allow_private_ips)?
+    let .Some(to) = pick_udp_addr(addrs) else {
+        fail AnnounceError.Http { detail: "${end.host} has no usable address" }
+    }
+    let key = std.crypto.SipKey.random() catch { _ => fail AnnounceError.Http { detail: "no randomness" } }
+    let state = bt.tracker.UdpAnnounce.new(req, key, bt.tracker.UDP_MAX_RETRANSMITS, to.is_v6())
+    let result = try exchange(to, move state, options.total_timeout_ms * 1000000)
+    match move result {
+        .Err(e) => fail AnnounceError.Http { detail: e.kind.message() },
+        .Ok(.None) => fail AnnounceError.Http { detail: "udp://${end.host}:${end.port} did not answer" },
+        .Ok(.Some(.Error { message })) => fail AnnounceError.Tracker { detail: "tracker refused: $message" },
+        .Ok(.Some(.Announced { response })) => response,
+    }
+}
+
+priv fn exchange(to: std.sys.SocketAddr, move a: bt.tracker.UdpAnnounce, timeout_ns: u64) -> Option<bt.tracker.UdpOutcome> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let family: std.sys.IpFamily = if to.is_v6() { .V6 } else { .V4 }
+    let bind_addr = if to.is_v6() { std.sys.SocketAddr.unspecified_v6(0) } else { std.sys.SocketAddr.unspecified(0) }
+    let fd = std.sys.Net.socket(family, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, bind_addr)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let wake = match a.poll(now, mut buf) {
+            .GaveUp => { return .None }
+            .Wait { until_ns } => until_ns,
+            .Send { retry_at_ns } => {
+                // A packet the kernel refuses is a lost packet; the retry covers it.
+                let _ = std.sys.Net.send_to(fd, to, buf) ?? 0
+                retry_at_ns
+            }
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(wake, deadline) - std.num.min(now, wake)))?
+        for _ in 0..UDP_BURST {
+            buf.clear()
+            let got = try std.sys.Net.recv_from(fd, mut buf, MAX_UDP_REPLY)
+            let .Ok(info) = got else { break }
+            if info.addr != to { continue }
+            if a.receive(std.sys.Clock.now(), buf) is .Some(outcome) { return .Some(outcome) }
+        }
+    }
+}

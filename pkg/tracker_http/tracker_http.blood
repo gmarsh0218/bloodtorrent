@@ -1,14 +1,17 @@
-/// HTTP/HTTPS tracker client adapter over `pkg/http` (`http.ClientFetch`).
+/// Tracker client adapter: `udp:` announces (see `udp.blood`), HTTPS over `bt.tls_ffi`,
+/// and plain HTTP over `pkg/http` (IPv4) with an IPv6 fallback over `std.sys.Net`.
 ///
 /// Executes single-announce GET requests with redirect following (up to 5 hops), 2 MiB body cap,
 /// cleartext `http://` enabled, and configurable private-address policy (`allow_private_ips`)
-/// applied uniformly to the initial URL and every redirect hop.
+/// applied uniformly to the initial URL and every redirect hop. Keeps announce URL paths and
+/// query parameters (such as passkeys) out of error text.
 namespace bt.tracker_http
 
 priv const MAX_TRACKER_RESPONSE_BYTES: u64 = 2097152 // 2 MiB
+priv const MAX_TRACKER_HEADER_BYTES: u64 = 65536     // 64 KiB
 priv const MAX_TRACKER_REDIRECTS: u32 = 5u32
 
-/// Transport options for HTTP tracker announces.
+/// Transport options for HTTP/HTTPS/UDP tracker announces.
 @derive(Copy, Eq, Show)
 pub struct HttpOptions {
     pub allow_private_ips: bool = false,
@@ -31,59 +34,376 @@ priv fn format_http_status_error(status: u16) -> str {
     }
 }
 
-/// Performs an HTTP/HTTPS tracker announce to `base` and parses the bencoded response.
-///
-/// Uses `http.ClientFetch` with `allow_http: true`, `allow_private_ips` from `options` (enforced
-/// on every redirect hop), a 2 MiB response body limit, and up to 5 redirects. Any non-200 status
-/// fails with [[AnnounceError.Http]]. Only depends on `shareable` `std.sys` services so callers
-/// can invoke it directly from `std.tasks.PoolTasks` worker threads.
-pub fn announce(
-    base: str,
-    req: bt.tracker.AnnounceRequest,
+priv fn effective_port(u: http.Url) -> u16 {
+    if u.port == 0u16 { http.default_port(u.scheme) } else { u.port }
+}
+
+priv fn bare_ip_text(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, .. } => ip.text(),
+        .V6 { ip, .. } => ip.text(),
+    }
+}
+
+priv fn remaining_ns_or_timeout(deadline_ns: u64, origin_label: str) -> u64 needs { std.sys.Clock } fails { AnnounceError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail AnnounceError.Http { detail: "$origin_label timed out" }
+    }
+    deadline_ns - now
+}
+
+priv fn remaining_ms_clamped(deadline_ns: u64, origin_label: str) -> u64 needs { std.sys.Clock } fails { AnnounceError } {
+    let rem_ns = remaining_ns_or_timeout(deadline_ns, origin_label)?
+    let ms = (rem_ns + 999999u64) / 1000000u64
+    let capped = if ms == 0u64 { 1u64 } else if ms > 2147483647u64 { 2147483647u64 } else { ms }
+    capped
+}
+
+priv fn tls_error_text(err: bt.tls_ffi.Error) -> str {
+    match err {
+        .InvalidInput => "invalid HTTPS request",
+        .Io => "TLS I/O error",
+        .Timeout => "timed out",
+        .Verify => "TLS certificate verification failed",
+        .Malformed => "malformed HTTP response",
+        .TooLarge => "response too large",
+        .Truncated => "truncated HTTP response",
+    }
+}
+
+/// Formats `http.ClientError` without including full request URLs or redirect targets that may carry passkeys.
+priv fn client_error_text(err: http.ClientError, origin_label: str) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "$origin_label: invalid url",
+            .InvalidHeader { .. } => "$origin_label: invalid header",
+            .Insecure => "$origin_label: cleartext http refused",
+            .Downgrade { .. } => "$origin_label: https redirect to http refused",
+            .BadRedirect { .. } => "$origin_label: bad redirect",
+            .TooManyRedirects { max } => "$origin_label: more than $max redirects",
+            .Connect { detail } => "$origin_label: connect: $detail",
+            .Dns { host, detail } => "$origin_label: dns $host: $detail",
+            .Tls { detail, .. } => "$origin_label: tls: $detail",
+            .Timeout { .. } => "$origin_label: timed out",
+            .Cancelled => "$origin_label: cancelled",
+            .Transport { detail } => "$origin_label: transport: $detail",
+            .BodyRead { detail } => "$origin_label: body read: $detail",
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => format_http_status_error(status),
+            .BodyTooLarge { seen, max } => "$origin_label: body of $seen bytes over $max",
+            .Decode { detail } => "$origin_label: decode: $detail",
+            .Malformed { detail } => "$origin_label: malformed: $detail",
+        },
+    }
+}
+
+priv fn should_fallback_v6(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Transport { .. } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn host_header_value(u: http.Url) -> str {
+    let def_port = http.default_port(u.scheme)
+    let port = effective_port(u)
+    if port == def_port { u.host.clone() } else { "${u.host}:$port" }
+}
+
+priv fn timespec_from_ns(ns: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (ns / 1_000_000_000u64).to_i64(),
+        nsec: (ns % 1_000_000_000u64).to_i64(),
+    }
+}
+
+priv fn http_get_v6_once(
+    u: http.Url,
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+    max_body_bytes: u64,
+    origin_label: str,
+) -> bt.tls_ffi.Response
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { AnnounceError }
+{
+    let rem_ns = remaining_ns_or_timeout(deadline_ns, origin_label)?
+    let fd = std.sys.Net.connect(addr, .Some(timespec_from_ns(rem_ns))) catch {
+        err => {
+            if err.kind is .TimedOut || std.sys.Clock.now() >= deadline_ns {
+                fail AnnounceError.Http { detail: "$origin_label: timed out" }
+            }
+            fail AnnounceError.Http { detail: "$origin_label: connect: ${err.kind.message()}" }
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        err => fail AnnounceError.Http { detail: "$origin_label: ${err.kind.message()}" },
+    }
+    let poller = std.sys.Poll.open() catch {
+        err => fail AnnounceError.Http { detail: "$origin_label: ${err.kind.message()}" },
+    }
+    defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable)) catch {
+        err => fail AnnounceError.Http { detail: "$origin_label: ${err.kind.message()}" },
+    }
+
+    let req_bytes = std.bytes.Bytes.new()
+    req_bytes.push_str("GET ")
+    req_bytes.push_str(if u.target.is_empty() { "/" } else { u.target })
+    req_bytes.push_str(" HTTP/1.1\r\nHost: ")
+    req_bytes.push_str(host_header_value(u))
+    req_bytes.push_str("\r\nUser-Agent: blood\r\nConnection: close\r\n\r\n")
+
+    let events: Vec<std.sys.PollEvent> = []
+    let sent: u64 = 0u64
+    while sent < req_bytes.len() {
+        let left_ns = remaining_ns_or_timeout(deadline_ns, origin_label)?
+        match (try std.sys.Net.send_from(fd, req_bytes, sent)) {
+            .Ok(n) => { sent += n },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left_ns)) catch {
+                        pe => fail AnnounceError.Http { detail: "$origin_label: ${pe.kind.message()}" },
+                    }
+                } else {
+                    fail AnnounceError.Http { detail: "$origin_label: send: ${err.kind.message()}" }
+                }
+            },
+        }
+    }
+
+    std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
+        err => fail AnnounceError.Http { detail: "$origin_label: ${err.kind.message()}" },
+    }
+
+    let parser = bt.tls_ffi.Parser.new(MAX_TRACKER_HEADER_BYTES, max_body_bytes)
+    let rx = std.bytes.Bytes.new()
+    while !parser.is_done() {
+        let left_ns = remaining_ns_or_timeout(deadline_ns, origin_label)?
+        rx.clear()
+        match (try std.sys.Net.recv_upto(fd, mut rx, 16384u64)) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                parser.feed(rx.view_of()) catch {
+                    perr => fail AnnounceError.Http { detail: "$origin_label: ${tls_error_text(perr)}" },
+                }
+            },
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left_ns)) catch {
+                        pe => fail AnnounceError.Http { detail: "$origin_label: ${pe.kind.message()}" },
+                    }
+                } else {
+                    fail AnnounceError.Http { detail: "$origin_label: recv: ${err.kind.message()}" }
+                }
+            },
+        }
+    }
+    parser.finish() catch {
+        perr => fail AnnounceError.Http { detail: "$origin_label: ${tls_error_text(perr)}" },
+    }
+}
+
+priv fn fetch_https_hop(
+    u: http.Url,
+    addrs: Vec<std.sys.SocketAddr>,
+    deadline_ns: u64,
+    ca_file: str,
+    origin_label: str,
+) -> bt.tls_ffi.Response
+    needs { std.sys.Clock, bt.tls_ffi.Native }
+    fails { AnnounceError }
+{
+    let req_url = http.url_text(u)
+    let last_err: Option<bt.tls_ffi.Error> = .None
+    for addr in addrs {
+        let rem_ms = remaining_ms_clamped(deadline_ns, origin_label)?
+        let opts = bt.tls_ffi.Options {
+            ip: bare_ip_text(addr),
+            total_timeout_ms: rem_ms,
+            max_header_bytes: MAX_TRACKER_HEADER_BYTES,
+            max_body_bytes: MAX_TRACKER_RESPONSE_BYTES,
+            ca_file: ca_file.clone(),
+        }
+        match (try bt.tls_ffi.get(req_url, opts)) {
+            .Ok(resp) => return move resp,
+            .Err(err) => {
+                match err {
+                    .Io => { last_err = .Some(err) },
+                    _ => fail AnnounceError.Http { detail: "$origin_label: ${tls_error_text(err)}" },
+                }
+            },
+        }
+    }
+    let final_err = last_err ?? bt.tls_ffi.Error.Io
+    fail AnnounceError.Http { detail: "$origin_label: ${tls_error_text(final_err)}" }
+}
+
+priv fn fetch_http_v6_hop(
+    u: http.Url,
+    addrs: Vec<std.sys.SocketAddr>,
+    deadline_ns: u64,
+    origin_label: str,
+) -> bt.tls_ffi.Response
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { AnnounceError }
+{
+    let last_err: Option<AnnounceError> = .None
+    for addr in addrs {
+        if !addr.is_v6() { continue }
+        match (try http_get_v6_once(u, addr, deadline_ns, MAX_TRACKER_RESPONSE_BYTES, origin_label)) {
+            .Ok(resp) => return move resp,
+            .Err(err) => { last_err = .Some(err) },
+        }
+    }
+    fail (last_err ?? AnnounceError.Http { detail: "$origin_label: no IPv6 address" })
+}
+
+priv fn fetch_http_hop(
+    u: http.Url,
+    addrs: Vec<std.sys.SocketAddr>,
     options: HttpOptions,
-) -> bt.tracker.AnnounceResponse
+    deadline_ns: u64,
+    origin_label: str,
+) -> bt.tls_ffi.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { AnnounceError }
 {
-    let url = bt.tracker.announce_url(base, req)
-    let timeout = http.ClientTimeout {
-        connect_ms: options.total_timeout_ms,
-        headers_ms: options.total_timeout_ms,
-        total_ms: options.total_timeout_ms,
-        idle_ms: options.total_timeout_ms,
+    let has_v4 = false
+    let has_v6 = false
+    for a in addrs {
+        if a.is_v4() { has_v4 = true } else { has_v6 = true }
     }
-    let http_req = http.ClientRequest.get(url)
+    if !has_v4 && has_v6 {
+        return fetch_http_v6_hop(u, addrs, deadline_ns, origin_label)?
+    }
+
+    let rem_ms = remaining_ms_clamped(deadline_ns, origin_label)?
+    let timeout = http.ClientTimeout {
+        connect_ms: rem_ms,
+        headers_ms: rem_ms,
+        total_ms: rem_ms,
+        idle_ms: rem_ms,
+    }
+    let http_req = http.ClientRequest.get(http.url_text(u))
         .with_timeout(timeout)
         .with_max_response_bytes(MAX_TRACKER_RESPONSE_BYTES)
-
     let fetch_cfg = http.ClientFetchConfig {
         allow_http: true,
         allow_private_ips: options.allow_private_ips,
     }
-    let redirect_cfg = http.RedirectConfig {
-        max_redirects: MAX_TRACKER_REDIRECTS,
-        strip_sensitive_cross_origin: true,
-        allow_https_downgrade: false,
-    }
 
-    let resp: http.ClientResponse = try {
-        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
-            http.execute_with_redirects(http_req, redirect_cfg)?
+    let resp_res = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        try http.Client.execute(http_req)
+    }
+    match move resp_res {
+        .Ok(resp) => bt.tls_ffi.Response {
+            status: resp.status,
+            body: move resp.body,
+            location: resp.header("Location"),
+        },
+        .Err(err) => {
+            if has_v6 && should_fallback_v6(err) && std.sys.Clock.now() < deadline_ns {
+                return fetch_http_v6_hop(u, addrs, deadline_ns, origin_label)?
+            }
+            fail AnnounceError.Http { detail: client_error_text(err, origin_label) }
+        },
+    }
+}
+
+priv fn plan_redirect_hop(
+    u: http.Url,
+    status: u16,
+    location: Option<str>,
+    hops: u32,
+    allow_private_ips: bool,
+) -> Option<(http.Url, Vec<std.sys.SocketAddr>)>
+    needs { std.sys.Dns }
+    fails { AnnounceError }
+{
+    if !http.is_redirect(status) { return .None }
+    let .Some(loc) = location else { return .None }
+    if loc.is_empty() { return .None }
+    let origin_label = http.origin(u)
+    if hops >= MAX_TRACKER_REDIRECTS {
+        fail AnnounceError.Http { detail: "$origin_label: more than $MAX_TRACKER_REDIRECTS redirects" }
+    }
+    let next_u = http.resolve_location(u, loc) catch {
+        _ => fail AnnounceError.Http { detail: "$origin_label: bad redirect" },
+    }
+    if u.scheme is .Https && next_u.scheme is .Http {
+        fail AnnounceError.Http { detail: "$origin_label: https redirect to http refused" }
+    }
+    let next_addrs = resolve(next_u.host, effective_port(next_u), allow_private_ips)?
+    .Some((next_u, next_addrs))
+}
+
+priv fn announce_with_ca(
+    base: str,
+    req: bt.tracker.AnnounceRequest,
+    options: HttpOptions,
+    ca_file: str,
+) -> bt.tracker.AnnounceResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, bt.tls_ffi.Native }
+    fails { AnnounceError }
+{
+    if base.len() >= 4 && std.bytes.eq_ignore_ascii_case(base, 0, 4, "udp:") {
+        return announce_udp(base, req, options)?
+    }
+    let full_url = bt.tracker.announce_url(base, req)
+    let cur = http.parse_url(full_url) catch {
+        http.BadUrl { .. } => fail AnnounceError.Http { detail: "bad tracker url" },
+    }
+    let start_addrs = resolve(cur.host, effective_port(cur), options.allow_private_ips)?
+    let deadline_ns = std.sys.Clock.now() + options.total_timeout_ms * 1_000_000u64
+
+    let final_resp = loop (u: http.Url = cur, addrs: Vec<std.sys.SocketAddr> = start_addrs, hops: u32 = 0u32) {
+        let origin_label = http.origin(u)
+        let resp = match u.scheme {
+            .Https => fetch_https_hop(u, addrs, deadline_ns, ca_file, origin_label)?,
+            .Http => fetch_http_hop(u, addrs, options, deadline_ns, origin_label)?,
         }
-    } catch {
-        // The full URL is long and carries our tracker key, so messages name only the base.
-        err => fail AnnounceError.Http { detail: err.describe().replace(url, base) },
+        if plan_redirect_hop(u, resp.status, resp.location, hops, options.allow_private_ips)? is .Some((next_u, next_addrs)) {
+            continue(next_u, next_addrs, hops + 1u32)
+        }
+        break move resp
     }
 
-    if resp.status != 200u16 {
-        fail AnnounceError.Http { detail: format_http_status_error(resp.status) }
+    if final_resp.status != 200u16 {
+        fail AnnounceError.Http { detail: format_http_status_error(final_resp.status) }
     }
 
     try {
-        bt.tracker.parse_response(resp.bytes())?
+        bt.tracker.parse_response(final_resp.body.view_of())?
     } catch {
         bt.tracker.Error.Refused { reason } => fail AnnounceError.Tracker { detail: "tracker refused: $reason" },
         bt.tracker.Error.InvalidBencode { err } => fail AnnounceError.Tracker { detail: std.text.show(err) },
         bt.tracker.Error.InvalidResponse { detail } => fail AnnounceError.Tracker { detail },
     }
+}
+
+/// Performs a tracker announce to `base` over whichever protocol its scheme names.
+///
+/// HTTPS uses `bt.tls_ffi.get` (TLS 1.2+) with per-hop DNS resolution and private-address
+/// checking. HTTP uses `http.ClientFetch` with `allow_http: true` (falling back to IPv6 over
+/// `std.sys.Net` when no IPv4 address is reachable), `allow_private_ips` from `options`
+/// (enforced on every redirect hop), a 2 MiB response body limit, and up to 5 redirects. Any
+/// non-200 status fails with [[AnnounceError.Http]], keeping URL paths and passkeys out of error
+/// text.
+pub fn announce(
+    base: str,
+    req: bt.tracker.AnnounceRequest,
+    options: HttpOptions,
+) -> bt.tracker.AnnounceResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, bt.tls_ffi.Native }
+    fails { AnnounceError }
+{
+    announce_with_ca(base, req, options, "")?
 }

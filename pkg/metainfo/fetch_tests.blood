@@ -1,0 +1,320 @@
+/// Tests for `bt.metainfo.MetadataFetch`: multi-peer, out-of-order, duplicates, timeouts, liars, fuzzing.
+namespace bt.metainfo
+
+const SEC: u64 = 1000000000
+
+priv fn make_test_info(size: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(size)
+    for i in 0..size {
+        out.push_byte(((i * 131 + 17) % 251).to_u8())
+    }
+    out
+}
+
+priv fn slice_piece(info: [u8], piece: u32) -> [u8] {
+    let start = piece.to_u64() * METADATA_PIECE_LEN
+    let end = std.num.min(start + METADATA_PIECE_LEN, info.len())
+    info[start..end]
+}
+
+test "offer rejects zero and > 16 MiB and accepts boundary sizes" {
+    let f = MetadataFetch.new([0u8; 20])
+    assert !f.offer(1, 0)
+    assert !f.offer(1, MAX_METADATA_BYTES + 1)
+    assert f.active_size() == .None
+
+    assert f.offer(2, 1)
+    assert f.active_size() == .Some(1)
+
+    let f2 = MetadataFetch.new([0u8; 20])
+    assert f2.offer(1, MAX_METADATA_BYTES)
+    assert f2.active_size() == .Some(MAX_METADATA_BYTES)
+}
+
+test "multi-peer out-of-order and duplicate pieces assemble exact info" {
+    // 3 pieces: 16384 + 16384 + 7232 = 40000 bytes
+    let info = make_test_info(40000)
+    let hash = std.crypto.sha1(info)
+    let f = MetadataFetch.new(hash)
+
+    assert f.offer(1, info.len())
+    assert f.offer(2, info.len())
+
+    assert f.next_request(1, 0) == .Some(0)
+    assert f.next_request(2, 0) == .Some(1)
+    assert f.next_request(1, 0) == .Some(2)
+    assert f.next_request(2, 0).is_none()
+
+    // Deliver out of order: piece 2, then duplicate piece 2, then piece 1, then piece 0
+    assert f.data(1, 2, info.len(), slice_piece(info, 2), 100) == .Pending
+    assert f.data(1, 2, info.len(), slice_piece(info, 2), 110) == .Pending
+    assert f.data(2, 1, info.len(), slice_piece(info, 1), 120) == .Pending
+    let res = f.data(1, 0, info.len(), slice_piece(info, 0), 130)
+    assert res == FetchOutcome.Complete { info }
+    assert f.is_done()
+    assert f.next_request(1, 200).is_none()
+}
+
+test "caps in-flight requests per peer and reassigns after timeout" {
+    let info = make_test_info(100000) // 7 pieces
+    let hash = std.crypto.sha1(info)
+    let f = MetadataFetch.new(hash)
+    assert f.offer(1, info.len())
+    assert f.offer(2, info.len())
+
+    // Peer 1 gets at most MAX_IN_FLIGHT_PER_PEER (4) pieces
+    for expected in 0u32..4u32 {
+        assert f.next_request(1, 1000) == .Some(expected)
+    }
+    assert f.next_request(1, 1000).is_none()
+
+    // Peer 2 gets pieces 4, 5, 6, then None while 0..3 are still fresh
+    assert f.next_request(2, 1000) == .Some(4)
+    assert f.next_request(2, 1000) == .Some(5)
+    assert f.next_request(2, 1000) == .Some(6)
+    assert f.next_request(2, 1000).is_none()
+
+    // Before timeout (14s): piece 0..3 are NOT reassigned
+    assert f.next_request(2, 1000 + 14 * SEC).is_none()
+
+    // At timeout (15s): pieces 0..3 become available to peer 2
+    assert f.next_request(2, 1000 + METADATA_REQUEST_TIMEOUT_NS) == .Some(0)
+    assert f.next_request(2, 1000 + METADATA_REQUEST_TIMEOUT_NS) == .Some(1)
+}
+
+test "reject and left free pieces for other peers immediately" {
+    let info = make_test_info(20000) // 2 pieces
+    let hash = std.crypto.sha1(info)
+    let f = MetadataFetch.new(hash)
+    assert f.offer(1, info.len())
+    assert f.offer(2, info.len())
+
+    assert f.next_request(1, 0) == .Some(0)
+    assert f.next_request(2, 0) == .Some(1)
+
+    // Peer 1 rejects piece 0 -> peer 2 can request piece 0 right away; peer 1 is on cooldown
+    f.reject(1, 0, 100)
+    assert f.next_request(1, 100).is_none()
+    assert f.next_request(2, 100) == .Some(0)
+
+    // Peer 2 completes both pieces
+    assert f.data(2, 1, info.len(), slice_piece(info, 1), 200) == .Pending
+    assert f.data(2, 0, info.len(), slice_piece(info, 0), 200) == FetchOutcome.Complete { info: info.clone() }
+
+    // Disconnecting peer frees in-flight pieces and updates active_size if needed
+    let f2 = MetadataFetch.new(hash)
+    assert f2.offer(10, 99999)
+    assert f2.next_request(10, 0) == .Some(0)
+    assert f2.offer(20, info.len())
+    f2.left(10)
+    assert f2.active_size() == .Some(info.len())
+    assert f2.next_request(20, 10) == .Some(0)
+}
+
+test "wrong-length data does not corrupt assembly and repeated bad pieces ban peer" {
+    let info = make_test_info(20000) // 2 pieces
+    let hash = std.crypto.sha1(info)
+    let f = MetadataFetch.new(hash)
+    assert f.offer(1, info.len())
+    assert f.offer(2, info.len())
+
+    assert f.next_request(1, 0) == .Some(0)
+    // First wrong length -> Pending + cooldown, piece 0 not marked received
+    assert f.data(1, 0, info.len(), [1u8, 2, 3], 10) == .Pending
+    // Second wrong length (or out-of-range piece) -> BanPeer
+    assert f.data(1, 99, info.len(), [1u8], 20) == FetchOutcome.BanPeer { peer: 1 }
+    assert f.is_banned(1)
+
+    // Honest peer 2 finishes cleanly
+    assert f.next_request(2, 30) == .Some(0)
+    assert f.next_request(2, 30) == .Some(1)
+    assert f.data(2, 0, info.len(), slice_piece(info, 0), 40) == .Pending
+    assert f.data(2, 1, info.len(), slice_piece(info, 1), 40) == FetchOutcome.Complete { info }
+}
+
+test "lying-size peer does not block honest peer even when liar arrives first" {
+    let info = make_test_info(500)
+    let hash = std.crypto.sha1(info)
+
+    // Case 1: liar claims 100000 first and times out -> honest peer takes over
+    let f1 = MetadataFetch.new(hash)
+    assert f1.offer(1, 100000)
+    assert f1.offer(2, info.len())
+    assert f1.next_request(1, 0) == .Some(0)
+    assert f1.next_request(2, 0).is_none()
+
+    // After timeout, active size rotates to honest peer 2's size
+    assert f1.next_request(2, METADATA_REQUEST_TIMEOUT_NS) == .Some(0)
+    assert f1.data(2, 0, info.len(), slice_piece(info, 0), METADATA_REQUEST_TIMEOUT_NS + 1) == FetchOutcome.Complete { info: info.clone() }
+
+    // Case 2: liar claims 50000 and sends garbage -> SHA-1 fails -> liar banned -> honest peer finishes
+    let f2 = MetadataFetch.new(hash)
+    assert f2.offer(1, 50000) // 4 pieces
+    assert f2.offer(2, info.len())
+    let garbage = [0xAAu8 for _ in 0..METADATA_PIECE_LEN]
+    let garbage_last = [0xAAu8 for _ in 0..(50000 - 3 * METADATA_PIECE_LEN)]
+    for p in 0u32..4u32 {
+        assert f2.next_request(1, 0) == .Some(p)
+        let bytes: [u8] = if p < 3 { garbage } else { garbage_last }
+        let out = f2.data(1, p, 50000, bytes, 10)
+        assert out == .Pending // multi-peer failed -> switched to single-peer on peer 1
+    }
+    // Single-peer tries peer 1 alone; peer 1 sends garbage again -> banned!
+    for p in 0u32..4u32 {
+        assert f2.next_request(1, 20) == .Some(p)
+        let bytes: [u8] = if p < 3 { garbage } else { garbage_last }
+        let out = f2.data(1, p, 50000, bytes, 30)
+        if p < 3 {
+            assert out == .Pending
+        } else {
+            assert out == FetchOutcome.BanPeer { peer: 1 }
+        }
+    }
+    assert f2.is_banned(1)
+    assert f2.next_request(2, 40) == .Some(0)
+    assert f2.data(2, 0, info.len(), slice_piece(info, 0), 50) == FetchOutcome.Complete { info }
+}
+
+test "corrupt-data peer is identified and banned while one honest peer finishes among many liars" {
+    let info = make_test_info(20000) // 2 pieces
+    let hash = std.crypto.sha1(info)
+    let f = MetadataFetch.new(hash)
+
+    // 10 liars + 1 honest peer (peer 99)
+    // Liars 1..5 claim right size (20000) and send corrupt data.
+    // Liars 6..10 claim wrong sizes (30000) and send corrupt or stall.
+    for id in 1u64..=5u64 {
+        assert f.offer(id, info.len())
+    }
+    for id in 6u64..=10u64 {
+        assert f.offer(id, 30000)
+    }
+    assert f.offer(99, info.len())
+
+    let corrupt0 = [0x55u8 for _ in 0..METADATA_PIECE_LEN]
+    let corrupt1 = [0x55u8 for _ in 0..(info.len() - METADATA_PIECE_LEN)]
+
+    // Drive event loop deterministically until completion, tracking banned liars.
+    let banned: Vec<u64> = []
+    let now: u64 = 0
+    let done_info: Option<Vec<u8>> = .None
+    let all_peers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 99]
+
+    for _step in 0..200 {
+        if done_info.is_some() { break }
+        let made_progress = false
+        for pid in all_peers {
+            while f.next_request(pid, now) is .Some(piece) {
+                made_progress = true
+                let out = if pid == 99 {
+                    f.data(pid, piece, info.len(), slice_piece(info, piece), now)
+                } else if pid <= 5 {
+                    let bytes: [u8] = if piece == 0 { corrupt0 } else { corrupt1 }
+                    f.data(pid, piece, info.len(), bytes, now)
+                } else {
+                    // Silent stalling liar on size 30000
+                    FetchOutcome.Pending
+                }
+                match out {
+                    .Complete { info: got } => {
+                        done_info = .Some(got)
+                        break
+                    },
+                    .BanPeer { peer: bad } => {
+                        banned.push(bad)
+                        f.left(bad)
+                    },
+                    .Pending => {}
+                }
+            }
+            if done_info.is_some() { break }
+        }
+        if !made_progress {
+            now += METADATA_REQUEST_TIMEOUT_NS
+        }
+    }
+
+    assert done_info == .Some(info)
+    assert !f.is_banned(99)
+    assert banned.len() >= 1
+    for b in banned {
+        assert b != 99
+    }
+}
+
+test "fuzz property: arbitrary peer sequences never trap and honest peer always finishes" {
+    let info = make_test_info(25000) // 2 pieces
+    let hash = std.crypto.sha1(info)
+    verify.property(seed: 13, trials: 100) { mut t =>
+        let f = MetadataFetch.new(hash)
+        let honest: u64 = 1000
+        let _ = f.offer(honest, info.len())
+        let now: u64 = 0
+
+        // Inject chaotic liars, random offers, data, rejects, disconnects, timeouts
+        for step in 0..60 {
+            let pid = 1 + t.pick(8)
+            let op = t.pick(6)
+            if op == 0 {
+                let sz = if t.pick(2) == 0 { info.len() } else { t.draw<u64>() % (MAX_METADATA_BYTES + 100) }
+                let _ = f.offer(pid, sz)
+            } else if op == 1 {
+                let _ = f.next_request(pid, now)
+            } else if op == 2 {
+                let piece = t.pick(4).to_u32()
+                let total_sz = if t.pick(2) == 0 { info.len() } else { 1 + t.pick(40000) }
+                let blen = t.pick(300)
+                let bytes = [t.draw<u8>() for _ in 0..blen]
+                let _ = f.data(pid, piece, total_sz, bytes, now)
+            } else if op == 3 {
+                f.reject(pid, t.pick(3).to_u32(), now)
+            } else if op == 4 {
+                f.left(pid)
+            } else {
+                now += (1 + t.pick(20)) * SEC
+            }
+            if f.is_done() { break }
+        }
+
+        // Now drive honest peer + any remaining liars until completion
+        let completed = f.is_done()
+        for _ in 0..100 {
+            if f.is_done() {
+                completed = true
+                break
+            }
+            let progressed = false
+            for pid in 1u64..=8u64 {
+                while f.next_request(pid, now) is .Some(piece) {
+                    progressed = true
+                    let sz = f.active_size() ?? info.len()
+                    let plen = if (piece.to_u64() + 1) * METADATA_PIECE_LEN <= sz {
+                        METADATA_PIECE_LEN
+                    } else {
+                        sz - piece.to_u64() * METADATA_PIECE_LEN
+                    }
+                    let junk = [0x11u8 for _ in 0..plen]
+                    if f.data(pid, piece, sz, junk, now) is .Complete { .. } {
+                        completed = true
+                        break
+                    }
+                }
+            }
+            while f.next_request(honest, now) is .Some(piece) {
+                progressed = true
+                match f.data(honest, piece, info.len(), slice_piece(info, piece), now) {
+                    .Complete { info: got } => {
+                        if got != info { return false }
+                        completed = true
+                        break
+                    },
+                    _ => {}
+                }
+            }
+            if !progressed {
+                now += METADATA_REQUEST_TIMEOUT_NS
+            }
+        }
+        completed
+    }
+}

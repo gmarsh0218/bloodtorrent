@@ -1,0 +1,61 @@
+/// One multicast socket per reactor. Only announce public torrents.
+namespace bt.lan_net
+
+pub linear struct Lsd {
+    priv socket: std.os.Fd,
+    priv cookie: str,
+}
+
+priv fn group() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets(bt.lan.LSD_MULTICAST_V4) }
+
+pub fn Lsd.open(cookie: str) -> Lsd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        // IP_MULTICAST_TTL on Linux. The default is also one.
+        if std.os.target() is .Linux { std.os.set_option(fd, 0, 33, 1)? }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "LSD") }
+    let any = std.sys.Ipv4Addr.from_bits(0)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.v4(any, bt.lan.LSD_PORT))?
+    std.sys.Net.join_multicast_v4(fd, group(), any)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    Lsd { socket: move fd, cookie: cookie.clone() }
+}
+
+pub fn Lsd.fd(s: view Lsd) -> std.os.BorrowedFd from { s } { s.socket.borrow() }
+
+pub fn Lsd.close(move s: Lsd) needs { std.sys.Net } {
+    let Lsd { socket, .. } = move s
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn Lsd.receive(s: Lsd, limit: u64) -> Vec<([u8; 20], std.sys.SocketAddr)> needs { std.sys.Net } {
+    let peers: Vec<([u8; 20], std.sys.SocketAddr)> = []
+    let packet = std.bytes.Bytes.new()
+    let cookie = Option.Some(s.cookie.clone())
+    for _ in 0..limit {
+        packet.clear()
+        let info = match (try std.sys.Net.recv_from(s.socket, mut packet, bt.lan.LSD_MAX_PACKET_BYTES + 1)) {
+            .Ok(v) => v,
+            .Err(e) => if e.kind is .WouldBlock { break } else { continue },
+        }
+        let .Ok(.Some(a)) = try bt.lan.parse_lsd(packet, cookie) else { continue }
+        for hash in a.info_hashes { peers.push((hash, info.addr.with_port(a.port))) }
+    }
+    peers
+}
+
+/// Best effort. Return the number of hashes sent before the socket filled.
+pub fn Lsd.announce(s: Lsd, port: u16, info_hashes: [[u8; 20]]) -> u64 needs { std.sys.Net } {
+    let to = std.sys.SocketAddr.v4(group(), bt.lan.LSD_PORT)
+    let packet = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while sent < info_hashes.len() {
+        packet.clear()
+        let n = bt.lan.encode_lsd_v4(port, info_hashes[sent..], .Some(s.cookie.clone()), mut packet) ?? 0
+        if n == 0 || (std.sys.Net.send_to(s.socket, to, packet) ?? 0) != packet.len() { break }
+        sent += n
+    }
+    sent
+}

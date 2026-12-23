@@ -1,4 +1,4 @@
-/// The BEP 3 peer wire protocol: handshake and length-prefixed messages, over bytes only.
+/// The peer wire protocol: handshake and length-prefixed messages, over bytes only.
 ///
 /// Decoding never copies: byte payloads come back as spans into the slice that was decoded.
 namespace bt.wire
@@ -29,7 +29,7 @@ pub struct Span { pub start: u64, pub end: u64 }
 @derive(Copy, Eq, Show)
 pub struct BlockReq { pub piece: u32, pub begin: u32, pub len: u32 }
 
-/// `Unknown` is a well-framed message of a type this client did not negotiate; skip it.
+/// `Unknown` is a well-framed message of a type this codec does not recognize; skip it.
 @derive(Copy, Eq, Show)
 pub enum Msg {
     KeepAlive,
@@ -42,6 +42,13 @@ pub enum Msg {
     Request { req: BlockReq },
     Piece { piece: u32, begin: u32, data: Span },
     Cancel { req: BlockReq },
+    Port { port: u16 },
+    Suggest { piece: u32 },
+    HaveAll,
+    HaveNone,
+    Reject { req: BlockReq },
+    AllowedFast { piece: u32 },
+    Extended { id: u8, payload: Span },
     Unknown { id: u8 },
 }
 
@@ -90,7 +97,14 @@ pub fn decode(rx: [u8], max_len: u64) -> Decoded fails { Error } {
         6 if body.len() == 12 => Msg.Request { req: block_req(body) },
         7 if body.len() > 8 => Msg.Piece { piece: be32(body, 0), begin: be32(body, 4), data: Span { start: 13, end } },
         8 if body.len() == 12 => Msg.Cancel { req: block_req(body) },
-        0 | 1 | 2 | 3 | 4 | 6 | 7 | 8 => fail Error.Malformed { id },
+        9 if body.len() == 2 => Msg.Port { port: be16(body, 0) },
+        13 if body.len() == 4 => Msg.Suggest { piece: be32(body, 0) },
+        14 if body.len() == 0 => Msg.HaveAll,
+        15 if body.len() == 0 => Msg.HaveNone,
+        16 if body.len() == 12 => Msg.Reject { req: block_req(body) },
+        17 if body.len() == 4 => Msg.AllowedFast { piece: be32(body, 0) },
+        20 if body.len() > 0 => Msg.Extended { id: body[0], payload: Span { start: 6, end } },
+        0 | 1 | 2 | 3 | 4 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 17 | 20 => fail Error.Malformed { id },
         _ => Msg.Unknown { id },
     }
     Decoded.Frame { msg, consumed: end }
@@ -115,10 +129,14 @@ priv fn push_bare(mut out: std.bytes.Bytes, id: u8) {
     out.push_byte(id)
 }
 
-pub fn push_have(mut out: std.bytes.Bytes, piece: u32) {
+priv fn push_index(mut out: std.bytes.Bytes, id: u8, piece: u32) {
     out.push_u32_be(5)
-    out.push_byte(4)
+    out.push_byte(id)
     out.push_u32_be(piece)
+}
+
+pub fn push_have(mut out: std.bytes.Bytes, piece: u32) {
+    push_index(mut out, 4, piece)
 }
 
 pub fn push_bitfield(mut out: std.bytes.Bytes, bits: [u8]) {
@@ -144,4 +162,53 @@ pub fn push_piece(mut out: std.bytes.Bytes, piece: u32, begin: u32, data: [u8]) 
     out.push_u32_be(piece)
     out.push_u32_be(begin)
     out.push_bytes(data)
+}
+
+priv fn be16(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+pub fn push_port(mut out: std.bytes.Bytes, port: u16) {
+    out.push_u32_be(3)
+    out.push_byte(9)
+    out.push_u16_be(port)
+}
+
+pub fn push_have_all(mut out: std.bytes.Bytes) { push_bare(mut out, 14) }
+pub fn push_have_none(mut out: std.bytes.Bytes) { push_bare(mut out, 15) }
+pub fn push_reject(mut out: std.bytes.Bytes, req: BlockReq) { push_block_req(mut out, 16, req) }
+
+pub fn push_suggest(mut out: std.bytes.Bytes, piece: u32) {
+    push_index(mut out, 13, piece)
+}
+
+pub fn push_allowed_fast_piece(mut out: std.bytes.Bytes, piece: u32) {
+    push_index(mut out, 17, piece)
+}
+
+pub fn push_extended(mut out: std.bytes.Bytes, id: u8, payload: [u8]) {
+    out.push_u32_be((payload.len() + 2).to_u32())
+    out.push_byte(20)
+    out.push_byte(id)
+    out.push_bytes(payload)
+}
+
+/// BEP 6 in selection order. Bound both the local target and retries for duplicate indices.
+pub fn allowed_fast_set(ip: [u8; 4], info_hash: [u8; 20], pieces: u32, k: u8) -> Vec<u32> {
+    let selected: Vec<u32> = []
+    let target = std.num.min(pieces.to_u64(), k.to_u64())
+    if target == 0 { return selected }
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes([ip[0], ip[1], ip[2], 0u8])
+    seed.push_bytes(info_hash)
+    let digest = std.crypto.sha1(seed)
+    for _ in 0..target * 16 {
+        for i in 0..5 {
+            let piece = be32(digest, i * 4) % pieces
+            if !selected.contains(piece) { selected.push(piece) }
+            if selected.len() == target { return selected }
+        }
+        digest = std.crypto.sha1(digest)
+    }
+    selected
 }

@@ -1,0 +1,196 @@
+namespace bt.metainfo
+
+@derive(Copy, Eq, Show)
+pub struct Sha256Hash { pub bytes: [u8; 32] }
+
+pub fn truncated_hash(hash: [u8; 32]) -> [u8; 20] {
+    let out = [0u8; 20]
+    for i in 0..20 { out[i] = hash[i] }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct PieceLocation { pub file: u64, pub offset: u64, pub size: u64 }
+
+/// File index and file-relative offset for a BEP 52 piece. Alignment gaps are never payload.
+pub fn TorrentMeta.piece_location(m: TorrentMeta, index: u64) -> Option<PieceLocation> {
+    if m.info_hash_v2.is_none() || index >= m.piece_count() { return .None }
+    let start = index * m.piece_length
+    let lo: u64 = 0
+    let hi = m.files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.files[mid].offset <= start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let file = lo - 1
+    let offset = start - m.files[file].offset
+    if offset >= m.files[file].length { return .None }
+    .Some(PieceLocation { file, offset, size: std.num.min(m.piece_length, m.files[file].length - offset) })
+}
+
+pub fn TorrentMeta.piece_sha256(m: TorrentMeta, index: u64) -> Option<[u8; 32]> {
+    let .Some(p) = m.piece_location(index) else { return .None }
+    if m.files[p.file].length <= m.piece_length {
+        let .Some(root) = m.files[p.file].pieces_root else { return .None }
+        return .Some(root.bytes)
+    }
+    let i = p.offset / m.piece_length
+    if i >= m.files[p.file].piece_layer.len() / 32 { return .None }
+    let hash = [0u8; 32]
+    for j in 0..32 { hash[j] = m.files[p.file].piece_layer[i * 32 + j] }
+    .Some(hash)
+}
+
+/// BEP 9 transfers only info. Return file indices still needing a verified piece layer.
+pub fn TorrentMeta.missing_layers(m: TorrentMeta) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.files.len() {
+        if m.files[i].pieces_root.is_some() && m.files[i].length > m.piece_length && m.files[i].piece_layer.is_empty() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn TorrentMeta.install_layer(mut m: TorrentMeta, file: u64, raw: [u8]) fails { MetaError } {
+    if file >= m.files.len() { fail MetaError.BadPieceLayer }
+    let .Some(root) = m.files[file].pieces_root else { fail MetaError.BadPieceLayer }
+    if !bt.hashtree.verify_piece_layer(raw, m.piece_length, m.files[file].length, root.bytes) { fail MetaError.BadPieceLayer }
+    m.files[file].piece_layer.clear()
+    m.files[file].piece_layer.push_bytes(raw)
+}
+
+priv fn is_padding(doc: bt.bencode.Doc, src: [u8], i: u64) -> bool fails { MetaError } {
+    let .Some(attr) = doc.get(src, i, "attr") else { return false }
+    let .Some(flags) = doc.bytes(src, attr) else { fail MetaError.InvalidFieldType }
+    std.bytes.find_byte(flags, 0, flags.len(), 'p') < flags.len()
+}
+
+priv struct Tree {
+    files: Vec<FileEntry>,
+    path: Vec<str>,
+    pieces: u64,
+    path_bytes: u64,
+}
+
+priv fn walk_tree(doc: bt.bencode.Doc, src: [u8], node: u64, depth: u64, size: u64, mut tree: Tree) fails { MetaError } {
+    let end = doc.node(node).after
+    if !(doc.node(node).kind is .Dict) { fail MetaError.InvalidFieldType }
+    if node + 1 == end { fail MetaError.NoFiles }
+    let at = node + 1
+    while at < end {
+        let .Some(key) = doc.bytes(src, at) else { fail MetaError.InvalidFieldType }
+        if key.len() == 0 {
+            if depth == 0 || at != node + 1 || doc.node(at + 1).after != end { fail MetaError.PathConflict }
+            add_file(doc, src, at + 1, size, mut tree)?
+            return
+        }
+        if depth >= 48 { fail MetaError.UnsafePath }
+        tree.path.push(validate_path_component(key)?)
+        walk_tree(doc, src, at + 1, depth + 1, size, mut tree)?
+        let _ = tree.path.pop() catch { NotFound { .. } => fail MetaError.UnsafePath }
+        at = doc.node(at + 1).after
+    }
+}
+
+priv fn add_file(doc: bt.bencode.Doc, src: [u8], node: u64, size: u64, mut tree: Tree) fails { MetaError } {
+    if tree.files.len() >= 100000 { fail MetaError.LengthOverflow }
+    for part in tree.path { tree.path_bytes += part.len() }
+    if tree.path_bytes > 16777216 { fail MetaError.LengthOverflow }
+    if is_padding(doc, src, node)? { fail MetaError.HybridMismatch }
+    let .Some(idx) = doc.get(src, node, "length") else { fail MetaError.MissingField }
+    let .Some(n) = doc.int(idx) else { fail MetaError.InvalidFieldType }
+    if n < 0 { fail MetaError.BadLength }
+    let length = n.to_u64()
+    let root: Option<Sha256Hash> = .None
+    if doc.get(src, node, "pieces root") is .Some(r) {
+        let .Some(raw) = doc.bytes(src, r) else { fail MetaError.InvalidFieldType }
+        if length == 0 || raw.len() != 32 { fail MetaError.BadPieceLayer }
+        let hash = [0u8; 32]
+        for j in 0..32 { hash[j] = raw[j] }
+        root = .Some(Sha256Hash { bytes: hash })
+    } else if length != 0 {
+        fail MetaError.MissingField
+    }
+    let offset = tree.pieces * size
+    if length > 0 { tree.pieces += 1 + (length - 1) / size }
+    // Also bounds amplification when many files reference the same large layer.
+    if tree.pieces > 4194304 { fail MetaError.BadPieceCount }
+    tree.files.push(FileEntry { path: tree.path.clone(), length, offset, pieces_root: root })
+}
+
+/// Strict key order makes file order unambiguous and permits binary search on binary root keys.
+priv fn check_order(doc: bt.bencode.Doc, src: [u8]) fails { MetaError } {
+    for i in 0..doc.len() {
+        if !(doc.node(i).kind is .Dict) { continue }
+        let k = i + 1
+        while k < doc.node(i).after {
+            let next = doc.node(k + 1).after
+            if next < doc.node(i).after {
+                let a = doc.node(k).body
+                let b = doc.node(next).body
+                if !(std.bytes.cmp(src[a.start..a.end], src[b.start..b.end]) is .Less) {
+                    fail MetaError.BadBencode { err: bt.bencode.DecodeError.UnsortedDictKey { at: b.start } }
+                }
+            }
+            k = next
+        }
+    }
+}
+
+priv fn parse_tree(doc: bt.bencode.Doc, src: [u8], info: u64, name: str, size: u64, multi: bool) -> Vec<FileEntry> fails { MetaError } {
+    if !bt.hashtree.valid_piece_length(size) { fail MetaError.BadPieceLength }
+    check_order(doc, src)?
+    let .Some(node) = doc.get(src, info, "file tree") else { fail MetaError.MissingField }
+    let tree = Tree { files: [], path: [], pieces: 0, path_bytes: 0 }
+    // Only a single top-level file omits the torrent name.
+    if multi || (node + 2 < doc.node(node).after && (doc.node(node + 2).after != doc.node(node).after
+        || doc.get(src, node + 2, "").is_none())) {
+        tree.path.push(name.clone())
+    }
+    walk_tree(doc, src, node, 0, size, mut tree)?
+    check_unique_paths(tree.files)?
+    if info != 0 {
+        let .Some(layers) = doc.get(src, 0, "piece layers") else { fail MetaError.BadPieceLayer }
+        read_layers(doc, src, layers, size, mut tree.files)?
+    }
+    tree.files
+}
+
+priv fn read_layers(doc: bt.bencode.Doc, src: [u8], node: u64, size: u64, mut files: Vec<FileEntry>) fails { MetaError } {
+    if !(doc.node(node).kind is .Dict) { fail MetaError.BadPieceLayer }
+    let used: Vec<bool> = []
+    let at = node + 1
+    while at < doc.node(node).after {
+        if !(doc.node(at + 1).kind is .Bytes) || doc.node(at).body.end - doc.node(at).body.start != 32 {
+            fail MetaError.BadPieceLayer
+        }
+        used.push(false)
+        at += 2
+    }
+    for file in mut files {
+        if file.length <= size { continue }
+        let .Some(root) = file.pieces_root else { fail MetaError.BadPieceLayer }
+        let lo: u64 = 0
+        let hi = used.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let key = node + 1 + mid * 2
+            let span = doc.node(key).body
+            match std.bytes.cmp(src[span.start..span.end], root.bytes) {
+                .Less => { lo = mid + 1 }
+                .Greater => { hi = mid }
+                .Equal => {
+                    let .Some(raw) = doc.bytes(src, key + 1) else { fail MetaError.BadPieceLayer }
+                    if !bt.hashtree.verify_piece_layer(raw, size, file.length, root.bytes) { fail MetaError.BadPieceLayer }
+                    file.piece_layer.push_bytes(raw)
+                    used[mid] = true
+                    break
+                }
+            }
+        }
+        if file.piece_layer.is_empty() { fail MetaError.BadPieceLayer }
+    }
+    if used.contains(false) { fail MetaError.BadPieceLayer }
+}

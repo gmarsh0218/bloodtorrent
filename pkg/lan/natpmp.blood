@@ -1,0 +1,457 @@
+/// NAT-PMP (RFC 6886) wire codecs and mapping state machine.
+///
+/// Supports Public Address (opcode 0) and UDP/TCP Port Mapping (opcodes 1, 2), with 250 ms
+/// exponential backoff retries, renewal at half the granted lifetime, mapping deletion on
+/// shutdown, and automatic re-mapping when the gateway's epoch goes backwards.
+namespace bt.lan
+
+pub const NATPMP_PORT: u16 = 5351u16
+pub const NATPMP_VERSION: u8 = 0u8
+pub const NATPMP_DEFAULT_LIFETIME_S: u32 = 7200u32
+pub const NATPMP_BASE_RETRY_NS: u64 = 250_000_000u64
+pub const NATPMP_MAX_RETRIES: u32 = 9u32
+
+priv const OP_PUBLIC_ADDR: u8 = 0u8
+priv const OP_MAP_UDP: u8 = 1u8
+priv const OP_MAP_TCP: u8 = 2u8
+priv const OP_RESP_BIT: u8 = 128u8
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Transport protocol for port mapping.
+@derive(Copy, Eq, Show)
+pub enum TransportProto {
+    Udp,
+    Tcp,
+}
+
+/// NAT-PMP result codes (RFC 6886 §3.5).
+@derive(Copy, Eq, Show)
+pub enum NatPmpResultCode {
+    Success,
+    UnsupportedVersion,
+    NotAuthorized,
+    NetworkFailure,
+    OutOfResources,
+    UnsupportedOpcode,
+    Other { code: u16 },
+}
+
+pub fn NatPmpResultCode.from_u16(code: u16) -> NatPmpResultCode {
+    match code {
+        0u16 => NatPmpResultCode.Success,
+        1u16 => NatPmpResultCode.UnsupportedVersion,
+        2u16 => NatPmpResultCode.NotAuthorized,
+        3u16 => NatPmpResultCode.NetworkFailure,
+        4u16 => NatPmpResultCode.OutOfResources,
+        5u16 => NatPmpResultCode.UnsupportedOpcode,
+        _ => NatPmpResultCode.Other { code },
+    }
+}
+
+pub fn NatPmpResultCode.to_u16(r: NatPmpResultCode) -> u16 {
+    match r {
+        .Success => 0u16,
+        .UnsupportedVersion => 1u16,
+        .NotAuthorized => 2u16,
+        .NetworkFailure => 3u16,
+        .OutOfResources => 4u16,
+        .UnsupportedOpcode => 5u16,
+        .Other { code } => code,
+    }
+}
+
+/// Decoded NAT-PMP gateway response.
+@derive(Copy, Eq, Show)
+pub enum NatPmpResponse {
+    PublicAddress {
+        result: NatPmpResultCode,
+        epoch: u32,
+        external_ip: std.sys.Ipv4Addr,
+    },
+    Mapping {
+        proto: TransportProto,
+        result: NatPmpResultCode,
+        epoch: u32,
+        internal_port: u16,
+        external_port: u16,
+        lifetime_s: u32,
+    },
+}
+
+/// Errors returned while decoding a NAT-PMP response packet.
+@derive(Copy, Eq, Show)
+pub enum NatPmpError {
+    BadLength { expected: u64, got: u64 },
+    InvalidVersion { got: u8 },
+    InvalidOpcode { got: u8 },
+}
+
+/// Next action from [[NatPmpMapper.poll]].
+@derive(Copy, Eq, Show)
+pub enum NatPmpStep {
+    Send { retry_at_ns: u64 },
+    Wait { until_ns: u64 },
+    Done,
+    Failed { result: NatPmpResultCode },
+}
+
+/// Events emitted by [[NatPmpMapper.receive]].
+@derive(Copy, Eq, Show)
+pub enum NatPmpEvent {
+    Mapped {
+        external_port: u16,
+        lifetime_s: u32,
+        epoch: u32,
+    },
+    Unmapped,
+    EpochReset {
+        old_epoch: u32,
+        new_epoch: u32,
+    },
+    Error {
+        result: NatPmpResultCode,
+    },
+}
+
+@derive(Copy)
+priv enum NatPmpPhase {
+    NeedMap { n: u32 },
+    WaitMap { n: u32, deadline_ns: u64 },
+    Mapped { external_port: u16, lifetime_s: u32, renew_at_ns: u64 },
+    NeedDelete { n: u32 },
+    WaitDelete { n: u32, deadline_ns: u64 },
+    Done,
+    Failed { result: NatPmpResultCode },
+}
+
+/// Pure RFC 6886 state machine managing one UDP or TCP port mapping.
+@derive(Copy)
+pub struct NatPmpMapper {
+    priv proto: TransportProto,
+    priv internal_port: u16,
+    priv suggested_external_port: u16,
+    priv desired_lifetime_s: u32,
+    priv max_retries: u32,
+    priv phase: NatPmpPhase,
+    priv last_epoch: Option<u32>,
+    priv has_mapped: bool,
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn be16(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1].to_u16()
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}
+
+priv fn proto_opcode(p: TransportProto) -> u8 {
+    match p {
+        .Udp => OP_MAP_UDP,
+        .Tcp => OP_MAP_TCP,
+    }
+}
+
+priv fn retry_delay_ns(n: u32) -> u64 {
+    let shift: u32 = if n >= NATPMP_MAX_RETRIES { NATPMP_MAX_RETRIES - 1u32 } else { n }
+    NATPMP_BASE_RETRY_NS << shift
+}
+
+/// Encodes a 2-byte NAT-PMP Public Address request.
+pub fn encode_public_address_request(mut out: std.bytes.Bytes) {
+    out.push_byte(NATPMP_VERSION)
+    out.push_byte(OP_PUBLIC_ADDR)
+}
+
+/// Encodes a 12-byte NAT-PMP port mapping request (`lifetime_s == 0` deletes).
+pub fn encode_map_request(
+    proto: TransportProto,
+    internal_port: u16,
+    suggested_external_port: u16,
+    lifetime_s: u32,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte(NATPMP_VERSION)
+    out.push_byte(proto_opcode(proto))
+    out.push_u16_be(0u16)
+    out.push_u16_be(internal_port)
+    out.push_u16_be(suggested_external_port)
+    out.push_u32_be(lifetime_s)
+}
+
+/// Encodes a 12-byte NAT-PMP mapping deletion request (`suggested_external_port = 0`, `lifetime = 0`).
+pub fn encode_delete_request(
+    proto: TransportProto,
+    internal_port: u16,
+    mut out: std.bytes.Bytes,
+) {
+    encode_map_request(proto, internal_port, 0u16, 0u32, mut out)
+}
+
+/// Decodes a NAT-PMP response packet (12 bytes for Public Address, 16 bytes for Map).
+pub fn decode_natpmp_response(pkt: [u8]) -> NatPmpResponse fails { NatPmpError } {
+    if pkt.len() < 4 {
+        fail NatPmpError.BadLength { expected: 12, got: pkt.len() }
+    }
+    if pkt[0] != NATPMP_VERSION {
+        fail NatPmpError.InvalidVersion { got: pkt[0] }
+    }
+    let op = pkt[1]
+    if op == OP_RESP_BIT + OP_PUBLIC_ADDR {
+        if pkt.len() != 12 {
+            fail NatPmpError.BadLength { expected: 12, got: pkt.len() }
+        }
+        let result = NatPmpResultCode.from_u16(be16(pkt, 2))
+        let epoch = be32(pkt, 4)
+        let external_ip = std.sys.Ipv4Addr.from_octets([pkt[8], pkt[9], pkt[10], pkt[11]])
+        return NatPmpResponse.PublicAddress { result, epoch, external_ip }
+    }
+    if op == OP_RESP_BIT + OP_MAP_UDP || op == OP_RESP_BIT + OP_MAP_TCP {
+        if pkt.len() != 16 {
+            fail NatPmpError.BadLength { expected: 16, got: pkt.len() }
+        }
+        let proto = if op == OP_RESP_BIT + OP_MAP_UDP { TransportProto.Udp } else { TransportProto.Tcp }
+        let result = NatPmpResultCode.from_u16(be16(pkt, 2))
+        let epoch = be32(pkt, 4)
+        let internal_port = be16(pkt, 8)
+        let external_port = be16(pkt, 10)
+        let lifetime_s = be32(pkt, 12)
+        return NatPmpResponse.Mapping {
+            proto,
+            result,
+            epoch,
+            internal_port,
+            external_port,
+            lifetime_s,
+        }
+    }
+    fail NatPmpError.InvalidOpcode { got: op }
+}
+
+/// Creates a NAT-PMP mapper for `internal_port`. `max_retries` is clamped to `9` (RFC 6886).
+pub fn NatPmpMapper.new(
+    proto: TransportProto,
+    internal_port: u16,
+    suggested_external_port: u16,
+    lifetime_s: u32,
+    max_retries: u32,
+) -> NatPmpMapper {
+    let clamped_retries = if max_retries == 0u32 {
+        1u32
+    } else if max_retries > NATPMP_MAX_RETRIES {
+        NATPMP_MAX_RETRIES
+    } else {
+        max_retries
+    }
+    let valid_lifetime = if lifetime_s == 0u32 { NATPMP_DEFAULT_LIFETIME_S } else { lifetime_s }
+    let initial_phase = if internal_port == 0u16 {
+        NatPmpPhase.Failed { result: NatPmpResultCode.NotAuthorized }
+    } else {
+        NatPmpPhase.NeedMap { n: 0u32 }
+    }
+    NatPmpMapper {
+        proto,
+        internal_port,
+        suggested_external_port,
+        desired_lifetime_s: valid_lifetime,
+        max_retries: clamped_retries,
+        phase: initial_phase,
+        last_epoch: .None,
+        has_mapped: false,
+    }
+}
+
+/// Earliest `now_ns` when `poll` has work to do, or `None` when stopped/failed.
+pub fn NatPmpMapper.next_poll_ns(m: NatPmpMapper) -> Option<u64> {
+    match m.phase {
+        .NeedMap { .. } | .NeedDelete { .. } => .Some(0u64),
+        .WaitMap { deadline_ns, .. } | .WaitDelete { deadline_ns, .. } => .Some(deadline_ns),
+        .Mapped { renew_at_ns, .. } => .Some(renew_at_ns),
+        .Done | .Failed { .. } => .None,
+    }
+}
+
+/// Returns the gateway's last observed epoch, if any.
+pub fn NatPmpMapper.last_epoch(m: NatPmpMapper) -> Option<u32> { m.last_epoch }
+
+/// Advances the state machine at `now_ns`, writing any outgoing packet to `out` (after clearing it).
+pub fn NatPmpMapper.poll(mut m: NatPmpMapper, now_ns: u64, mut out: std.bytes.Bytes) -> NatPmpStep {
+    match m.phase {
+        .NeedMap { n } => {
+            out.clear()
+            encode_map_request(m.proto, m.internal_port, m.suggested_external_port, m.desired_lifetime_s, mut out)
+            let deadline_ns = sat_add(now_ns, retry_delay_ns(n))
+            m.phase = .WaitMap { n, deadline_ns }
+            NatPmpStep.Send { retry_at_ns: deadline_ns }
+        },
+        .WaitMap { n, deadline_ns } => {
+            if now_ns < deadline_ns {
+                return NatPmpStep.Wait { until_ns: deadline_ns }
+            }
+            let next_n = n + 1u32
+            if next_n >= m.max_retries {
+                m.phase = .Failed { result: NatPmpResultCode.NetworkFailure }
+                return NatPmpStep.Failed { result: NatPmpResultCode.NetworkFailure }
+            }
+            out.clear()
+            encode_map_request(m.proto, m.internal_port, m.suggested_external_port, m.desired_lifetime_s, mut out)
+            let next_deadline = sat_add(now_ns, retry_delay_ns(next_n))
+            m.phase = .WaitMap { n: next_n, deadline_ns: next_deadline }
+            NatPmpStep.Send { retry_at_ns: next_deadline }
+        },
+        .Mapped { renew_at_ns, .. } => {
+            if now_ns < renew_at_ns {
+                return NatPmpStep.Wait { until_ns: renew_at_ns }
+            }
+            out.clear()
+            encode_map_request(m.proto, m.internal_port, m.suggested_external_port, m.desired_lifetime_s, mut out)
+            let deadline_ns = sat_add(now_ns, retry_delay_ns(0u32))
+            m.phase = .WaitMap { n: 0u32, deadline_ns }
+            NatPmpStep.Send { retry_at_ns: deadline_ns }
+        },
+        .NeedDelete { n } => {
+            out.clear()
+            encode_delete_request(m.proto, m.internal_port, mut out)
+            let deadline_ns = sat_add(now_ns, retry_delay_ns(n))
+            m.phase = .WaitDelete { n, deadline_ns }
+            NatPmpStep.Send { retry_at_ns: deadline_ns }
+        },
+        .WaitDelete { n, deadline_ns } => {
+            if now_ns < deadline_ns {
+                return NatPmpStep.Wait { until_ns: deadline_ns }
+            }
+            let next_n = n + 1u32
+            if next_n >= m.max_retries {
+                m.phase = .Done
+                return NatPmpStep.Done
+            }
+            out.clear()
+            encode_delete_request(m.proto, m.internal_port, mut out)
+            let next_deadline = sat_add(now_ns, retry_delay_ns(next_n))
+            m.phase = .WaitDelete { n: next_n, deadline_ns: next_deadline }
+            NatPmpStep.Send { retry_at_ns: next_deadline }
+        },
+        .Done => NatPmpStep.Done,
+        .Failed { result } => NatPmpStep.Failed { result },
+    }
+}
+
+/// Records an observed gateway `epoch` (e.g. from another response or multicast announcement).
+/// If the epoch went backwards while mapped or awaiting a map, schedules immediate remapping and
+/// returns `true`.
+pub fn NatPmpMapper.observe_epoch(mut m: NatPmpMapper, epoch: u32) -> bool {
+    let backwards = if m.last_epoch is .Some(prev) { epoch < prev } else { false }
+    m.last_epoch = .Some(epoch)
+    if backwards {
+        match m.phase {
+            .Mapped { .. } | .WaitMap { .. } | .NeedMap { .. } => {
+                m.phase = .NeedMap { n: 0u32 }
+                return true
+            },
+            .NeedDelete { .. } | .WaitDelete { .. } | .Done | .Failed { .. } => (),
+        }
+    }
+    false
+}
+
+/// Feeds an incoming UDP datagram from the gateway at `now_ns`.
+pub fn NatPmpMapper.receive(mut m: NatPmpMapper, now_ns: u64, pkt: [u8]) -> Option<NatPmpEvent> {
+    let resp = match (try decode_natpmp_response(pkt)) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+
+    match resp {
+        .PublicAddress { result, epoch, .. } => {
+            if result != NatPmpResultCode.Success { return .None }
+            if m.last_epoch is .Some(prev) {
+                if epoch < prev {
+                    m.last_epoch = .Some(epoch)
+                    if m.phase is .Mapped { .. } || m.phase is .WaitMap { .. } {
+                        m.phase = .NeedMap { n: 0u32 }
+                        return .Some(NatPmpEvent.EpochReset { old_epoch: prev, new_epoch: epoch })
+                    }
+                    return .None
+                }
+            }
+            m.last_epoch = .Some(epoch)
+            .None
+        },
+        .Mapping { proto, result, epoch, internal_port, external_port, lifetime_s } => {
+            if proto != m.proto || internal_port != m.internal_port { return .None }
+            let prev_epoch = m.last_epoch
+            let backwards = if prev_epoch is .Some(prev) { epoch < prev } else { false }
+            m.last_epoch = .Some(epoch)
+
+            if m.phase is .Mapped { .. } {
+                if backwards {
+                    let old_ep = prev_epoch ?? 0u32
+                    m.phase = .NeedMap { n: 0u32 }
+                    return .Some(NatPmpEvent.EpochReset { old_epoch: old_ep, new_epoch: epoch })
+                }
+                return .None
+            }
+
+            if m.phase is .WaitDelete { .. } {
+                if result == NatPmpResultCode.Success && lifetime_s == 0u32 {
+                    m.phase = .Done
+                    m.has_mapped = false
+                    return .Some(NatPmpEvent.Unmapped)
+                }
+                if result != NatPmpResultCode.Success {
+                    m.phase = .Done
+                    return .Some(NatPmpEvent.Error { result })
+                }
+                return .None
+            }
+
+            if !(m.phase is .WaitMap { .. }) {
+                return .None
+            }
+
+            if backwards {
+                // Gateway rebooted while our mapping was active/in-flight; explicitly remap.
+                let old_ep = prev_epoch ?? 0u32
+                m.phase = .NeedMap { n: 0u32 }
+                return .Some(NatPmpEvent.EpochReset { old_epoch: old_ep, new_epoch: epoch })
+            }
+
+            if result != NatPmpResultCode.Success {
+                m.phase = .Failed { result }
+                return .Some(NatPmpEvent.Error { result })
+            }
+            if lifetime_s == 0u32 || external_port == 0u16 {
+                let err_res = NatPmpResultCode.NotAuthorized
+                m.phase = .Failed { result: err_res }
+                return .Some(NatPmpEvent.Error { result: err_res })
+            }
+
+            let half_life_ns = (lifetime_s.to_u64() * NS_PER_SEC) / 2u64
+            let renew_at_ns = sat_add(now_ns, half_life_ns)
+            m.has_mapped = true
+            m.suggested_external_port = external_port
+            m.phase = .Mapped { external_port, lifetime_s, renew_at_ns }
+            .Some(NatPmpEvent.Mapped { external_port, lifetime_s, epoch })
+        },
+    }
+}
+
+/// Initiates mapping deletion on shutdown (sending `lifetime = 0`).
+pub fn NatPmpMapper.shutdown(mut m: NatPmpMapper) {
+    if m.has_mapped {
+        m.phase = .NeedDelete { n: 0u32 }
+    } else {
+        match m.phase {
+            .WaitMap { .. } => m.phase = .NeedDelete { n: 0u32 },
+            .NeedDelete { .. } | .WaitDelete { .. } => (),
+            _ => m.phase = .Done,
+        }
+    }
+}

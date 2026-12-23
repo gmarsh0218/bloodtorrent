@@ -1,0 +1,261 @@
+/// Local Service Discovery (BEP 14) message encoder and parser.
+///
+/// Builds and parses `BT-SEARCH * HTTP/1.1` multicast announcements for `239.192.152.143:6771`
+/// (and IPv6 `[ff15::efc0:988f]:6771`), enforcing CRLF framing, bounded sizes, and filtering
+/// of own-cookie echoes, port `0`, and malformed infohashes.
+namespace bt.lan
+
+pub const LSD_MULTICAST_V4: [u8; 4] = [239u8, 192u8, 152u8, 143u8]
+pub const LSD_MULTICAST_V4_STR: str = "239.192.152.143:6771"
+pub const LSD_MULTICAST_V6_STR: str = "[ff15::efc0:988f]:6771"
+pub const LSD_PORT: u16 = 6771u16
+pub const LSD_MAX_ENCODE_BYTES: u64 = 1400
+pub const LSD_MAX_PACKET_BYTES: u64 = 8192
+
+priv const LSD_MAX_HEADERS: u64 = 128
+priv const LSD_MAX_HASHES: u64 = 64
+priv const LSD_MAX_COOKIE_BYTES: u64 = 512
+priv const LSD_INFOHASH_LINE_LEN: u64 = 52 // "Infohash: " (10) + 40 hex + "\r\n" (2)
+
+/// Parsed BEP 14 `BT-SEARCH` announcement.
+@derive(Eq)
+pub struct LsdAnnounce {
+    pub host: str,
+    pub port: u16,
+    pub info_hashes: Vec<[u8; 20]>,
+    pub cookie: Option<str>,
+}
+
+/// Errors returned when encoding or parsing an LSD announcement.
+@derive(Copy, Eq, Show)
+pub enum LsdError {
+    InvalidPort,
+    InvalidCookie,
+    InvalidHost,
+    NoInfoHashes,
+    TooLarge,
+    BadRequestLine,
+    BadLineEnding,
+    BadHeader,
+    TooManyHeaders,
+}
+
+priv fn has_bad_header_bytes(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn has_bad_value_slice(bs: [u8]) -> bool {
+    for b in bs {
+        if (b < 0x20u8 && b != '\t') || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn push_hex20_lower(mut out: std.bytes.Bytes, h: [u8; 20]) {
+    for i in 0..20 {
+        let b = h[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+    }
+}
+
+/// Encodes a BEP 14 `BT-SEARCH` message to `239.192.152.143:6771`, returning how many
+/// infohashes from `info_hashes` fit within `1400` bytes.
+pub fn encode_lsd_v4(
+    port: u16,
+    info_hashes: [[u8; 20]],
+    cookie: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { LsdError } {
+    encode_lsd(LSD_MULTICAST_V4_STR, port, info_hashes, cookie, mut out)?
+}
+
+/// Encodes a BEP 14 `BT-SEARCH` message for `host`, appending at most as many `Infohash`
+/// headers as fit inside `1400` bytes and returning the number of infohashes encoded.
+pub fn encode_lsd(
+    host: str,
+    port: u16,
+    info_hashes: [[u8; 20]],
+    cookie: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { LsdError } {
+    if port == 0u16 { fail LsdError.InvalidPort }
+    if host.is_empty() || has_bad_header_bytes(host) { fail LsdError.InvalidHost }
+    if info_hashes.len() == 0 { fail LsdError.NoInfoHashes }
+    if cookie is .Some(c) {
+        if c.is_empty() || c.len() > LSD_MAX_COOKIE_BYTES || has_bad_header_bytes(c) {
+            fail LsdError.InvalidCookie
+        }
+    }
+
+    let cookie_line_len: u64 = match cookie {
+        .Some(c) => 8 + c.len() + 2, // "cookie: " + c + "\r\n"
+        .None => 0,
+    }
+    let port_str = std.text.show(port)
+    let exact_fixed: u64 = 22 + 6 + host.len() + 2 + 6 + port_str.len() + 2 + cookie_line_len + 2
+    if exact_fixed + LSD_INFOHASH_LINE_LEN > LSD_MAX_ENCODE_BYTES {
+        fail LsdError.TooLarge
+    }
+
+    let max_fit = (LSD_MAX_ENCODE_BYTES - exact_fixed) / LSD_INFOHASH_LINE_LEN
+    let count = if info_hashes.len() < max_fit { info_hashes.len() } else { max_fit }
+
+    out.push_str("BT-SEARCH * HTTP/1.1\r\n")
+    out.push_str("Host: ")
+    out.push_str(host)
+    out.push_str("\r\nPort: ")
+    out.push_str(port_str)
+    out.push_str("\r\n")
+    if cookie is .Some(c) {
+        out.push_str("cookie: ")
+        out.push_str(c)
+        out.push_str("\r\n")
+    }
+    for i in 0..count {
+        out.push_str("Infohash: ")
+        push_hex20_lower(mut out, info_hashes[i])
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    count
+}
+
+priv fn trim_ows(bs: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = bs.len()
+    while start < end && (bs[start] == ' ' || bs[start] == '\t') { start += 1 }
+    while end > start && (bs[end - 1] == ' ' || bs[end - 1] == '\t') { end -= 1 }
+    bs[start..end]
+}
+
+priv fn next_crlf_line(bs: [u8], at: u64) -> ([u8], u64) from { bs } fails { LsdError } {
+    let lf = std.bytes.find_byte(bs, at, bs.len(), '\n')
+    if lf == bs.len() { fail LsdError.BadLineEnding }
+    if lf == at || bs[lf - 1] != '\r' { fail LsdError.BadLineEnding }
+    // Reject bare CR before LF.
+    let cr = std.bytes.find_byte(bs, at, lf - 1, '\r')
+    if cr < lf - 1 { fail LsdError.BadLineEnding }
+    (bs[at..(lf - 1)], lf + 1)
+}
+
+priv fn parse_port_u16(bs: [u8]) -> Option<u16> {
+    if bs.len() == 0 || bs.len() > 5 { return .None }
+    let val: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    if val > 65535 { .None } else { .Some(val.to_u16()) }
+}
+
+priv fn try_parse_infohash(bs: [u8]) -> Option<[u8; 20]> {
+    if bs.len() != 40 { return .None }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        let .Some(hi) = std.enc.hex_nibble(bs[i * 2]) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(bs[i * 2 + 1]) else { return .None }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+priv fn valid_header_name(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for b in name {
+        if b <= 0x20u8 || b >= 0x7fu8 || b == ':' { return false }
+    }
+    true
+}
+
+/// Parses a BEP 14 `BT-SEARCH` datagram.
+///
+/// Enforces CRLF line endings, case-insensitive header names, and packet/header limits.
+/// Returns `None` (ignored) when `cookie` matches `own_cookie`, `Port` is `0`, or no valid
+/// 40-hex `Infohash` header remains after skipping malformed hashes.
+pub fn parse_lsd(pkt: [u8], own_cookie: Option<str>) -> Option<LsdAnnounce> fails { LsdError } {
+    if pkt.len() > LSD_MAX_PACKET_BYTES { fail LsdError.TooLarge }
+    let (req_line, pos) = next_crlf_line(pkt, 0)?
+    let expected_req: [u8] = "BT-SEARCH * HTTP/1.1"
+    if req_line != expected_req { fail LsdError.BadRequestLine }
+
+    let host: Option<str> = .None
+    let saw_port = false
+    let port: u16 = 0u16
+    let cookie: Option<str> = .None
+    let hashes: Vec<[u8; 20]> = []
+    let header_count: u64 = 0
+
+    loop {
+        if pos >= pkt.len() { fail LsdError.BadLineEnding }
+        let (line, next_pos) = next_crlf_line(pkt, pos)?
+        pos = next_pos
+        if line.len() == 0 { break }
+
+        header_count += 1
+        if header_count > LSD_MAX_HEADERS { fail LsdError.TooManyHeaders }
+
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon == line.len() { fail LsdError.BadHeader }
+        let name = line[0..colon]
+        if !valid_header_name(name) { fail LsdError.BadHeader }
+        let val = trim_ows(line[(colon + 1)..line.len()])
+        if has_bad_value_slice(val) { fail LsdError.BadHeader }
+
+        if name.len() == 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, "host") {
+            let h = try {
+                std.text.from_utf8_slice(val)?
+            } catch {
+                std.Malformed { .. } => fail LsdError.BadHeader,
+            }
+            if host.is_none() { host = .Some(h) }
+        } else if name.len() == 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, "port") {
+            let .Some(p) = parse_port_u16(val) else { fail LsdError.InvalidPort }
+            saw_port = true
+            port = p
+        } else if name.len() == 6 && std.bytes.eq_ignore_ascii_case(name, 0, 6, "cookie") {
+            if val.len() > LSD_MAX_COOKIE_BYTES { fail LsdError.TooLarge }
+            let c = try {
+                std.text.from_utf8_slice(val)?
+            } catch {
+                std.Malformed { .. } => fail LsdError.BadHeader,
+            }
+            if cookie.is_none() { cookie = .Some(c) }
+        } else if name.len() == 8 && std.bytes.eq_ignore_ascii_case(name, 0, 8, "infohash") {
+            if try_parse_infohash(val) is .Some(h) {
+                if hashes.len() < LSD_MAX_HASHES && !hashes.contains(h) {
+                    hashes.push(h)
+                }
+            }
+        }
+    }
+
+    // BEP 14 implementations sometimes append an extra CRLF after the blank line.
+    while pos < pkt.len() {
+        if pos + 1 >= pkt.len() || pkt[pos] != '\r' || pkt[pos + 1] != '\n' {
+            fail LsdError.BadLineEnding
+        }
+        pos += 2
+    }
+
+    if own_cookie is .Some(mine) {
+        if !mine.is_empty() {
+            if cookie is .Some(c) && c == mine {
+                return .None
+            }
+        }
+    }
+    if !saw_port { fail LsdError.InvalidPort }
+    if port == 0u16 || hashes.is_empty() { return .None }
+
+    .Some(LsdAnnounce {
+        host: host ?? "",
+        port,
+        info_hashes: hashes,
+        cookie,
+    })
+}

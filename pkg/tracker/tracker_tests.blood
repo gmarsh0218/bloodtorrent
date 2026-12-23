@@ -249,18 +249,19 @@ test "parse_response sanitizes failure reason: lossy UTF-8, strips controls, tru
 }
 
 test "TierList filters schemes, shuffles per tier deterministically, and implements BEP 12 rotation" {
-    let empty = TierList.new([["udp://t1/announce", "ftp://bad"], []], 42u64)
+    let empty = TierList.new([["wss://t1/announce", "ftp://bad"], []], 42u64)
     assert empty.current().is_none()
     assert !empty.fail_current()
     empty.succeed()
     assert empty.current().is_none()
+    assert TierList.new([["udp://t1:80"]], 1u64).current() == Option.Some("udp://t1:80")
 
     let t1 = TierList.new([
-        ["http://a/1", "udp://skip/1", "https://b/2", "http://c/3"],
+        ["http://a/1", "wss://skip/1", "https://b/2", "http://c/3"],
         ["https://d/4", "http://e/5"],
     ], 123u64)
     let t2 = TierList.new([
-        ["http://a/1", "udp://skip/1", "https://b/2", "http://c/3"],
+        ["http://a/1", "wss://skip/1", "https://b/2", "http://c/3"],
         ["https://d/4", "http://e/5"],
     ], 123u64)
     assert t1.current() == t2.current()

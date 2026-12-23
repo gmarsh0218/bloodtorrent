@@ -267,6 +267,23 @@ test "announce_tiers prefers usable announce-list, skips malformed/non-utf8, fal
     assert m3.announce_tiers == []
 }
 
+test "url-list may be one string or a list, and unusable or repeated entries are left out" {
+    let base = build_single_torrent("a", 10, 16384, make_pieces(1), .None, .None)
+    assert parse(base)?.web_seeds == []
+    for (value, want) in [
+        ("12:http://h/x/a", "http://h/x/a"),
+        ("l0:i3e8:http://a8:http://a9:https://be", "http://a https://b"),
+        ("i7e", ""),
+    ] {
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(base.view_of()[..base.len() - 1])
+        out.push_str("8:url-list")
+        out.push_str(value)
+        out.push_byte('e')
+        assert std.text.join(parse(out)?.web_seeds, " ") == want
+    }
+}
+
 test "rejects piece_length bounds, piece count mismatches, negative/zero/overflow lengths, no files, v2-only" {
     let p1 = make_pieces(1)
     let p2 = make_pieces(2)
@@ -340,7 +357,7 @@ test "rejects piece_length bounds, piece count mismatches, negative/zero/overflo
     let empty_path_files: Vec<(i64, Vec<Vec<u8>>)> = [(10, [])]
     assert (try parse(build_multi_torrent("root", 16384, p1, empty_path_files))) == .Err(MetaError.UnsafePath)
 
-    // Hybrid v1+v2 torrent (has meta version 2 + file tree + v1 pieces/length) parses as v1
+    // Hybrid with an empty file tree contradicts the v1 description
     let hybrid = std.bytes.Bytes.new()
     hybrid.push_byte('d')
     bt.bencode.push_string(mut hybrid, "info")
@@ -355,7 +372,7 @@ test "rejects piece_length bounds, piece count mismatches, negative/zero/overflo
     push_kv_bytes(mut hybrid, "pieces", p1)
     hybrid.push_byte('e')
     hybrid.push_byte('e')
-    assert (try parse(hybrid)).is_ok()
+    assert (try parse(hybrid)) == .Err(MetaError.NoFiles)
 
     // Malformed bencode and missing/wrong-typed root/info
     assert (try parse("not-bencode")) is .Err(MetaError.BadBencode { .. })
@@ -363,7 +380,7 @@ test "rejects piece_length bounds, piece count mismatches, negative/zero/overflo
     assert (try parse("de")) == .Err(MetaError.MissingField)
     assert (try parse("d4:infoi5ee")) == .Err(MetaError.InvalidFieldType)
 
-    // v2-only torrent rejected with UnsupportedV2Only
+    // A v2 tree must have at least one file
     let v2 = std.bytes.Bytes.new()
     v2.push_byte('d')
     bt.bencode.push_string(mut v2, "info")
@@ -376,7 +393,7 @@ test "rejects piece_length bounds, piece count mismatches, negative/zero/overflo
     push_kv_int(mut v2, "piece length", 16384)
     v2.push_byte('e')
     v2.push_byte('e')
-    assert (try parse(v2)) == .Err(MetaError.UnsupportedV2Only)
+    assert (try parse(v2)) == .Err(MetaError.NoFiles)
 }
 
 test "rejects unsafe path components and accepts valid edge-case names" {
@@ -541,6 +558,94 @@ test "mutated and arbitrary inputs never trap" {
             }
         }
         let _ = (try parse(src)).is_ok()
+        true
+    }
+}
+
+test "parse_info matches parse bit-for-bit and rejects hash mismatch or invalid info" {
+    let pieces = make_pieces(2)
+    let specs: Vec<(i64, Vec<Vec<u8>>)> = [
+        (16384, [std.bytes.of_str("dir"), std.bytes.of_str("first.bin")]),
+        (500, [std.bytes.of_str("second.bin")]),
+    ]
+    let full = build_multi_torrent("bundle", 16384, pieces, specs)
+    let m_parse = parse(full)?
+    let m_info = parse_info(m_parse.raw_info, m_parse.info_hash, m_parse.announce_tiers)?
+    assert m_info == m_parse
+
+    // Single-file torrent with unsorted keys and extra unknown fields inside `info`
+    let p1 = make_pieces(1)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    push_kv_bytes(mut out, "announce", "http://tracker.example/announce")
+    bt.bencode.push_string(mut out, "info")
+    out.push_byte('d')
+    push_kv_bytes(mut out, "pieces", p1)
+    push_kv_bytes(mut out, "z-extra", "preserve")
+    push_kv_bytes(mut out, "name", "unsorted.dat")
+    push_kv_int(mut out, "piece length", 16384)
+    push_kv_int(mut out, "private", 1)
+    push_kv_int(mut out, "length", 256)
+    out.push_byte('e')
+    out.push_byte('e')
+
+    let m_unsorted = parse(out)?
+    let m_unsorted_info = parse_info(m_unsorted.raw_info, m_unsorted.info_hash, m_unsorted.announce_tiers)?
+    assert m_unsorted_info == m_unsorted
+    assert m_unsorted_info.is_private
+
+    // Wrong info_hash -> HashMismatch
+    let wrong_hash = m_parse.info_hash
+    wrong_hash[0] = wrong_hash[0] ^ 0xFF
+    assert (try parse_info(m_parse.raw_info, wrong_hash, []) ) == .Err(MetaError.HashMismatch)
+
+    // Valid hash of bad/unsafe info dict -> same validation error as parse
+    let bad_info = std.bytes.Bytes.new()
+    bad_info.push_byte('d')
+    push_kv_int(mut bad_info, "length", 10)
+    push_kv_bytes(mut bad_info, "name", "../escape")
+    push_kv_int(mut bad_info, "piece length", 16384)
+    push_kv_bytes(mut bad_info, "pieces", p1)
+    bad_info.push_byte('e')
+    let bad_hash = std.crypto.sha1(bad_info)
+    assert (try parse_info(bad_info, bad_hash, [])) == .Err(MetaError.UnsafePath)
+
+    // Valid hash of non-dict bencode -> InvalidFieldType
+    let list_bytes = "li1ee"
+    assert (try parse_info(list_bytes, std.crypto.sha1(list_bytes), [])) == .Err(MetaError.InvalidFieldType)
+
+    // Valid hash of invalid bencode -> BadBencode
+    let garbage = "not-bencode"
+    assert (try parse_info(garbage, std.crypto.sha1(garbage), [])) is .Err(MetaError.BadBencode { .. })
+}
+
+test "parse_info property: matches parse for generated torrents and never traps on mutated info" {
+    verify.property(seed: 11, trials: 100) { mut t =>
+        let file_count = 1 + t.pick(4)
+        let piece_len = (16 + t.pick(32)) * 1024
+        let total: u64 = 0
+        let specs: Vec<(i64, Vec<Vec<u8>>)> = []
+        for i in 0..file_count {
+            let flen = 1 + t.pick(25000)
+            total = total + flen
+            specs.push((flen.to_i64(), [std.bytes.of_str("f_${i}.bin")]))
+        }
+        let n_pieces = (total - 1) / piece_len + 1
+        let pieces = make_pieces(n_pieces)
+        let src = build_multi_torrent("propinfo", piece_len.to_i64(), pieces, specs)
+        let .Ok(m) = (try parse(src)) else { return false }
+        let .Ok(m2) = (try parse_info(m.raw_info, m.info_hash, m.announce_tiers)) else { return false }
+        if m2 != m { return false }
+
+        // Mutated info bytes with matching hash must never trap
+        let mut_buf = std.bytes.Bytes.new()
+        mut_buf.push_bytes(m.raw_info.view_of())
+        if mut_buf.len() > 0 {
+            let at = t.pick(mut_buf.len())
+            let hole = mut_buf.slice_mut(at, at + 1)
+            hole[0] = t.draw<u8>()
+        }
+        let _ = (try parse_info(mut_buf, std.crypto.sha1(mut_buf), [])).is_ok()
         true
     }
 }

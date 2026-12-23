@@ -8,18 +8,27 @@ namespace bt.engine
 pub enum Job {
     /// Hash a whole piece and, only if it matches, write it.
     Commit { piece: u64, data: Vec<u8> },
-    Read { peer: u64, req: bt.wire.BlockReq },
+    /// Read blocks that follow one another in one piece.
+    Read { peer: u64, reqs: Vec<bt.wire.BlockReq> },
 }
 
 pub struct AnnounceJob { pub url: str, pub req: bt.tracker.AnnounceRequest }
 
+/// A host to look up for the DHT.
+pub struct ResolveJob { pub host: str, pub port: u16 }
+
 pub enum Done {
     Committed { piece: u64, ok: bool },
-    Read { peer: u64, req: bt.wire.BlockReq, data: Vec<u8> },
+    Read { peer: u64, reqs: Vec<bt.wire.BlockReq>, data: Vec<u8> },
     /// The disk refused an operation; the torrent cannot go on.
     DiskFailed { detail: str },
     Announced { response: bt.tracker.AnnounceResponse },
     AnnounceFailed { detail: str },
+    Resolved { addr: Option<std.sys.SocketAddr> },
+    /// A web seed's answer; `peer` is its id when it was asked.
+    Fetched { seed: u64, peer: u64, result: FetchResult },
+    /// The progress was written down, unless there was trouble.
+    Saved { trouble: Option<str> },
 }
 
 /// The channels between the reactor and its workers. The engine bounds how much it has outstanding
@@ -27,22 +36,32 @@ pub enum Done {
 pub linear struct Queues {
     pub jobs: std.sync.Channel<Job>,
     pub announces: std.sync.Channel<AnnounceJob>,
+    pub resolves: std.sync.Channel<ResolveJob>,
+    pub fetches: std.sync.Channel<FetchJob>,
+    /// News of the port the router forwards to us.
+    pub mappings: std.sync.Channel<bt.lan_net.Status>,
     pub done: std.sync.Channel<Done>,
 }
 
 /// Block reads outstanding at once, over all peers.
 const MAX_READS: u64 = 256
 
+/// Most blocks fetched by one read.
+const MAX_RUN: u64 = 8
+
 /// Files each worker keeps open.
 const OPEN_FILES: u64 = 64
 
-/// Queues for a torrent of `pieces` pieces.
+/// Queues for a torrent of at most `pieces` pieces.
 pub fn Queues.new(pieces: u64, options: Options) -> Queues {
     let commits = std.num.min(pieces, options.max_buffered / bt.wire.BLOCK_LEN + 1)
     Queues {
         jobs: std.sync.Channel.new(commits + MAX_READS),
         announces: std.sync.Channel.new(1),
-        done: std.sync.Channel.new(commits + MAX_READS + 1),
+        resolves: std.sync.Channel.new(ROUTERS.len()),
+        fetches: std.sync.Channel.new(MAX_WEB_SEEDS),
+        mappings: std.sync.Channel.new(4),
+        done: std.sync.Channel.new(commits + MAX_READS + ROUTERS.len() + MAX_WEB_SEEDS + 3),
     }
 }
 
@@ -50,12 +69,18 @@ pub fn Queues.new(pieces: u64, options: Options) -> Queues {
 pub fn Queues.close(q: Queues) {
     std.sync.Channel.close(q.jobs)
     std.sync.Channel.close(q.announces)
+    std.sync.Channel.close(q.resolves)
+    std.sync.Channel.close(q.fetches)
+    std.sync.Channel.close(q.mappings)
 }
 
 pub fn Queues.release(move q: Queues) {
-    let Queues { jobs, announces, done } = move q
+    let Queues { jobs, announces, resolves, fetches, mappings, done } = move q
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move announces)
+    std.sync.Channel.release(move resolves)
+    std.sync.Channel.release(move fetches)
+    std.sync.Channel.release(move mappings)
     std.sync.Channel.release(move done)
 }
 
@@ -86,13 +111,15 @@ priv fn run_job(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, move
                 let ok = bt.storage.write_piece(layout, mut cache, piece, data)?
                 Done.Committed { piece, ok }
             }
-            .Read { peer, req } => {
-                let out = std.bytes.Bytes.with_capacity(req.len.to_u64())
-                bt.storage.read_block(layout, mut cache, req.piece.to_u64(), req.begin.to_u64(), req.len.to_u64(), mut out)?
-                Done.Read { peer, req, data: out.into_vec() }
+            .Read { peer, reqs } => {
+                let len: u64 = 0
+                for req in reqs { len += req.len.to_u64() }
+                let out = std.bytes.Bytes.with_capacity(len)
+                bt.storage.read_block(layout, mut cache, reqs[0].piece.to_u64(), reqs[0].begin.to_u64(), len, mut out)?
+                Done.Read { peer, reqs, data: out.into_vec() }
             }
         }
     } catch { e => Done.DiskFailed { detail: io_text(e) } }
 }
 
-priv fn io_text(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }
+fn io_text(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }

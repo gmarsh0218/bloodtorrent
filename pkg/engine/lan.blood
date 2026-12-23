@@ -1,0 +1,48 @@
+/// The local network: finding peers on it (BEP 14), and being reachable from outside it.
+namespace bt.engine
+
+const LAN: std.sys.Token = std.sys.Token { raw: 3 }
+const LAN_INTERVAL: u64 = 300 * SECOND
+const LAN_BURST: u64 = 32
+
+/// Starts looking for peers on the local network. Doing without is better than not running.
+pub fn Engine.join_lan(mut e: Engine) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if e.is_private || !e.lan.is_empty() { return }
+    // The cookie is how we recognise our own announcements.
+    let cookie = std.bytes.Bytes.new()
+    for b in e.draw() { cookie.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    let .Ok(lsd) = (try bt.lan_net.Lsd.open(std.bytes.Bytes.into_str_lossy(move cookie))) else { return }
+    if (try std.sys.Poll.register_fd(mut e.poller, lsd.fd(), LAN, std.sys.Interest.of(.Readable))).is_err() {
+        lsd.close()
+        return
+    }
+    e.lan.push_linear(move lsd)
+}
+
+fn Engine.leave_lan(mut e: Engine) needs { std.sys.Net } {
+    // Closing a descriptor also takes it out of the poller.
+    while (try e.lan.pop_linear()) is .Ok(lsd) { lsd.close() }
+}
+
+fn Engine.read_lan(mut e: Engine) needs { std.sys.Net } {
+    if e.lan.is_empty() { return }
+    for (hash, addr) in e.lan[0].receive(LAN_BURST) {
+        if hash == e.info_hash { e.add_peer(addr, Source.Swarm) }
+    }
+}
+
+fn Engine.tick_lan(mut e: Engine, now: u64) needs { std.sys.Net } {
+    if e.lan.is_empty() || e.orders.paused || now < e.lan_due_ns { return }
+    e.lan_due_ns = now + LAN_INTERVAL
+    let _ = e.lan[0].announce(e.port, [e.info_hash])
+}
+
+/// The port to tell the world, which a router may have chosen for us.
+fn Engine.public_port(e: Engine) -> u16 { e.mapped ?? e.port }
+
+fn Engine.on_mapping(mut e: Engine, status: bt.lan_net.Status) {
+    let before = e.public_port()
+    e.mapped = if status is .Mapped { tcp, .. } { .Some(tcp.port()) } else { .None }
+    // Whoever was told the wrong port should hear the right one soon.
+    if e.public_port() != before && !e.announcing { e.announce_due_ns = 0 }
+}

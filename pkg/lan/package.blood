@@ -1,0 +1,11 @@
+Package {
+    name: "bt.lan"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "xml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

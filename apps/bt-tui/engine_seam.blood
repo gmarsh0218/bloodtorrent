@@ -1,0 +1,89 @@
+/// Runs torrent engines on their own tasks: orders go in through a shared cell, reports come out
+/// through one channel, and neither side ever waits for the other's drawing or disk.
+namespace bt.tui
+
+/// Messages sent from background engine tasks to the UI thread.
+pub enum EngineEvent {
+    Reported { id: u64, report: bt.engine.Report },
+    Finished { id: u64, error: Option<bt.engine.RunError> },
+}
+
+/// Thread-safe handle held by the UI thread to steer one running torrent engine without blocking.
+pub linear struct EngineHandle {
+    pub id: u64,
+    pub orders: std.sync.Shared<std.sync.Mutex<bt.engine.Orders>>,
+}
+
+/// Updates the shared `Orders` for an engine without blocking the UI thread.
+pub fn EngineHandle.set_orders(h: EngineHandle, move orders: bt.engine.Orders) {
+    h.orders.with_mutex() { mut cur =>
+        cur = move orders
+    }
+}
+
+/// Marks `stop = true` in the engine's shared `Orders`.
+pub fn EngineHandle.request_stop(h: EngineHandle) {
+    h.orders.with_mutex() { mut cur =>
+        cur.stop = true
+    }
+}
+
+pub fn EngineHandle.release(move h: EngineHandle) {
+    let EngineHandle { orders, .. } = move h
+    std.sync.Shared.release_mutex(move orders)
+}
+
+/// Formats `bt.engine.RunError` cleanly for display.
+pub fn engine_error_text(err: bt.engine.RunError) -> str {
+    match err {
+        .Disk { detail } => "disk error: $detail",
+        .Network { detail } => "network error: $detail",
+        .Torrent { detail } => "torrent error: $detail",
+        .State { detail } => "state error: $detail",
+    }
+}
+
+/// Formats a 20-byte info hash as 40 lowercase hex characters.
+pub fn format_info_hash(hash: [u8; 20]) -> str {
+    let b = std.bytes.Bytes.with_capacity(40)
+    for byte in hash { b.push_hex(byte.to_u64(), 2, std.enc.Case.Lower) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Payload sent to a forked engine task via `Channel` so tasks never borrow loop-local handles.
+pub linear struct EngineLaunch {
+    pub id: u64,
+    pub want: bt.engine.Want,
+    pub setup: bt.engine.Setup,
+    pub orders: std.sync.Shared<std.sync.Mutex<bt.engine.Orders>>,
+}
+
+/// Receives one `EngineLaunch` from `launch_rx` and runs its torrent engine until stopped.
+pub fn spawn_engine_task(
+    move launch_rx: std.sync.Receiver<EngineLaunch>,
+    move ui_tx: std.sync.Sink<EngineEvent>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs,
+    std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native, terminal.TermWakeSys,
+} {
+    defer std.sync.Sink.release(move ui_tx)
+    let got = try launch_rx.recv()
+    std.sync.Receiver.release(move launch_rx)
+    let .Ok(launch) = move got else { return }
+    let EngineLaunch { id, want, setup, orders } = move launch
+    defer std.sync.Shared.release_mutex(move orders)
+    let res = try {
+        bt.engine.run(move want, setup, .None, { move report =>
+            let _ = ui_tx.send(EngineEvent.Reported { id, report })
+            let _ = waker.wake()
+            orders.with_mutex() { cur => cur.clone() }
+        })?
+    }
+    let err: Option<bt.engine.RunError> = match move res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+    let _ = ui_tx.send(EngineEvent.Finished { id, error: err })
+    let _ = waker.wake()
+}

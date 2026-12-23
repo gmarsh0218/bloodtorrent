@@ -1,0 +1,560 @@
+/// Pure BEP 9 (`ut_metadata`) assembler from multiple peers, resilient to lying or corrupt peers.
+namespace bt.metainfo
+
+/// Size of each BEP 9 metadata piece in bytes (except possibly the final piece).
+pub const METADATA_PIECE_LEN: u64 = 16384
+
+/// Maximum accepted metadata size in bytes (16 MiB).
+pub const MAX_METADATA_BYTES: u64 = 16777216
+
+/// Maximum concurrent in-flight metadata piece requests per peer.
+pub const MAX_IN_FLIGHT_PER_PEER: u64 = 4
+
+/// Time after which an unanswered metadata piece request may be reassigned (15 seconds).
+pub const METADATA_REQUEST_TIMEOUT_NS: u64 = 15000000000
+
+priv const REJECT_COOLDOWN_NS: u64 = 5000000000
+priv const MAX_FETCH_PEERS: u64 = 256
+priv const MAX_BANNED_PEERS: u64 = 1024
+priv const MAX_WRONG_LEN_STRIKES: u32 = 2
+
+/// Result returned by [[MetadataFetch.data]].
+@derive(Eq, Show)
+pub enum FetchOutcome {
+    /// Assembly is still in progress (including after discarding a corrupt multi-peer attempt).
+    Pending,
+    /// All metadata pieces arrived and matched `info_hash`.
+    Complete { info: Vec<u8> },
+    /// A peer delivered corrupt or inconsistent metadata and was banned; the caller should ban it.
+    BanPeer { peer: u64 },
+}
+
+@derive(Copy, Eq, Show)
+priv struct InFlightReq {
+    piece: u32,
+    sent_ns: u64,
+}
+
+priv struct FetchPeer {
+    id: u64,
+    offered_size: u64,
+    in_flight: Vec<InFlightReq>,
+    cooldown_until_ns: u64,
+    wrong_len_strikes: u32,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FetchMode {
+    MultiPeer,
+    SinglePeer { target: Option<u64> },
+    Done,
+}
+
+/// Pure state machine assembling BEP 9 metadata from multiple peers.
+///
+/// Starts optimistically across all peers agreeing on size. If the assembled metadata fails digest verification,
+/// it discards the buffer and switches to verifying one peer at a time so dishonest peers are
+/// isolated and reported via [[FetchOutcome.BanPeer]] while honest peers still finish.
+pub struct MetadataFetch {
+    priv info_hash: [u8; 20],
+    priv sha256: Option<Sha256Hash> = .None,
+    priv check_sha1: bool = true,
+    priv mode: FetchMode,
+    priv active_size: u64,
+    priv buf: Vec<u8>,
+    priv received: Vec<bool>,
+    priv received_count: u64,
+    priv peers: Vec<FetchPeer>,
+    priv banned: Vec<u64>,
+    priv rr_cursor: u64,
+}
+
+/// Creates a new metadata assembler for `info_hash`.
+pub fn MetadataFetch.new(info_hash: [u8; 20]) -> MetadataFetch {
+    MetadataFetch {
+        info_hash,
+        mode: FetchMode.MultiPeer,
+        active_size: 0,
+        buf: [],
+        received: [],
+        received_count: 0,
+        peers: [],
+        banned: [],
+        rr_cursor: 0,
+    }
+}
+
+/// Require both digests for a hybrid link. A routing prefix alone cannot authenticate v2 metadata.
+pub fn MetadataFetch.from_magnet(link: MagnetLink) -> MetadataFetch {
+    let f = MetadataFetch.new(link.info_hash)
+    f.sha256 = link.info_hash_v2
+    f.check_sha1 = link.has_v1
+    f
+}
+
+priv fn MetadataFetch.matches(f: MetadataFetch) -> bool {
+    if f.check_sha1 && std.crypto.sha1(f.buf.view_of()) != f.info_hash { return false }
+    if f.sha256 is .Some(hash) { return std.crypto.sha256(f.buf.view_of()) == hash.bytes }
+    f.check_sha1
+}
+
+/// Whether metadata assembly has completed and verified against `info_hash`.
+pub fn MetadataFetch.is_done(f: MetadataFetch) -> bool {
+    f.mode is .Done
+}
+
+/// Currently active metadata size being assembled, if any.
+pub fn MetadataFetch.active_size(f: MetadataFetch) -> Option<u64> {
+    if f.active_size == 0 { .None } else { .Some(f.active_size) }
+}
+
+/// Whether `peer` has been banned by this fetcher.
+pub fn MetadataFetch.is_banned(f: MetadataFetch, peer: u64) -> bool {
+    f.banned.contains(peer)
+}
+
+/// Registers `peer`'s announced `metadata_size` from its BEP 10 extended handshake.
+///
+/// Rejects `0`, sizes above 16 MiB, banned peers, and conflicting re-announcements.
+pub fn MetadataFetch.offer(mut f: MetadataFetch, peer: u64, size: u64) -> bool {
+    if f.mode is .Done { return false }
+    if size == 0 || size > MAX_METADATA_BYTES { return false }
+    if f.is_banned(peer) { return false }
+
+    if f.find_peer(peer) is .Some(pi) {
+        if f.peers[pi].offered_size == size { return true }
+        // A peer changing its metadata_size mid-connection is dishonest.
+        f.ban_peer_at(pi, 0)
+        return false
+    }
+
+    if f.peers.len() >= MAX_FETCH_PEERS { return false }
+    f.peers.push(FetchPeer {
+        id: peer,
+        offered_size: size,
+        in_flight: [],
+        cooldown_until_ns: 0,
+        wrong_len_strikes: 0,
+    })
+
+    if f.mode is .MultiPeer {
+        if f.active_size == 0 {
+            f.activate_size(size)
+        } else if size != f.active_size && f.received_count == 0 {
+            if f.pick_majority_size(0) is .Some(best) {
+                if best != f.active_size {
+                    f.activate_size(best)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns the next 16384-byte piece index to request from `peer` at `now_ns`, if any.
+pub fn MetadataFetch.next_request(mut f: MetadataFetch, peer: u64, now_ns: u64) -> Option<u32> {
+    if f.mode is .Done { return .None }
+    f.expire_timeouts(now_ns)
+
+    let .Some(pi) = f.find_peer(peer) else { return .None }
+    if now_ns < f.peers[pi].cooldown_until_ns { return .None }
+
+    match f.mode {
+        .Done => .None,
+        .SinglePeer { target } => {
+            f.ensure_single_target(now_ns)
+            let .SinglePeer { target: cur_target } = f.mode else { return .None }
+            let .Some(t) = cur_target else { return .None }
+            if t != peer { return .None }
+            let .Some(cur_pi) = f.find_peer(peer) else { return .None }
+            if now_ns < f.peers[cur_pi].cooldown_until_ns { return .None }
+            if f.peers[cur_pi].in_flight.len() >= MAX_IN_FLIGHT_PER_PEER { return .None }
+            if f.active_size != f.peers[cur_pi].offered_size {
+                f.activate_size(f.peers[cur_pi].offered_size)
+            }
+            for p in 0..f.received.len() {
+                if !f.received[p] && !peer_has_in_flight(f.peers[cur_pi], p.to_u32()) {
+                    let piece = p.to_u32()
+                    f.peers[cur_pi].in_flight.push(InFlightReq { piece, sent_ns: now_ns })
+                    return .Some(piece)
+                }
+            }
+            .None
+        },
+        .MultiPeer => {
+            if f.active_size == 0 {
+                f.activate_size(f.peers[pi].offered_size)
+            }
+            if f.peers[pi].offered_size != f.active_size { return .None }
+            if f.peers[pi].in_flight.len() >= MAX_IN_FLIGHT_PER_PEER { return .None }
+            for p in 0..f.received.len() {
+                if !f.received[p] && !any_peer_in_flight(f.peers, p.to_u32()) {
+                    let piece = p.to_u32()
+                    f.peers[pi].in_flight.push(InFlightReq { piece, sent_ns: now_ns })
+                    return .Some(piece)
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Processes a BEP 9 `data` message from `peer`.
+pub fn MetadataFetch.data(
+    mut f: MetadataFetch,
+    peer: u64,
+    piece: u32,
+    total_size: u64,
+    bytes: [u8],
+    now_ns: u64,
+) -> FetchOutcome {
+    if f.mode is .Done { return FetchOutcome.Pending }
+    let .Some(pi) = f.find_peer(peer) else { return FetchOutcome.Pending }
+
+    if total_size != f.peers[pi].offered_size {
+        f.ban_peer_at(pi, now_ns)
+        return FetchOutcome.BanPeer { peer }
+    }
+
+    if f.mode is .SinglePeer { target } {
+        if !(target is .Some(t) && t == peer) {
+            return FetchOutcome.Pending
+        }
+    }
+
+    if f.active_size == 0 || total_size != f.active_size {
+        return FetchOutcome.Pending
+    }
+
+    let num_pieces = f.received.len()
+    let p_idx = piece.to_u64()
+    if p_idx >= num_pieces {
+        remove_in_flight(mut f.peers[pi].in_flight, piece)
+        return f.record_bad_piece(pi, now_ns)
+    }
+
+    let expected_len = if p_idx + 1 < num_pieces {
+        METADATA_PIECE_LEN
+    } else {
+        f.active_size - p_idx * METADATA_PIECE_LEN
+    }
+    if bytes.len() != expected_len {
+        remove_in_flight(mut f.peers[pi].in_flight, piece)
+        return f.record_bad_piece(pi, now_ns)
+    }
+
+    for p in mut f.peers {
+        remove_in_flight(mut p.in_flight, piece)
+    }
+
+    if !f.received[p_idx] {
+        f.buf.copy_from_slice(p_idx * METADATA_PIECE_LEN, bytes, 0, expected_len)
+        f.received[p_idx] = true
+        f.received_count += 1
+    }
+
+    if f.received_count < num_pieces {
+        return FetchOutcome.Pending
+    }
+
+    if f.matches() {
+        let info = std.mem.take(mut f.buf)
+        f.received.clear()
+        f.active_size = 0
+        f.mode = FetchMode.Done
+        return FetchOutcome.Complete { info }
+    }
+
+    f.discard_assembly()
+    match f.mode {
+        .MultiPeer => {
+            f.mode = FetchMode.SinglePeer { target: .None }
+            f.ensure_single_target(now_ns)
+            FetchOutcome.Pending
+        },
+        .SinglePeer { .. } => {
+            f.ban_peer_at(pi, now_ns)
+            FetchOutcome.BanPeer { peer }
+        },
+        .Done => FetchOutcome.Pending,
+    }
+}
+
+/// Records a BEP 9 `reject` message from `peer` for `piece`.
+pub fn MetadataFetch.reject(mut f: MetadataFetch, peer: u64, piece: u32, now_ns: u64) {
+    if f.mode is .Done { return }
+    let .Some(pi) = f.find_peer(peer) else { return }
+    remove_in_flight(mut f.peers[pi].in_flight, piece)
+    f.peers[pi].cooldown_until_ns = sat_add(now_ns, REJECT_COOLDOWN_NS)
+
+    match f.mode {
+        .SinglePeer { target } => {
+            if target is .Some(t) && t == peer {
+                if f.has_other_ready_peer(peer, now_ns) {
+                    f.discard_assembly()
+                    f.mode = FetchMode.SinglePeer { target: .None }
+                    f.ensure_single_target(now_ns)
+                }
+            }
+        },
+        .MultiPeer => {
+            if f.received_count == 0 && !f.has_ready_peer_for_size(f.active_size, now_ns) {
+                if f.pick_majority_size(now_ns) is .Some(next_sz) {
+                    if next_sz != f.active_size {
+                        f.activate_size(next_sz)
+                    }
+                }
+            }
+        },
+        .Done => {}
+    }
+}
+
+/// Removes `peer` when it disconnects.
+pub fn MetadataFetch.left(mut f: MetadataFetch, peer: u64) {
+    if f.mode is .Done { return }
+    let .Some(pi) = f.find_peer(peer) else { return }
+    let _ = f.peers.try_remove(pi)
+    if pi < f.rr_cursor { f.rr_cursor -= 1 }
+    f.handle_peer_removed(peer, 0)
+}
+
+priv fn MetadataFetch.find_peer(f: MetadataFetch, peer: u64) -> Option<u64> {
+    for i in 0..f.peers.len() {
+        if f.peers[i].id == peer { return .Some(i) }
+    }
+    .None
+}
+
+priv fn MetadataFetch.activate_size(mut f: MetadataFetch, size: u64) {
+    f.active_size = size
+    let num_pieces = (size - 1) / METADATA_PIECE_LEN + 1
+    f.buf = Vec.zeroed_u8(size)
+    f.received = [false for _ in 0..num_pieces]
+    f.received_count = 0
+    for p in mut f.peers {
+        p.in_flight.clear()
+    }
+}
+
+priv fn MetadataFetch.discard_assembly(mut f: MetadataFetch) {
+    f.buf = []
+    f.received = []
+    f.received_count = 0
+    for p in mut f.peers {
+        p.in_flight.clear()
+    }
+}
+
+priv fn MetadataFetch.handle_peer_removed(mut f: MetadataFetch, removed_id: u64, now_ns: u64) {
+    match f.mode {
+        .SinglePeer { target } => {
+            if target is .Some(t) && t == removed_id {
+                f.discard_assembly()
+                f.active_size = 0
+                f.mode = FetchMode.SinglePeer { target: .None }
+                f.ensure_single_target(now_ns)
+            }
+        },
+        .MultiPeer => {
+            if f.active_size != 0 && !f.has_any_peer_for_size(f.active_size) {
+                f.discard_assembly()
+                f.active_size = 0
+                if f.pick_majority_size(now_ns) is .Some(next_sz) {
+                    f.activate_size(next_sz)
+                }
+            }
+        },
+        .Done => {}
+    }
+}
+
+priv fn MetadataFetch.ban_peer_at(mut f: MetadataFetch, pi: u64, now_ns: u64) {
+    let bad_id = f.peers[pi].id
+    if !f.banned.contains(bad_id) {
+        if f.banned.len() >= MAX_BANNED_PEERS {
+            let _ = f.banned.try_remove(0)
+        }
+        f.banned.push(bad_id)
+    }
+    let _ = f.peers.try_remove(pi)
+    if pi < f.rr_cursor { f.rr_cursor -= 1 }
+    f.handle_peer_removed(bad_id, now_ns)
+}
+
+priv fn MetadataFetch.record_bad_piece(mut f: MetadataFetch, pi: u64, now_ns: u64) -> FetchOutcome {
+    f.peers[pi].wrong_len_strikes += 1
+    let peer_id = f.peers[pi].id
+    if f.peers[pi].wrong_len_strikes >= MAX_WRONG_LEN_STRIKES {
+        f.ban_peer_at(pi, now_ns)
+        return FetchOutcome.BanPeer { peer: peer_id }
+    }
+    f.peers[pi].cooldown_until_ns = sat_add(now_ns, REJECT_COOLDOWN_NS)
+    if f.mode is .SinglePeer { target } {
+        if target is .Some(t) && t == peer_id && f.has_other_ready_peer(peer_id, now_ns) {
+            f.discard_assembly()
+            f.mode = FetchMode.SinglePeer { target: .None }
+            f.ensure_single_target(now_ns)
+        }
+    }
+    FetchOutcome.Pending
+}
+
+priv fn MetadataFetch.expire_timeouts(mut f: MetadataFetch, now_ns: u64) {
+    let timed_out_peers: Vec<u64> = []
+    for i in 0..f.peers.len() {
+        let had_timeout = false
+        let keep: Vec<InFlightReq> = []
+        for req in f.peers[i].in_flight {
+            if now_ns >= req.sent_ns && now_ns - req.sent_ns >= METADATA_REQUEST_TIMEOUT_NS {
+                had_timeout = true
+            } else {
+                keep.push(req)
+            }
+        }
+        if had_timeout {
+            f.peers[i].in_flight = keep
+            timed_out_peers.push(f.peers[i].id)
+        }
+    }
+    if timed_out_peers.len() == 0 { return }
+
+    match f.mode {
+        .MultiPeer => {
+            if f.active_size != 0 && f.has_ready_peer_for_other_size(f.active_size, now_ns) {
+                let active_timed_out = false
+                for i in 0..f.peers.len() {
+                    if f.peers[i].offered_size == f.active_size && timed_out_peers.contains(f.peers[i].id) {
+                        f.peers[i].cooldown_until_ns = sat_add(now_ns, REJECT_COOLDOWN_NS)
+                        active_timed_out = true
+                    }
+                }
+                if active_timed_out && !f.has_ready_peer_for_size(f.active_size, now_ns) {
+                    if f.pick_majority_size(now_ns) is .Some(next_sz) {
+                        if next_sz != f.active_size {
+                            f.activate_size(next_sz)
+                        }
+                    }
+                }
+            }
+        },
+        .SinglePeer { target } => {
+            if target is .Some(t) && timed_out_peers.contains(t) {
+                if f.has_other_ready_peer(t, now_ns) {
+                    if f.find_peer(t) is .Some(ti) {
+                        f.peers[ti].cooldown_until_ns = sat_add(now_ns, REJECT_COOLDOWN_NS)
+                    }
+                    f.discard_assembly()
+                    f.active_size = 0
+                    f.mode = FetchMode.SinglePeer { target: .None }
+                }
+            }
+        },
+        .Done => {}
+    }
+}
+
+priv fn MetadataFetch.ensure_single_target(mut f: MetadataFetch, now_ns: u64) {
+    let .SinglePeer { target } = f.mode else { return }
+    if target is .Some(t) {
+        if f.find_peer(t) is .Some(ti) {
+            if now_ns >= f.peers[ti].cooldown_until_ns { return }
+        }
+    }
+    if f.peers.len() == 0 {
+        f.mode = FetchMode.SinglePeer { target: .None }
+        return
+    }
+    let n = f.peers.len()
+    let start = f.rr_cursor % n
+    for off in 0..n {
+        let idx = (start + off) % n
+        if now_ns >= f.peers[idx].cooldown_until_ns {
+            let chosen = f.peers[idx].id
+            let chosen_size = f.peers[idx].offered_size
+            f.rr_cursor = idx + 1
+            f.mode = FetchMode.SinglePeer { target: .Some(chosen) }
+            f.activate_size(chosen_size)
+            return
+        }
+    }
+    f.mode = FetchMode.SinglePeer { target: .None }
+}
+
+priv fn MetadataFetch.has_any_peer_for_size(f: MetadataFetch, size: u64) -> bool {
+    for p in f.peers {
+        if p.offered_size == size { return true }
+    }
+    false
+}
+
+priv fn MetadataFetch.has_ready_peer_for_size(f: MetadataFetch, size: u64, now_ns: u64) -> bool {
+    for p in f.peers {
+        if p.offered_size == size && now_ns >= p.cooldown_until_ns { return true }
+    }
+    false
+}
+
+priv fn MetadataFetch.has_ready_peer_for_other_size(f: MetadataFetch, size: u64, now_ns: u64) -> bool {
+    for p in f.peers {
+        if p.offered_size != size && now_ns >= p.cooldown_until_ns { return true }
+    }
+    false
+}
+
+priv fn MetadataFetch.has_other_ready_peer(f: MetadataFetch, exclude: u64, now_ns: u64) -> bool {
+    for p in f.peers {
+        if p.id != exclude && now_ns >= p.cooldown_until_ns { return true }
+    }
+    false
+}
+
+priv fn MetadataFetch.pick_majority_size(f: MetadataFetch, now_ns: u64) -> Option<u64> {
+    let best_size: Option<u64> = .None
+    let best_count: u64 = 0
+    for i in 0..f.peers.len() {
+        if now_ns < f.peers[i].cooldown_until_ns { continue }
+        let sz = f.peers[i].offered_size
+        let count: u64 = 0
+        for j in 0..f.peers.len() {
+            if now_ns >= f.peers[j].cooldown_until_ns && f.peers[j].offered_size == sz {
+                count += 1
+            }
+        }
+        // Prefer keeping current `active_size` on a tie.
+        if count > best_count || (count == best_count && sz == f.active_size && best_size.is_some()) {
+            best_count = count
+            best_size = .Some(sz)
+        }
+    }
+    best_size
+}
+
+priv fn peer_has_in_flight(p: FetchPeer, piece: u32) -> bool {
+    for req in p.in_flight {
+        if req.piece == piece { return true }
+    }
+    false
+}
+
+priv fn any_peer_in_flight(peers: Vec<FetchPeer>, piece: u32) -> bool {
+    for p in peers {
+        if peer_has_in_flight(p, piece) { return true }
+    }
+    false
+}
+
+priv fn remove_in_flight(mut in_flight: Vec<InFlightReq>, piece: u32) {
+    let i: u64 = 0
+    while i < in_flight.len() {
+        if in_flight[i].piece == piece {
+            let _ = in_flight.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}

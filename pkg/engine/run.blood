@@ -6,6 +6,10 @@ pub enum RunError {
     Disk { detail: str },
     /// Listening or polling failed.
     Network { detail: str },
+    /// The metadata a magnet link led to is not a torrent we can use.
+    Torrent { detail: str },
+    /// Everything went well, but the progress could not be written down for next time.
+    State { detail: str },
 }
 
 /// Longest a turn sleeps, and so how often `on_status` runs when nothing happens.
@@ -14,20 +18,28 @@ const TURN_NS: u64 = 250000000
 /// Pieces one recheck task covers.
 const CHECK_BATCH: u64 = 16
 
-priv fn make_layout(meta: bt.metainfo.TorrentMeta, root: str) -> bt.storage.Layout {
+fn new_layout(meta: bt.metainfo.TorrentMeta, root: str) -> bt.storage.Layout {
     let files = [bt.storage.FileSpec { path: f.path.clone(), length: f.length } for f in meta.files]
-    bt.storage.Layout.new(root, files, meta.piece_length, meta.pieces.clone())
+    if meta.info_hash_v2.is_none() { return bt.storage.Layout.new(root, files, meta.piece_length, meta.pieces.clone()) }
+    for i in 0..files.len() { files[i].offset = .Some(meta.files[i].offset) }
+    let roots: Vec<u8> = []
+    // Without them all, a hybrid still has its v1 hashes.
+    if meta.missing_layers().is_empty() {
+        for i in 0..meta.piece_count() { if meta.piece_sha256(i) is .Some(hash) { roots.push_bytes(hash) } }
+    }
+    bt.storage.Layout.aligned(root, files, meta.piece_length, meta.total_length, meta.pieces.clone(), roots)
 }
 
-/// Which pieces are already on disk and correct, checked in parallel.
-priv fn recheck(layout: bt.storage.Layout) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let starts: Vec<u64> = []
+/// Which of `pieces` are on disk and correct, checked in parallel.
+fn recheck(layout: bt.storage.Layout, pieces: [u64]) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let groups: Vec<Vec<u64>> = []
     let at: u64 = 0
-    while at < layout.piece_count() {
-        starts.push(at)
-        at += CHECK_BATCH
+    while at < pieces.len() {
+        let end = std.num.min(at + CHECK_BATCH, pieces.len())
+        groups.push(std.slice.to_vec(pieces[at..end]))
+        at = end
     }
-    let batches = std.tasks.par_map(starts, { from => check_batch(layout, from) })
+    let batches = std.tasks.par_map(groups, { group => check_batch(layout, group) })
     let have: Vec<bool> = []
     for b in move batches {
         match move b {
@@ -38,12 +50,12 @@ priv fn recheck(layout: bt.storage.Layout) -> Vec<bool> needs { std.sys.Fs, std.
     have
 }
 
-priv fn check_batch(layout: bt.storage.Layout, from: u64) -> Result<Vec<bool>, std.sys.IoError> needs { std.sys.Fs } {
+priv fn check_batch(layout: bt.storage.Layout, pieces: [u64]) -> Result<Vec<bool>, std.sys.IoError> needs { std.sys.Fs } {
     let cache = bt.storage.FileCache.new(8)
     defer bt.storage.FileCache.close(move cache)
     let scratch = std.bytes.Bytes.new()
     let flags: Vec<bool> = []
-    for piece in from..std.num.min(from + CHECK_BATCH, layout.piece_count()) {
+    for piece in pieces {
         match (try bt.storage.check_piece(layout, mut cache, piece, mut scratch)) {
             .Ok(ok) => flags.push(ok),
             .Err(e) => { return .Err(e) }
@@ -53,7 +65,7 @@ priv fn check_batch(layout: bt.storage.Layout, from: u64) -> Result<Vec<bool>, s
 }
 
 /// Announces jobs one at a time until the queues close.
-priv fn announce_worker(jobs: std.sync.Channel<AnnounceJob>, done: std.sync.Channel<Done>, waker: std.sys.Waker, http: bt.tracker_http.HttpOptions) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn announce_worker(jobs: std.sync.Channel<AnnounceJob>, done: std.sync.Channel<Done>, waker: std.sys.Waker, http: bt.tracker_http.HttpOptions) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, bt.tls_ffi.Native } {
     loop {
         let next: Option<AnnounceJob> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
         let .Some(job) = move next else { return }
@@ -65,63 +77,289 @@ priv fn announce_worker(jobs: std.sync.Channel<AnnounceJob>, done: std.sync.Chan
     }
 }
 
-/// Downloads and seeds `meta` under `root` until `on_status` answers false or `stop` becomes
-/// readable, connecting to `peers` as well as whatever the tracker offers. `on_status` gets the state and the last tracker error
-/// several times a second. Returns with everything written and synced.
+/// Looks up host names one at a time until the queues close.
+priv fn resolve_worker(jobs: std.sync.Channel<ResolveJob>, done: std.sync.Channel<Done>, waker: std.sys.Waker, allow_private_ips: bool) needs { std.sys.Dns } {
+    loop {
+        let next: Option<ResolveJob> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(job) = move next else { return }
+        let addr = (try bt.tracker_http.resolve_v4(job.host, job.port, allow_private_ips)).ok()
+        let _ = done.send(Done.Resolved { addr })
+        waker.wake()
+    }
+}
+
+/// Writes snapshots until `saves` closes.
+priv fn keeper(shelf: Shelf, layout: bt.storage.Layout, saves: std.sync.Channel<Snapshot>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Fs } {
+    loop {
+        let next: Option<Snapshot> = try { .Some(saves.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(shot) = move next else { return }
+        let _ = done.send(Done.Saved { trouble: shelf.keep(layout, move shot) })
+        waker.wake()
+    }
+}
+
+/// What to download.
+pub enum Want {
+    Torrent { meta: bt.metainfo.TorrentMeta },
+    Magnet { link: bt.metainfo.MagnetLink },
+}
+
+pub struct Setup {
+    /// Directory to download into.
+    pub root: str,
+    pub options: Options,
+    /// Peers to connect to besides those the trackers and the DHT find.
+    pub peers: Vec<std.sys.SocketAddr>,
+    /// Nodes to join the DHT through besides the well-known ones.
+    pub dht_nodes: Vec<std.sys.SocketAddr>,
+    pub http: bt.tracker_http.HttpOptions,
+    /// Look for peers on the local network.
+    pub lan: bool = false,
+    /// Ask the router to forward our port.
+    pub map_port: bool = false,
+    /// The file that remembers progress between runs, or empty to remember nothing.
+    pub state: str,
+}
+
+pub struct Report {
+    pub status: Status,
+    /// The torrent's name, or empty until it is known.
+    pub name: str,
+    /// Trouble that does not stop the torrent, such as a tracker that does not answer.
+    pub note: str,
+    /// Every file, in order, but only in the first report after they are known.
+    pub files: Vec<FileInfo>,
+}
+
+pub struct FileInfo { pub path: str, pub length: u64 }
+
+/// How often progress is written down while pieces are coming in.
+const SAVE_INTERVAL: u64 = 60 * SECOND
+
+priv fn network(e: std.sys.IoError) -> RunError { RunError.Network { detail: io_text(e) } }
+
+/// Downloads and seeds one torrent until `on_report` says stop or `stop` becomes readable.
+/// `on_report` is called several times a second. Returns with everything written and synced.
 pub fn run(
-    meta: bt.metainfo.TorrentMeta,
-    root: str,
-    options: Options,
-    peers: [std.sys.SocketAddr],
-    http: bt.tracker_http.HttpOptions,
+    move want: Want,
+    setup: Setup,
     stop: Option<std.os.BorrowedFd>,
-    on_status: (Status, str) -> bool from { on_status },
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } fails { RunError } {
-    let layout = make_layout(meta, root)
-    let have = try {
-        let flags = recheck(layout)?
-        let cache = bt.storage.FileCache.new(8)
-        defer bt.storage.FileCache.close(move cache)
-        bt.storage.prepare(layout, mut cache)?
-        flags
-    } catch { e => fail RunError.Disk { detail: io_text(e) } }
-    let engine = Engine.open(meta, options, have) catch { e => fail RunError.Network { detail: "cannot listen on ${options.listen.text()}: ${e.kind.message()}" } }
+    on_report: (move Report) -> Orders from { on_report },
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native } fails { RunError } {
+    let shelf = Shelf.new(setup.state) catch { e => fail RunError.Network { detail: io_text(e) } }
+    let remembered = shelf.dht()
+    let dht_id: Option<[u8; 20]> = if remembered is .Some(d) { .Some(d.id) } else { .None }
+
+    let sought: Option<bt.metainfo.MagnetLink> = .None
+    let name = ""
+    let hints: Vec<std.sys.SocketAddr> = []
+    let plan: Option<Plan> = .None
+    match move want {
+        .Torrent { meta } => plan = .Some(new_plan(move meta, setup.root, shelf) catch { e => fail RunError.Disk { detail: io_text(e) } }),
+        .Magnet { link } => {
+            if link.name is .Some(n) { name = n.clone() }
+            for p in link.peers { if (try std.sys.SocketAddr.parse(p)) is .Ok(addr) { hints.push(addr) } }
+            // An earlier run may have fetched the metadata already.
+            if shelf.info(link.info_hash) is .Some(raw) {
+                if recall(link, raw) is .Some(meta) {
+                    plan = .Some(new_plan(meta, setup.root, shelf) catch { e => fail RunError.Disk { detail: io_text(e) } })
+                }
+            }
+            sought = .Some(link)
+        }
+    }
+
+    let opened = if plan is .Some(p) {
+        try Engine.open(p.meta, setup.options, p.have, dht_id)
+    } else if sought is .Some(link) {
+        try Engine.open_magnet(link, setup.options, dht_id)
+    } else {
+        fail RunError.Torrent { detail: "nothing to download" }
+    }
+    let engine = match move opened {
+        .Ok(e) => move e,
+        .Err(e) => fail RunError.Network { detail: "cannot listen on ${setup.options.listen.text()}: ${e.kind.message()}" },
+    }
     defer Engine.close(move engine)
-    if stop is .Some(fd) { engine.stop_on(fd) catch { e => fail RunError.Network { detail: io_text(e) } } }
-    let waker = engine.waker() catch { e => fail RunError.Network { detail: io_text(e) } }
+    if stop is .Some(fd) { engine.stop_on(fd) catch { e => fail network(e) } }
+    let waker = engine.waker() catch { e => fail network(e) }
     defer std.sys.Waker.release(move waker)
-    let q = Queues.new(meta.piece_count(), options)
+    let q = Queues.new(std.u64.MAX, setup.options)
     defer Queues.release(move q)
-    for addr in peers { engine.add_peer(addr) }
+    for addr in setup.peers { engine.add_peer(addr, Source.User) }
+    for addr in hints { engine.add_peer(addr, Source.Swarm) }
+    engine.add_dht_nodes(setup.dht_nodes)
+    if setup.lan { engine.join_lan() }
+    if remembered is .Some(d) {
+        let known: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(n.ip), n.port) for n in d.nodes]
+        engine.add_dht_nodes(known)
+    }
 
     // A fork may capture a channel but not the linear struct that owns it.
-    let jobs = q.jobs
     let announces = q.announces
+    let resolves = q.resolves
+    let fetches = q.fetches
+    let mappings = q.mappings
     let done = q.done
+    let http = setup.http
+    let map_port = setup.map_port
+    let port = engine.port()
+    // Peers never tell us of web seeds, so by now we know whether there can be any.
+    let web = if plan is .Some(p) { !p.meta.web_seeds.is_empty() } else if sought is .Some(link) { !link.web_seeds.is_empty() } else { false }
+    let problem: Option<RunError> = .None
+    scope {
+        let a = fork { announce_worker(announces, done, waker, http) }
+        let r = fork { resolve_worker(resolves, done, waker, http.allow_private_ips) }
+        let f = fork { if web { fetch_worker(fetches, done, waker, http.allow_private_ips) } }
+        let g = fork { if web { fetch_worker(fetches, done, waker, http.allow_private_ips) } }
+        let m = fork { if map_port { bt.lan_net.map_ports(port, bt.lan_net.Options {}, mappings, waker) } }
+        problem = try {
+            let going = true
+            while going && plan.is_none() {
+                going = engine.step(q, name, on_report)?
+                let .Some(link) = sought else { break }
+                let whole = engine.take_layers()
+                if engine.take_metadata() is .Some(raw) {
+                    let meta = from_link(link, raw) catch { e => fail RunError.Torrent { detail: std.text.show(e) } }
+                    // A hybrid can do without them.
+                    if meta.pieces.is_empty() && !meta.missing_layers().is_empty() { engine.want_layers(move meta) } else { whole = .Some(move meta) }
+                }
+                if move whole is .Some(meta) {
+                    let p = new_plan(move meta, setup.root, shelf) catch { e => fail RunError.Disk { detail: io_text(e) } }
+                    engine.begin(q, p.meta, p.have)
+                    plan = .Some(move p)
+                }
+            }
+            if going { if plan is .Some(p) { engine.transfer(q, p, shelf, waker, on_report)? } }
+            Option<RunError>.None
+        } catch { e => .Some(e) }
+        q.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move r)
+        std.tasks.Task.join_ok(move f)
+        std.tasks.Task.join_ok(move g)
+        std.tasks.Task.join_ok(move m)
+    }
+    // Politely leave the swarm, saying first if we finished in it; nobody waits long for a tracker that does not answer.
+    let last_words: Vec<bt.tracker.Event> = if engine.owes_completed() { [bt.tracker.Event.Completed, bt.tracker.Event.Stopped] } else { [bt.tracker.Event.Stopped] }
+    for word in last_words {
+        let .Some(job) = engine.announce_job(word) else { break }
+        let _ = (try bt.tracker_http.announce(job.url, job.req, bt.tracker_http.HttpOptions { total_timeout_ms: 3000, ..http })).is_ok()
+    }
+    if problem is .Some(e) { fail e }
+}
+
+/// Reports, then takes one turn. False once it is time to stop.
+priv fn Engine.step(mut e: Engine, q: Queues, name: str, on_report: (move Report) -> Orders from { on_report }) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RunError } {
+    if e.stopping() { return false }
+    let orders = on_report(Report { status: e.status(), name: name.clone(), note: e.note(), files: std.mem.take(mut e.news) })
+    if orders.stop { return false }
+    e.obey(q, orders)
+    e.turn(q, TURN_NS) catch { err => fail network(err) }
+    if e.failure() is .Some(detail) { fail RunError.Disk { detail } }
+    true
+}
+
+/// Moves data until told to stop, then waits for the disk and writes down where things stand.
+priv fn Engine.transfer(mut e: Engine, q: Queues, plan: Plan, shelf: Shelf, waker: std.sys.Waker, on_report: (move Report) -> Orders from { on_report }) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { RunError } {
+    let jobs = q.jobs
+    let done = q.done
+    let layout = plan.layout
+    let saves: std.sync.Channel<Snapshot> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move saves)
+    let kept: Vec<u8> = []
+    let save_due_ns = std.sys.Clock.now()
     let problem: Option<RunError> = .None
     scope {
         let a = fork { disk_worker(layout, jobs, done, waker) }
         let b = fork { disk_worker(layout, jobs, done, waker) }
-        let c = fork { announce_worker(announces, done, waker, http) }
-        while problem.is_none() && !engine.stopping() && on_status(engine.status(), engine.tracker_note()) {
-            problem = try {
-                engine.turn(q, TURN_NS)?
-                Option<RunError>.None
-            } catch { e => Option<RunError>.Some(RunError.Network { detail: io_text(e) }) }
-            if engine.failure() is .Some(detail) { problem = .Some(RunError.Disk { detail }) }
-        }
+        let c = fork { keeper(shelf, layout, saves, done, waker) }
+        problem = try {
+            while e.step(q, plan.meta.name, on_report)? {
+                let now = std.sys.Clock.now()
+                if now < save_due_ns { continue }
+                save_due_ns = now + SAVE_INTERVAL
+                let bits = e.torrent.bitfield()
+                // One still waiting to be written means the disk is slow; this one can wait too.
+                if kept.view_of() != bits && saves.try_send(e.snapshot(plan, kept)).is_ok() { kept = std.slice.to_vec(bits) }
+            }
+            Option<RunError>.None
+        } catch { err => .Some(err) }
         q.close()
+        std.sync.Channel.close(saves)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
     }
-    // A sync that failed while the workers were stopping is still a disk error.
-    while q.done.try_recv() is .Ok(last) {
-        if move last is .DiskFailed { detail } { problem = .Some(RunError.Disk { detail }) }
+    // Pieces finished, and syncs that failed, while the workers were stopping.
+    e.take_done(q)
+    if problem is .Some(err) { fail err }
+    if e.failure() is .Some(detail) { fail RunError.Disk { detail } }
+    if shelf.keep(layout, e.snapshot(plan, kept)) is .Some(detail) { fail RunError.State { detail } }
+}
+
+/// Checks metadata that peers sent, and adds what only the link knows.
+priv fn from_link(link: bt.metainfo.MagnetLink, raw: [u8]) -> bt.metainfo.TorrentMeta fails { bt.metainfo.MetaError } {
+    let meta = link.parse_info(raw, magnet_tiers(link))?
+    meta.web_seeds = link.web_seeds.clone()
+    meta
+}
+
+/// What to keep of a torrent so its magnet link works at once next time: the info dictionary, or a
+/// small torrent file around it when there are piece hashes to go with it.
+fn to_remember(meta: bt.metainfo.TorrentMeta) -> Vec<u8> {
+    if !meta.pieces.is_empty() { return meta.raw_info.clone() }
+    let roots: Vec<([u8; 32], u64)> = []
+    for i in 0..meta.files.len() {
+        if meta.files[i].piece_layer.is_empty() { continue }
+        if meta.files[i].pieces_root is .Some(root) { roots.push((root.bytes, i)) }
     }
-    // Politely leave the swarm; nobody waits long for a tracker that does not answer.
-    if engine.announce_job(bt.tracker.Event.Stopped) is .Some(job) {
-        let _ = try bt.tracker_http.announce(job.url, job.req, bt.tracker_http.HttpOptions { total_timeout_ms: 3000, ..http })
+    roots.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d4:info")
+    out.push_bytes(meta.raw_info)
+    out.push_str("12:piece layersd")
+    for k in 0..roots.len() {
+        let (root, i) = roots[k]
+        // Files with the same contents share an entry.
+        if k > 0 { if roots[k - 1].0 == root { continue } }
+        bt.bencode.push_string(mut out, root)
+        bt.bencode.push_string(mut out, meta.files[i].piece_layer)
     }
-    if problem is .Some(e) { fail e }
+    out.push_str("ee")
+    out.into_vec()
+}
+
+/// The torrent `link` names, from what [[bt.engine.to_remember]] kept.
+fn recall(link: bt.metainfo.MagnetLink, raw: [u8]) -> Option<bt.metainfo.TorrentMeta> {
+    if (try from_link(link, raw)) is .Ok(meta) {
+        return if meta.pieces.is_empty() && !meta.missing_layers().is_empty() { .None } else { .Some(meta) }
+    }
+    let .Ok(whole) = (try bt.metainfo.parse(raw)) else { return .None }
+    // Checks the hashes the link names.
+    let .Ok(named) = (try from_link(link, whole.raw_info)) else { return .None }
+    whole.announce_tiers = named.announce_tiers.clone()
+    whole.web_seeds = named.web_seeds.clone()
+    .Some(whole)
+}
+
+/// Where the torrent stands. `kept` is the bitfield last written down, empty if none was.
+priv fn Engine.snapshot(e: Engine, plan: Plan, kept: [u8]) -> Snapshot needs { std.sys.Clock } {
+    let bits = std.slice.to_vec(e.torrent.bitfield())
+    let count = plan.meta.piece_count()
+    let fresh: Vec<u64> = []
+    for i in 0..count { if bit(bits, i) && (kept.is_empty() || !bit(kept, i)) { fresh.push(i) } }
+    let trackers: Vec<str> = []
+    for tier in plan.meta.announce_tiers { for url in tier { if trackers.len() < 1024 && url.len() <= 8192 { trackers.push(url.clone()) } } }
+    Snapshot {
+        info_hash: e.info_hash,
+        piece_count: count,
+        bits,
+        fresh,
+        uploaded: plan.uploaded + e.uploaded,
+        downloaded: plan.downloaded + e.downloaded,
+        raw_info: if kept.is_empty() { .Some(to_remember(plan.meta)) } else { .None },
+        trackers,
+        dht: e.dht_state(),
+    }
 }

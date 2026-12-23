@@ -3,8 +3,10 @@ Package {
     entry: "bt.main"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     deps: [
-        Dep { name: "bt.engine", source: .Path { path: "../../pkg/engine" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bt.engine", source: .Path { path: "../../pkg/engine" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bt.tls_ffi", source: .Path { path: "../../pkg/tls_ffi" }, allow_ffi: true, caps: [.Clock, .Fs, .Net] }
         Dep { name: "bt.metainfo", source: .Path { path: "../../pkg/metainfo" } }
-        Dep { name: "bt.tracker_http", source: .Path { path: "../../pkg/tracker_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bt.tracker_http", source: .Path { path: "../../pkg/tracker_http" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    ffi: Ffi { symbols: ["bt_tls_open", "bt_tls_read", "bt_tls_close"] }
 }

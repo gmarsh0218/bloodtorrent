@@ -1,0 +1,262 @@
+/// Sync payload files before saving. Close and reopen after a database error:
+/// a failed publish may already have reached disk.
+namespace bt.resume
+
+@derive(Copy, Eq, Show)
+pub enum Error { Database(bsqlite.Error), Schema, Invalid, Missing, Io }
+
+pub linear struct Store { priv db: bsqlite.Database }
+
+/// File length in bytes and signed modification time in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub length: u64, pub mtime: i64 }
+
+@derive(Eq, Show)
+pub struct Saved {
+    pub piece_count: u64,
+    pub bits: Vec<u8>,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub stamps: Vec<Stamp>,
+    pub raw_info: Vec<u8>,
+    pub trackers: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Node { pub id: [u8; 20], pub ip: [u8; 4], pub port: u16 }
+
+@derive(Eq, Show)
+pub struct Dht { pub id: [u8; 20], pub nodes: Vec<Node> }
+
+priv const SCHEMA: str = "CREATE TABLE bt_resume(k BLOB PRIMARY KEY, v BLOB NOT NULL)"
+priv const MAX_INFO: u64 = 67108864
+priv const MAX_FILES: u64 = 1000000
+priv const MAX_COUNT: u64 = MAX_INFO / 20
+priv const MAX_TOTAL: u64 = 9223372036854775807
+
+pub fn Store.open(path: str, key: std.crypto.SipKey) -> Store needs { std.sys.Fs } fails { Error } {
+    let exists = std.sys.Fs.exists(path) catch { _ => fail Error.Io }
+    let db = bsqlite.Database.open_rw_with_key(path, key) catch { e => fail Error.Database(e) }
+    errdefer bsqlite.Database.close(move db)
+    if !exists {
+        let _ = db.exec("PRAGMA journal_mode=WAL; BEGIN; $SCHEMA; INSERT INTO bt_resume VALUES (x'76',1); COMMIT") catch { e => fail Error.Database(e) }
+    }
+    let schema = db.query("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL LIMIT 2") catch { e => fail Error.Database(e) }
+    let .Some(.Text(sql)) = schema.cell(0, 0) else { fail Error.Schema }
+    if schema.len() != 1 || sql != std.bytes.of_str(SCHEMA) { fail Error.Schema }
+    // 'v' is the schema version. The typed query API only accepts SELECTs.
+    let version = db.query("SELECT v FROM bt_resume WHERE k=x'76'") catch { e => fail Error.Database(e) }
+    let .Some(.Int(v)) = version.cell(0, 0) else { fail Error.Schema }
+    if v != 1 { fail Error.Schema }
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL") catch { e => fail Error.Database(e) }
+    Store { db: move db }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn validate_bits(bits: [u8], count: u64) fails { Error } {
+    if count > MAX_COUNT || bits.len() != (count + 7) / 8 { fail Error.Invalid }
+    if count % 8 != 0 && (bits[count / 8] << (count % 8).to_u8()) != 0 { fail Error.Invalid }
+}
+
+/// BEP 3 bit order. A changed file invalidates both boundary pieces, even
+/// when other files sharing those pieces still match. `starts` says where each
+/// file begins, in order; there may be gaps between them.
+pub fn trusted_bits(bits: [u8], saved: [Stamp], current: [Option<Stamp>], starts: [u64], lengths: [u64], piece_length: u64) -> Vec<u8> fails { Error } {
+    if piece_length == 0 || lengths.len() != saved.len() || saved.len() != current.len() || starts.len() != lengths.len() { fail Error.Invalid }
+    let total: u64 = 0
+    for i in 0..lengths.len() {
+        if lengths[i] == 0 { continue }
+        if starts[i] < total || lengths[i] > std.u64.MAX - starts[i] { fail Error.Invalid }
+        total = starts[i] + lengths[i]
+    }
+    let count = if total == 0 { 0u64 } else { (total - 1) / piece_length + 1 }
+    validate_bits(bits, count)?
+    let out = std.slice.to_vec(bits)
+    for i in 0..lengths.len() {
+        if lengths[i] > 0 && (saved[i].length != lengths[i] || current[i] != Option.Some(saved[i])) {
+            for p in (starts[i] / piece_length)..=((starts[i] + lengths[i] - 1) / piece_length) {
+                out[p / 8] &= ~(128u8 >> (p % 8).to_u8())
+            }
+        }
+    }
+    out
+}
+
+// Prefix torrent keys with 'm' or 'p' so a progress write never has to
+// rewrite a large info dictionary. The single DHT record has key 'd'.
+priv fn record_key(kind: u8, hash: [u8; 20]) -> Vec<u8> {
+    let k: Vec<u8> = [kind]
+    k.push_bytes(hash)
+    k
+}
+
+// SQLite checks WAL frames, but a checkpointed page can still suffer bit
+// rot. Include the row key to detect records fetched under the wrong hash.
+priv fn seal(key: [u8], data: [u8]) -> bsqlite.OwnedVal {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(key)
+    out.push_bytes(data)
+    let digest = std.crypto.sha256(out)
+    out.push_bytes(digest)
+    bsqlite.OwnedVal.Blob(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn unseal(rows: bsqlite.RowSet, index: u64, key: [u8]) -> Vec<u8> fails { Error } {
+    let .Some(.Blob(v)) = rows.cell(index, 0) else { fail Error.Invalid }
+    if v.len() < key.len() + 32 || v[..key.len()] != key { fail Error.Invalid }
+    let end = v.len() - 32
+    let digest = std.crypto.sha256(v[..end])
+    if digest[..] != v[end..] { fail Error.Invalid }
+    v.slice(key.len(), end)
+}
+
+priv fn Store.read(mut s: Store, key: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let rows = s.db.query_params("SELECT v FROM bt_resume WHERE k=?", [bsqlite.OwnedVal.Blob(key.clone())]) catch { e => fail Error.Database(e) }
+    if rows.is_empty() { return .None }
+    .Some(unseal(rows, 0, key)?)
+}
+
+priv fn encode_progress(count: u64, bits: [u8], up: u64, down: u64, stamps: [Stamp]) -> Vec<u8> fails { Error } {
+    validate_bits(bits, count)?
+    if stamps.len() > MAX_FILES { fail Error.Invalid }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(count)
+    out.push_u64_be(std.num.min(up, MAX_TOTAL))
+    out.push_u64_be(std.num.min(down, MAX_TOTAL))
+    out.push_bytes(bits)
+    for f in stamps {
+        out.push_u64_be(f.length)
+        out.push_u64_be(f.mtime.to_u64())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_progress(data: [u8]) -> Saved fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(piece_count) = r.u64_be() else { fail Error.Invalid }
+    let .Some(uploaded) = r.u64_be() else { fail Error.Invalid }
+    let .Some(downloaded) = r.u64_be() else { fail Error.Invalid }
+    if piece_count > MAX_COUNT || uploaded > MAX_TOTAL || downloaded > MAX_TOTAL { fail Error.Invalid }
+    let .Some(b) = r.take((piece_count + 7) / 8) else { fail Error.Invalid }
+    validate_bits(b, piece_count)?
+    let bits = std.slice.to_vec(b)
+    if r.remaining() % 16 != 0 || r.remaining() / 16 > MAX_FILES { fail Error.Invalid }
+    let stamps: Vec<Stamp> = []
+    while !r.is_empty() {
+        let .Some(length) = r.u64_be() else { fail Error.Invalid }
+        let .Some(mtime) = r.i64_be() else { fail Error.Invalid }
+        stamps.push(Stamp { length, mtime })
+    }
+    Saved { piece_count, bits, uploaded, downloaded, stamps, raw_info: [], trackers: [] }
+}
+
+priv fn encode_meta(state: Saved) -> Vec<u8> fails { Error } {
+    if state.raw_info.len() > MAX_INFO || state.trackers.len() > 1024 { fail Error.Invalid }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(state.piece_count)
+    out.push_u64_be(state.stamps.len())
+    out.push_u64_be(state.raw_info.len())
+    out.push_bytes(state.raw_info)
+    for url in state.trackers {
+        if url.len() > 8192 { fail Error.Invalid }
+        out.push_u16_be(url.len().to_u16())
+        out.push_str(url)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_meta(data: [u8], mut state: Saved) fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(count) = r.u64_be() else { fail Error.Invalid }
+    let .Some(files) = r.u64_be() else { fail Error.Invalid }
+    if count != state.piece_count || files != state.stamps.len() { fail Error.Invalid }
+    let .Some(n) = r.u64_be() else { fail Error.Invalid }
+    if n > MAX_INFO { fail Error.Invalid }
+    let .Some(raw) = r.take(n) else { fail Error.Invalid }
+    state.raw_info = std.slice.to_vec(raw)
+    while !r.is_empty() {
+        let .Some(size) = r.u16_be() else { fail Error.Invalid }
+        if size > 8192 || state.trackers.len() >= 1024 { fail Error.Invalid }
+        let .Some(url) = r.take(size.to_u64()) else { fail Error.Invalid }
+        state.trackers.push(std.text.from_utf8_slice(url) catch { _ => fail Error.Invalid })
+    }
+}
+
+/// One multi-row statement publishes both records in one WAL transaction.
+pub fn Store.save(mut s: Store, info_hash: [u8; 20], state: Saved) needs { std.sys.Fs } fails { Error } {
+    let m = record_key('m', info_hash)
+    let p = record_key('p', info_hash)
+    let meta = seal(m, encode_meta(state)?)
+    let progress = seal(p, encode_progress(state.piece_count, state.bits, state.uploaded, state.downloaded, state.stamps)?)
+    let args: Vec<bsqlite.OwnedVal> = [.Blob(move m), move meta, .Blob(move p), move progress]
+    let _ = s.db.exec_params("INSERT OR REPLACE INTO bt_resume VALUES (?,?),(?,?)", args) catch { e => fail Error.Database(e) }
+}
+
+/// Update a previously saved torrent. The engine serializes writes per hash.
+pub fn Store.save_progress(mut s: Store, info_hash: [u8; 20], bits: [u8], up: u64, down: u64, stamps: [Stamp]) needs { std.sys.Fs } fails { Error } {
+    let p = record_key('p', info_hash)
+    let .Some(data) = s.read(p)? else { fail Error.Missing }
+    let old = decode_progress(data)?
+    if stamps.len() != old.stamps.len() { fail Error.Invalid }
+    let v = seal(p, encode_progress(old.piece_count, bits, up, down, stamps)?)
+    let changed = s.db.exec_params("UPDATE bt_resume SET v=? WHERE k=?", [move v, bsqlite.OwnedVal.Blob(move p)]) catch { e => fail Error.Database(e) }
+    if changed != 1 { fail Error.Missing }
+}
+
+/// For a magnet, first parse and verify the cached dictionary to learn the piece count.
+pub fn Store.load_info(mut s: Store, info_hash: [u8; 20]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let .Some(state) = s.snapshot(info_hash)? else { return .None }
+    .Some(state.raw_info)
+}
+
+priv fn Store.snapshot(mut s: Store, info_hash: [u8; 20]) -> Option<Saved> needs { std.sys.Fs } fails { Error } {
+    let m = record_key('m', info_hash)
+    let p = record_key('p', info_hash)
+    let args: Vec<bsqlite.OwnedVal> = [.Blob(m.clone()), .Blob(p.clone())]
+    let rows = s.db.query_params("SELECT v FROM bt_resume WHERE k IN (?,?) ORDER BY k", args) catch { e => fail Error.Database(e) }
+    if rows.is_empty() { return .None }
+    if rows.len() != 2 { fail Error.Invalid }
+    let state = decode_progress(unseal(rows, 1, p)?)?
+    decode_meta(unseal(rows, 0, m)?, mut state)?
+    .Some(move state)
+}
+
+/// Validate the exact count, including when the byte length alone is ambiguous.
+pub fn Store.load(mut s: Store, info_hash: [u8; 20], piece_count: u64) -> Option<Saved> needs { std.sys.Fs } fails { Error } {
+    let .Some(state) = s.snapshot(info_hash)? else { return .None }
+    if state.piece_count != piece_count { fail Error.Invalid }
+    .Some(move state)
+}
+
+pub fn Store.save_dht(mut s: Store, state: Dht) needs { std.sys.Fs } fails { Error } {
+    if state.nodes.len() > 200 { fail Error.Invalid }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(state.id)
+    for node in state.nodes {
+        out.push_bytes(node.id)
+        out.push_bytes(node.ip)
+        out.push_u16_be(node.port)
+    }
+    let v = seal(['d'], out)
+    let _ = s.db.exec_params("INSERT OR REPLACE INTO bt_resume VALUES (x'64',?)", [move v]) catch { e => fail Error.Database(e) }
+}
+
+pub fn Store.load_dht(mut s: Store) -> Option<Dht> needs { std.sys.Fs } fails { Error } {
+    let .Some(data) = s.read(['d'])? else { return .None }
+    if data.len() < 20 || data.len() > 5220 || (data.len() - 20) % 26 != 0 { fail Error.Invalid }
+    let state = Dht { id: [0u8; 20], nodes: [] }
+    for i in 0..20 { state.id[i] = data[i] }
+    let pos: u64 = 20
+    while pos < data.len() {
+        let node = Node { id: [0u8; 20], ip: [0u8; 4], port: (data[pos + 24].to_u16() << 8) | data[pos + 25].to_u16() }
+        for i in 0..20 { node.id[i] = data[pos + i] }
+        for i in 0..4 { node.ip[i] = data[pos + 20 + i] }
+        state.nodes.push(node)
+        pos += 26
+    }
+    .Some(move state)
+}

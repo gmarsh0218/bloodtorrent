@@ -4,28 +4,35 @@
 
 Created in [T3 Code](https://t3.codes).
 
-A BitTorrent client written in [Blood](https://github.com/anomalyco/blood). It downloads and seeds
-v1 `.torrent` files over TCP with HTTP trackers. Magnet links, DHT and UDP trackers come next; see the
-[outline](OUTLINE.md) for the design and the checklist.
+A BitTorrent client written in [Blood](https://github.com/anomalyco/blood). It downloads and seeds v1,
+v2 and hybrid torrents from `.torrent` files and magnet links, over TCP and uTP, encrypted or not. It
+finds peers through HTTP, HTTPS and UDP trackers, the DHT, peer exchange and the local network, and can
+download from web seeds. The [outline](OUTLINE.md) has the design, the checklist and what is left out.
+
+Blood is pre-alpha, so treat this as an experiment, not as software to trust with hostile input.
 
 ## Use
 
-Needs Blood v0.0.19 and Clang 16 or newer.
+Needs Linux, Blood v0.0.19, Clang 16 or newer, and OpenSSL 3 with its headers (`libssl-dev`).
 
 ```sh
 blood pkg fetch
 blood build bt.main -o target/bt
 target/bt -o downloads some.torrent   # downloads, then seeds until Ctrl-C
+target/bt -o downloads 'magnet:?xt=urn:btih:...'
 target/bt --help
+
+blood build bt.tui.main -o target/bt-tui
+target/bt-tui -o downloads            # many torrents in a terminal; press ? for the keys
 ```
 
-Starting it again checks what is already on disk and fetches only what is missing or damaged.
-
-HTTPS trackers must support TLS 1.3 for now. Ubuntu's tracker, for one, doesn't.
+Progress is remembered between runs. A file whose size or date has changed since is checked again, and
+only the pieces that are damaged are fetched.
 
 ## Test
 
 ```sh
 blood check && blood lint && blood test
-tools/interop.sh   # transfers to and from transmission-daemon, which must be installed
+tools/interop.sh   # transfers to and from Transmission and libtorrent; its first lines say what it needs
+bash tools/bench.sh   # speed and CPU use over loopback
 ```

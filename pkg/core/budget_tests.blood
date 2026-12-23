@@ -1,0 +1,29 @@
+namespace bt.core
+
+@budget(max_heap_allocs: 0)
+priv fn warm_step(mut t: Torrent, move ev: Event, mut out: Vec<Action>) {
+    out.clear()
+    t.step(T0, move ev, mut out)
+}
+
+test "warm Have, Block with pipeline refill, Requested and Uploaded allocate nothing" {
+    let have: Vec<bool> = [i == 0 for i in 0u64..20]
+    let t = Torrent.new(Config { piece_length: 16384, total_length: 20 * 16384, seed: 1 }, have)
+    let out: Vec<Action> = Vec.with_capacity(64)
+    join_seed(mut t, 1, 20, mut out)
+    t.step(T0, Event.Joined { peer: 2, fast: false }, mut out)
+    t.step(T0, Event.Interested { peer: 2 }, mut out)
+    warm_step(mut t, Event.Have { peer: 2, piece: 1 }, mut out)
+    assert out == [Action.SendInterested { peer: 2 }]
+    let req = bt.wire.BlockReq { piece: 0, begin: 0, len: 16384 }
+    warm_step(mut t, Event.Requested { peer: 2, req }, mut out)
+    assert out == [Action.Upload { peer: 2, req }]
+    warm_step(mut t, Event.Uploaded { peer: 2, bytes: 16384 }, mut out)
+    assert t.peers[1].up_bytes == 16384
+    let first = t.peers[0].in_flight[0].req
+    t.step(T0, Event.Block { peer: 1, req: first }, mut out)
+    t.step(T0, Event.Verified { piece: first.piece.to_u64(), ok: true }, mut out)
+    let next = t.peers[0].in_flight[0].req
+    warm_step(mut t, Event.Block { peer: 1, req: next }, mut out)
+    assert out.contains(Action.KeepBlock { req: next }) && requests(out, 1).len() == 1
+}

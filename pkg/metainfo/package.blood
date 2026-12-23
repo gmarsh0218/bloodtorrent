@@ -3,6 +3,7 @@ Package {
     caps: []
     test_caps: []
     deps: [
+        Dep { name: "bt.hashtree", source: .Path { path: "../hashtree" } }
         Dep { name: "bt.bencode", source: .Path { path: "../bencode" } }
     ]
     test_deps: [

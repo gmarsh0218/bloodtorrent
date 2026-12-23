@@ -1,0 +1,185 @@
+/// Tests for UPnP IGD (`bt.lan`): SSDP, realistic router XML, URL resolution, hostile control
+/// URL rejection, XML bounds, SOAP requests/replies/faults (725, 718), and fuzzing.
+namespace bt.lan
+
+priv fn router_ip() -> std.sys.IpAddr {
+    std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 1u8]))
+}
+
+priv fn realistic_igd_xml() -> str {
+    "<?xml version=\"1.0\"?>\r\n"
+        .concat("<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\r\n")
+        .concat("  <specVersion><major>1</major><minor>0</minor></specVersion>\r\n")
+        .concat("  <device>\r\n")
+        .concat("    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>\r\n")
+        .concat("    <friendlyName>Home Router</friendlyName>\r\n")
+        .concat("    <serviceList>\r\n")
+        .concat("      <service>\r\n")
+        .concat("        <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>\r\n")
+        .concat("        <controlURL>/ctl/L3F</controlURL>\r\n")
+        .concat("      </service>\r\n")
+        .concat("    </serviceList>\r\n")
+        .concat("    <deviceList>\r\n")
+        .concat("      <device>\r\n")
+        .concat("        <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>\r\n")
+        .concat("        <deviceList>\r\n")
+        .concat("          <device>\r\n")
+        .concat("            <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>\r\n")
+        .concat("            <serviceList>\r\n")
+        .concat("              <service>\r\n")
+        .concat("                <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>\r\n")
+        .concat("                <serviceId>urn:upnp-org:serviceId:WANPPPConn1</serviceId>\r\n")
+        .concat("                <controlURL>/ctl/PPPoE</controlURL>\r\n")
+        .concat("              </service>\r\n")
+        .concat("              <service>\r\n")
+        .concat("                <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\r\n")
+        .concat("                <serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId>\r\n")
+        .concat("                <controlURL>ctl/IPConn?id=1&amp;v=2</controlURL>\r\n")
+        .concat("              </service>\r\n")
+        .concat("            </serviceList>\r\n")
+        .concat("          </device>\r\n")
+        .concat("        </deviceList>\r\n")
+        .concat("      </device>\r\n")
+        .concat("    </deviceList>\r\n")
+        .concat("  </device>\r\n")
+        .concat("</root>")
+}
+
+test "SSDP M-SEARCH format and response parsing enforce host matching" {
+    let msearch = build_msearch(UPNP_ST_IGD1, 3u8)?
+    assert msearch == "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+
+    let resp_raw = "HTTP/1.1 200 OK\r\n"
+        .concat("CACHE-CONTROL: max-age=120\r\n")
+        .concat("location: http://192.168.1.1:5000/igd/rootDesc.xml\r\n")
+        .concat("st: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n")
+        .concat("USN: uuid:1234::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n")
+        .concat("\r\n")
+    let ssdp = parse_ssdp_response(resp_raw, router_ip())?
+    assert ssdp.location == "http://192.168.1.1:5000/igd/rootDesc.xml"
+    assert ssdp.st == UPNP_ST_IGD1
+
+    // Hostile LOCATION pointing to a different IP or hostname is rejected.
+    let evil_loc = "HTTP/1.1 200 OK\r\nLOCATION: http://169.254.169.254/latest\r\nST: ssdp:all\r\n\r\n"
+    assert (try parse_ssdp_response(evil_loc, router_ip())) == Result.Err(UpnpError.HostMismatch)
+
+    let dns_loc = "HTTP/1.1 200 OK\r\nLOCATION: http://router.evil.example/desc.xml\r\nST: ssdp:all\r\n\r\n"
+    assert (try parse_ssdp_response(dns_loc, router_ip())) == Result.Err(UpnpError.HostMismatch)
+
+    let userinfo_loc = "HTTP/1.1 200 OK\r\nLOCATION: http://user@192.168.1.1/desc.xml\r\nST: ssdp:all\r\n\r\n"
+    assert (try parse_ssdp_response(userinfo_loc, router_ip())) == Result.Err(UpnpError.UnsafeUrl)
+}
+
+test "device description XML resolves relative controlURL against LOCATION and URLBase" {
+    let svc = parse_device_description(
+        realistic_igd_xml(),
+        "http://192.168.1.1:5000/igd/rootDesc.xml",
+        router_ip(),
+    )?
+    // Prefers WANIPConnection:1 over WANPPPConnection:1 and decodes XML entity `&amp;`.
+    assert svc.service_type == UPNP_ST_WANIP1
+    assert svc.control_url == "http://192.168.1.1:5000/igd/ctl/IPConn?id=1&v=2"
+
+    // URLBase overrides LOCATION path for relative controlURL.
+    let with_urlbase = "<root><URLBase>http://192.168.1.1:8080/upnp/</URLBase><device><serviceList><service>"
+        .concat("<serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>")
+        .concat("<controlURL>control</controlURL>")
+        .concat("</service></serviceList></device></root>")
+    let svc2 = parse_device_description(with_urlbase, "http://192.168.1.1:5000/root.xml", router_ip())?
+    assert svc2.service_type == UPNP_ST_WANIP2
+    assert svc2.control_url == "http://192.168.1.1:8080/upnp/control"
+}
+
+test "hostile controlURL or URLBase pointing off-host is rejected" {
+    let hostile_abs = "<root><device><serviceList><service>"
+        .concat("<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>")
+        .concat("<controlURL>http://192.168.1.99:80/evil</controlURL>")
+        .concat("</service></serviceList></device></root>")
+    assert (try parse_device_description(hostile_abs, "http://192.168.1.1:5000/desc.xml", router_ip()))
+        == Result.Err(UpnpError.HostMismatch)
+
+    let hostile_urlbase = "<root><URLBase>http://10.0.0.1:80/</URLBase><device><serviceList><service>"
+        .concat("<serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>")
+        .concat("<controlURL>/ctl</controlURL>")
+        .concat("</service></serviceList></device></root>")
+    assert (try parse_device_description(hostile_urlbase, "http://192.168.1.1:5000/desc.xml", router_ip()))
+        == Result.Err(UpnpError.HostMismatch)
+
+    let hostile_userinfo = "<root><device><serviceList><service>"
+        .concat("<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>")
+        .concat("<controlURL>http://admin:pw@192.168.1.1:5000/ctl</controlURL>")
+        .concat("</service></serviceList></device></root>")
+    assert (try parse_device_description(hostile_userinfo, "http://192.168.1.1:5000/desc.xml", router_ip()))
+        == Result.Err(UpnpError.UnsafeUrl)
+}
+
+test "XML size and nesting depth bounds are enforced" {
+    // Depth > 32 fails cleanly.
+    let deep = "<a>".repeat(35).concat("</a>".repeat(35))
+    assert (try parse_device_description(deep, "http://192.168.1.1:5000/desc.xml", router_ip()))
+        == Result.Err(UpnpError.XmlDepthExceeded)
+    assert (try parse_soap_reply(deep)) == Result.Err(UpnpError.XmlDepthExceeded)
+
+    // Size > UPNP_MAX_XML_BYTES fails cleanly.
+    let big = std.bytes.Bytes.zeroed(UPNP_MAX_XML_BYTES + 1)
+    assert (try parse_device_description(big, "http://192.168.1.1:5000/desc.xml", router_ip()))
+        == Result.Err(UpnpError.TooLarge)
+    assert (try parse_soap_reply(big)) == Result.Err(UpnpError.TooLarge)
+}
+
+test "SOAP builders escape XML and reply parser handles success, GetExternalIPAddress, and 725/718 faults" {
+    let add_req = build_add_port_mapping(
+        UPNP_ST_WANIP1,
+        6881u16,
+        6881u16,
+        TransportProto.Tcp,
+        "192.168.1.50",
+        "bt <test> & \"seed\"",
+        3600u32,
+    )
+    assert add_req.soap_action == "\"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\""
+    assert add_req.content_type == "text/xml; charset=\"utf-8\""
+    assert add_req.body.contains("<NewPortMappingDescription>bt &lt;test&gt; &amp; \"seed\"</NewPortMappingDescription>")
+    assert add_req.body.contains("<NewLeaseDuration>3600</NewLeaseDuration>")
+
+    let del_req = build_delete_port_mapping(UPNP_ST_WANPPP1, 51413u16, TransportProto.Udp)
+    assert del_req.soap_action == "\"urn:schemas-upnp-org:service:WANPPPConnection:1#DeletePortMapping\""
+    assert del_req.body.contains("<NewProtocol>UDP</NewProtocol>")
+
+    let ip_req = build_get_external_ip_address(UPNP_ST_WANIP1)
+    assert ip_req.soap_action == "\"urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress\""
+
+    let add_ok_xml = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:AddPortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/></s:Body></s:Envelope>"
+    assert parse_soap_reply(add_ok_xml)? == UpnpSoapReply.AddPortMappingOk
+
+    let del_ok_xml = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:DeletePortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"></u:DeletePortMappingResponse></s:Body></s:Envelope>"
+    assert parse_soap_reply(del_ok_xml)? == UpnpSoapReply.DeletePortMappingOk
+
+    let ext_ip_xml = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetExternalIPAddressResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewExternalIPAddress>198.51.100.42</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
+    assert parse_soap_reply(ext_ip_xml)? == UpnpSoapReply.ExternalIp {
+        ip: std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 42u8])),
+    }
+
+    let fault_725 = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>725</errorCode><errorDescription>OnlyPermanentLeasesSupported</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+    assert parse_soap_reply(fault_725)? == UpnpSoapReply.Fault {
+        code: UpnpFaultCode.OnlyPermanentLeases,
+        description: "OnlyPermanentLeasesSupported",
+    }
+
+    let fault_718 = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+    assert parse_soap_reply(fault_718)? == UpnpSoapReply.Fault {
+        code: UpnpFaultCode.ConflictInMappingEntry,
+        description: "ConflictInMappingEntry",
+    }
+}
+
+test "fuzz arbitrary bytes against UPnP parsers never trap" {
+    verify.property(seed: 104, trials: 1000) { mut t =>
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..t.pick(250) { buf.push_byte(t.draw<u8>()) }
+        let _ = try parse_ssdp_response(buf, router_ip())
+        let _ = try parse_device_description(buf, "http://192.168.1.1:5000/desc.xml", router_ip())
+        let _ = try parse_soap_reply(buf)
+        true
+    }
+}

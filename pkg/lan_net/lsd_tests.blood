@@ -1,0 +1,38 @@
+namespace bt.lan_net
+
+/// Keep the test announcement on lo regardless of the default multicast route.
+priv fn loopback(s: Lsd) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(s.fd().raw_fd())
+    defer { let _ = std.os.into_raw(move fd) }
+    let ip = std.sys.Ipv4Addr.from_bits(0x7f000001)
+    std.sys.Net.join_multicast_v4(fd, std.sys.Ipv4Addr.from_octets(bt.lan.LSD_MULTICAST_V4), ip)?
+    // Linux IP_MULTICAST_IF takes an in_addr in network byte order.
+    std.os.set_option(fd, 0, 32, std.os.htonl(ip.bits()).to_i32()) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "IP_MULTICAST_IF")
+    }
+}
+
+test "LSD shares the port, splits batches and ignores its own cookie" {
+    provide { std.sys.Host, std.os.Libc } {
+        let a = Lsd.open("123abc")?
+        defer Lsd.close(move a)
+        let b = Lsd.open("456def")?
+        defer Lsd.close(move b)
+        loopback(a)?
+        loopback(b)?
+        assert a.fd().raw_fd() != b.fd().raw_fd()
+        let hashes = [[7u8; 20]; 32]
+        for i in 0..32 { hashes[i][0] = i.to_u8() }
+        assert a.announce(43123, hashes) == 32
+        let seen: u64 = 0
+        for _ in 0..50 {
+            for (hash, addr) in b.receive(4) {
+                if hash[1] == 7 && addr == std.sys.SocketAddr.localhost(43123) { seen += 1 }
+            }
+            if seen == 32 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert seen == 32
+        for (hash, _) in a.receive(4) { assert hash != hashes[0] }
+    }
+}

@@ -1,0 +1,49 @@
+/// CLI argument validation and startup configuration tests.
+namespace bt.tui
+
+test "CLI validates port, slots, rate limits, positional torrents, and state path" {
+    let args = cli.parse<Args>([
+        "-o", "/downloads",
+        "-p", "51413",
+        "--slots", "12",
+        "--max-down", "2M",
+        "--max-up", "500K",
+        "--no-dht",
+        "--state", "/var/lib/bt/resume.db",
+        "a.torrent",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+    ])?
+    let .Ok(cfg) = validate_args(args, "/fallback/resume.db") else { assert false; return }
+    assert cfg.out_dir == "/downloads"
+    assert cfg.first_port == 51413u16
+    assert cfg.slots == 12
+    assert cfg.max_down_override == .Some(2097152)
+    assert cfg.max_up_override == .Some(512000)
+    assert !cfg.dht
+    assert cfg.state_path == "/var/lib/bt/resume.db"
+    assert cfg.list_path == "/var/lib/bt/resume.db.torrents"
+    assert cfg.torrents.len() == 2
+}
+
+test "CLI allows zero positionals and --no-resume disables persistence" {
+    let args = cli.parse<Args>(["--no-resume"])?
+    let .Ok(cfg) = validate_args(args, "/fallback/resume.db") else { assert false; return }
+    assert cfg.torrents.is_empty()
+    assert cfg.state_path == ""
+    assert cfg.list_path == ""
+    assert cfg.max_down_override.is_none()
+    assert cfg.max_up_override.is_none()
+    assert cfg.first_port == 6881u16
+    assert cfg.dht
+}
+
+test "CLI rejects invalid port, zero slots, and bad rate limits" {
+    let bad_port = cli.parse<Args>(["-p", "70000"])?
+    assert validate_args(bad_port, "").is_err()
+
+    let bad_slots = cli.parse<Args>(["--slots", "0"])?
+    assert validate_args(bad_slots, "").is_err()
+
+    let bad_rate = cli.parse<Args>(["--max-down", "notaratespec"])?
+    assert validate_args(bad_rate, "").is_err()
+}

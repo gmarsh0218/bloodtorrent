@@ -1,4 +1,700 @@
-/// Skeleton of `bt.dht`; see OUTLINE.md.
+/// Mainline DHT over IPv4. The caller supplies monotonic nanoseconds and drains actions.
 namespace bt.dht
 
-pub const bt.dht.PHASE: u64 = 0
+const TIMEOUT: u64 = 5000000000
+const MAX_PENDING: u64 = 128
+const MAX_SEARCHES: u64 = 32
+const MAX_CANDIDATES: u64 = 64
+const ALPHA: u64 = 3
+
+pub enum Action {
+    Send { to: Addr, packet: Vec<u8> },
+    Peers { info_hash: [u8; 20], peers: Vec<Addr> },
+    LookupDone { info_hash: [u8; 20] },
+}
+
+pub struct Node {
+    priv id: [u8; 20]
+    priv key: std.crypto.SipKey
+    priv serial: u64
+    priv table: Vec<Bucket>
+    priv pending: Vec<Request>
+    priv searches: Vec<Search>
+    priv swarms: Vec<Swarm>
+}
+
+pub fn Node.id(n: Node) -> [u8; 20] { n.id }
+
+/// Use a fresh random key on every start, even when restoring the same node id.
+pub fn Node.new(id: [u8; 20], key: std.crypto.SipKey) -> Node {
+    Node { id, key, serial: 0, table: [Bucket { entries: [], changed: 0 }], pending: [], searches: [], swarms: [] }
+}
+
+@derive(Copy, Eq)
+priv struct Goal { target: [u8; 20], peers: bool }
+
+@derive(Copy)
+priv enum Purpose {
+    Probe { replacement: Entry },
+    SearchFor { goal: Goal },
+    Announce { hash: [u8; 20] },
+}
+
+priv struct Request {
+    tx: u64
+    sent: u64
+    to: Addr
+    expected: Option<[u8; 20]>
+    purpose: Purpose
+}
+
+priv struct Candidate {
+    node: Contact
+    asked: bool = false
+    failed: bool = false
+    token: Vec<u8>
+}
+
+priv struct Search {
+    goal: Goal
+    port: Option<u16>
+    seeds: Vec<Addr>
+    candidates: Vec<Candidate>
+    active: u64 = 0
+    attempts: u64 = 0
+}
+
+priv fn add_candidate(mut s: Search, c: Contact, own: [u8; 20]) {
+    if c.id == own || c.addr.port == 0 { return }
+    for item in s.candidates {
+        if item.node.id == c.id || item.node.addr == c.addr { return }
+    }
+    if s.candidates.len() == MAX_CANDIDATES {
+        // Keep queried contacts to avoid cycles, dropping the farthest unused referral.
+        let i = MAX_CANDIDATES
+        while i > 0 && s.candidates[i - 1].asked { i -= 1 }
+        if i == 0 || !nearer(c.id, s.candidates[i - 1].node.id, s.goal.target) { return }
+        let _ = s.candidates.try_remove(i - 1)
+    }
+    let i = s.candidates.len()
+    s.candidates.push(Candidate { node: c, token: [] })
+    while i > 0 && nearer(c.id, s.candidates[i - 1].node.id, s.goal.target) {
+        s.candidates.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn Node.send(mut n: Node, to: Addr, expected: Option<[u8; 20]>, purpose: Purpose, now: u64, port: u16, token: [u8], mut out: Vec<Action>) {
+    if n.pending.len() >= MAX_PENDING { return }
+    let serial = [0u8; 8]
+    std.bytes.store_u64_be_slice(mut serial, 0, n.serial)
+    n.serial += 1
+    let tx = n.key.hash24(serial)
+    let r = Request { tx, sent: now, to, expected, purpose }
+    out.push(Action.Send { to, packet: query(n.id, r, port, token) })
+    n.pending.push(move r)
+}
+
+priv fn Node.probe(mut n: Node, old: Contact, replacement: Entry, now: u64, mut out: Vec<Action>) {
+    for r in n.pending {
+        if r.to == old.addr { return }
+    }
+    n.send(old.addr, .Some(old.id), Purpose.Probe { replacement }, now, 0, b"", mut out)
+}
+
+pub fn Node.bootstrap(mut n: Node, now_ns: u64, addrs: [Addr], mut out: Vec<Action>) {
+    n.start(Goal { target: n.id, peers: false }, .None, addrs, now_ns, mut out)
+}
+
+/// A duplicate or over-capacity request completes immediately without starting another search.
+pub fn Node.lookup(mut n: Node, now_ns: u64, info_hash: [u8; 20], announce_port: Option<u16>, mut out: Vec<Action>) {
+    n.start(Goal { target: info_hash, peers: true }, announce_port, [], now_ns, mut out)
+}
+
+priv fn Node.start(mut n: Node, goal: Goal, port: Option<u16>, seeds: [Addr], now: u64, mut out: Vec<Action>) {
+    let full = n.searches.len() >= MAX_SEARCHES
+    for s in n.searches { if s.goal == goal { full = true } }
+    if full {
+        if goal.peers { out.push(Action.LookupDone { info_hash: goal.target }) }
+        return
+    }
+    let s = Search { goal, port, seeds: [], candidates: [] }
+    for addr in seeds[..std.num.min(seeds.len(), MAX_CANDIDATES)] {
+        if addr.port != 0 && !s.seeds.contains(addr) { s.seeds.push(addr) }
+        if s.seeds.len() == K { break }
+    }
+    for c in n.closest(goal.target, now, false, 2 * K) { add_candidate(mut s, c, n.id) }
+    n.searches.push(move s)
+    n.drive(n.searches.len() - 1, now, mut out)
+}
+
+/// Stop once the nearest eight surviving contacts have all answered.
+priv fn Search.next(mut s: Search) -> Option<Contact> {
+    let live: u64 = 0
+    for item in mut s.candidates {
+        if item.failed { continue }
+        if !item.asked {
+            item.asked = true
+            return .Some(item.node)
+        }
+        live += 1
+        if live == K { break }
+    }
+    .None
+}
+
+priv fn Node.drive(mut n: Node, i: u64, now: u64, mut out: Vec<Action>) {
+    let goal = n.searches[i].goal
+    // A magnet may be added in the same engine turn as cold bootstrap.
+    if goal.peers && n.searches[i].candidates.is_empty() {
+        let bootstrap = Goal { target: n.id, peers: false }
+        for other in n.searches { if other.goal == bootstrap { return } }
+        for c in n.closest(goal.target, now, false, 2 * K) { add_candidate(mut n.searches[i], c, n.id) }
+    }
+    while n.searches[i].active < ALPHA && n.searches[i].attempts < MAX_CANDIDATES {
+        if n.pending.len() >= MAX_PENDING { return }
+        let purpose = Purpose.SearchFor { goal }
+        if (try n.searches[i].seeds.pop()) is .Ok(addr) {
+            n.send(addr, .None, purpose, now, 0, b"", mut out)
+        } else {
+            let .Some(c) = n.searches[i].next() else { break }
+            n.send(c.addr, .Some(c.id), purpose, now, 0, b"", mut out)
+        }
+        n.searches[i].active += 1
+        n.searches[i].attempts += 1
+    }
+    if n.searches[i].active != 0 { return }
+    // Wait for room to queue the whole announce batch instead of silently dropping its tail.
+    if n.searches[i].port.is_some() && n.pending.len() > MAX_PENDING - K { return }
+    let .Ok(s) = try n.searches.swap_remove(i) else { return }
+    if !goal.peers { return }
+    if s.port is .Some(port) {
+        let sent: u64 = 0
+        for c in s.candidates {
+            if port == 0 || sent == K { break }
+            if c.token.is_empty() { continue }
+            n.send(c.node.addr, .Some(c.node.id), Purpose.Announce { hash: goal.target }, now, port, c.token, mut out)
+            sent += 1
+        }
+    }
+    out.push(Action.LookupDone { info_hash: goal.target })
+}
+
+pub fn Node.cancel(mut n: Node, info_hash: [u8; 20]) {
+    let goal = Goal { target: info_hash, peers: true }
+    for i in 0..n.searches.len() {
+        if n.searches[i].goal == goal {
+            let _ = n.searches.try_remove(i)
+            break
+        }
+    }
+    let i = n.pending.len()
+    while i > 0 {
+        i -= 1
+        let remove = match n.pending[i].purpose {
+            .SearchFor { goal: g } => g == goal,
+            .Announce { hash } => hash == info_hash,
+            .Probe { .. } => false,
+        }
+        if remove { let _ = n.pending.try_remove(i) }
+    }
+    for j in 0..n.swarms.len() {
+        if n.swarms[j].hash == info_hash {
+            let _ = n.swarms.try_remove(j)
+            break
+        }
+    }
+}
+
+const K: u64 = 8
+const STALE: u64 = 900000000000
+
+@derive(Copy, Eq)
+pub struct Addr { pub ip: [u8; 4], pub port: u16 }
+
+@derive(Copy, Eq)
+pub struct Contact { pub id: [u8; 20], pub addr: Addr }
+
+pub fn push_peer(mut out: std.bytes.Bytes, addr: Addr) {
+    out.push_bytes(addr.ip)
+    out.push_u16_be(addr.port)
+}
+
+pub fn decode_peer(src: [u8]) -> Option<Addr> {
+    if src.len() != 6 { return .None }
+    let port = src[4].to_u16() * 256 + src[5].to_u16()
+    if port == 0 { return .None }
+    .Some(Addr { ip: [src[0], src[1], src[2], src[3]], port })
+}
+
+pub fn push_node(mut out: std.bytes.Bytes, c: Contact) {
+    out.push_bytes(c.id)
+    push_peer(mut out, c.addr)
+}
+
+priv fn read_id(src: [u8]) -> Option<[u8; 20]> {
+    if src.len() != 20 { return .None }
+    let id = [0u8; 20]
+    for i in 0..20 { id[i] = src[i] }
+    .Some(id)
+}
+
+pub fn decode_node(src: [u8]) -> Option<Contact> {
+    if src.len() != 26 { return .None }
+    let .Some(addr) = decode_peer(src[20..]) else { return .None }
+    let .Some(id) = read_id(src[..20]) else { return .None }
+    .Some(Contact { id, addr })
+}
+
+priv fn elapsed(now: u64, then: u64) -> u64 {
+    if now >= then { now - then } else { 0 }
+}
+
+priv fn nearer(a: [u8; 20], b: [u8; 20], target: [u8; 20]) -> bool {
+    for i in 0..20 {
+        if a[i] != b[i] { return (a[i] ^ target[i]) < (b[i] ^ target[i]) }
+    }
+    false
+}
+
+/// Bucket i shares exactly i leading bits with us. The last shares at least i.
+priv fn prefix(a: [u8; 20], b: [u8; 20]) -> u64 {
+    for i in 0..20 {
+        let diff = a[i] ^ b[i]
+        if diff == 0 { continue }
+        for j in 0..8 {
+            if (diff & (128u8 >> j.to_u8())) != 0 { return i * 8 + j }
+        }
+    }
+    160
+}
+
+@derive(Copy)
+priv struct Entry {
+    contact: Contact
+    verified: bool
+    seen: u64
+    misses: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Health { Good, Questionable, Bad }
+
+priv fn Entry.health(e: Entry, now: u64) -> Health {
+    if e.misses >= 2 { return .Bad }
+    if e.verified && elapsed(now, e.seen) < STALE { return .Good }
+    .Questionable
+}
+
+priv struct Bucket { entries: Vec<Entry>, changed: u64 }
+
+priv fn Node.bucket(n: Node, id: [u8; 20]) -> u64 {
+    std.num.min(prefix(n.id, id), n.table.len() - 1)
+}
+
+priv fn Node.split(mut n: Node, now: u64) {
+    let i = n.table.len() - 1
+    let next = Bucket { entries: [], changed: now }
+    let rest = Bucket { entries: [], changed: now }
+    for e in n.table[i].entries {
+        if prefix(n.id, e.contact.id) > i { next.entries.push(e) }
+        else { rest.entries.push(e) }
+    }
+    n.table[i] = move rest
+    n.table.push(move next)
+}
+
+/// Only a matched response can verify a new address. Queries alone never displace a live node.
+priv fn learn(mut n: Node, c: Contact, verified: bool, now: u64, mut out: Vec<Action>) {
+    if c.id == n.id || c.addr.port == 0 { return }
+    let fresh = Entry { contact: c, verified, seen: now }
+    loop {
+        let at = n.bucket(c.id)
+        let bad: Option<u64> = .None
+        let stale: Option<Entry> = .None
+        for i in 0..n.table[at].entries.len() {
+            let e = n.table[at].entries[i]
+            if e.contact.id == c.id {
+                if verified || (e.contact.addr == c.addr && e.verified && e.misses < 2) {
+                    n.table[at].entries[i] = Entry { contact: c, verified: true, seen: now }
+                    n.table[at].changed = now
+                }
+                return
+            }
+            match e.health(now) {
+                .Good => {}
+                .Bad => { bad = .Some(i) }
+                .Questionable => {
+                    if stale is .Some(old) {
+                        if old.seen <= e.seen { continue }
+                    }
+                    stale = .Some(e)
+                }
+            }
+        }
+        if n.table[at].entries.len() < K {
+            n.table[at].entries.push(fresh)
+            n.table[at].changed = now
+            return
+        }
+        if bad is .Some(i) {
+            n.table[at].entries[i] = fresh
+            n.table[at].changed = now
+            return
+        }
+        if at + 1 == n.table.len() && n.table.len() < 160 {
+            n.split(now)
+            continue
+        }
+        if stale is .Some(old) {
+            n.probe(old.contact, fresh, now, mut out)
+        }
+        return
+    }
+}
+
+pub fn Node.node_count(n: Node) -> u64 {
+    let count: u64 = 0
+    for b in n.table {
+        for e in b.entries { if e.misses < 2 { count += 1 } }
+    }
+    count
+}
+
+pub fn Node.good_nodes(n: Node, now_ns: u64) -> Vec<Contact> {
+    let nodes: Vec<Contact> = []
+    for b in n.table {
+        for e in b.entries { if e.health(now_ns) is .Good { nodes.push(e.contact) } }
+    }
+    move nodes
+}
+
+priv fn Node.closest(n: Node, target: [u8; 20], now: u64, good_only: bool, limit: u64) -> Vec<Contact> {
+    let nodes: Vec<Contact> = []
+    for b in n.table {
+        for e in b.entries {
+            if e.misses >= 2 || (good_only && !(e.health(now) is .Good)) { continue }
+            let i = nodes.len()
+            if i < limit { nodes.push(e.contact) }
+            else {
+                i -= 1
+                if !nearer(e.contact.id, nodes[i].id, target) { continue }
+                nodes[i] = e.contact
+            }
+            while i > 0 && nearer(nodes[i].id, nodes[i - 1].id, target) {
+                nodes.swap(i, i - 1)
+                i -= 1
+            }
+        }
+    }
+    move nodes
+}
+
+const ROTATE: u64 = 300000000000
+const PEER_TTL: u64 = 1800000000000
+const MAX_HASHES: u64 = 256
+const MAX_PEERS: u64 = 100
+
+@derive(Copy)
+priv struct Peer { addr: Addr, seen: u64 }
+
+priv struct Swarm { hash: [u8; 20], peers: Vec<Peer> }
+
+priv fn Node.expire(mut n: Node, now: u64) {
+    let i = n.swarms.len()
+    while i > 0 {
+        i -= 1
+        let j = n.swarms[i].peers.len()
+        while j > 0 {
+            j -= 1
+            if elapsed(now, n.swarms[i].peers[j].seen) >= PEER_TTL {
+                let _ = n.swarms[i].peers.try_remove(j)
+            }
+        }
+        if n.swarms[i].peers.is_empty() { let _ = n.swarms.try_remove(i) }
+    }
+}
+
+priv fn remember(mut n: Node, hash: [u8; 20], addr: Addr, now: u64) {
+    let peer = Peer { addr, seen: now }
+    for s in mut n.swarms {
+        if s.hash != hash { continue }
+        for p in mut s.peers {
+            if p.addr == addr {
+                p.seen = now
+                return
+            }
+        }
+        if s.peers.len() < MAX_PEERS { s.peers.push(peer) }
+        return
+    }
+    if n.swarms.len() < MAX_HASHES { n.swarms.push(Swarm { hash, peers: [peer] }) }
+}
+
+/// Derive each five-minute secret on demand, even after a long sleep between ticks.
+/// Two distinct nine-byte inputs keep both halves separate from eight-byte transaction counters.
+priv fn Node.token(n: Node, ip: [u8; 4], epoch: u64) -> [u8; 20] {
+    let label = [0u8; 9]
+    std.bytes.store_u64_be_slice(mut label, 0, epoch)
+    let material = std.bytes.Bytes.new()
+    material.push_u64_be(n.key.hash24(label))
+    label[8] = 1
+    material.push_u64_be(n.key.hash24(label))
+    material.push_bytes(ip)
+    std.crypto.sha1(material)
+}
+
+priv fn Node.valid(n: Node, ip: [u8; 4], now: u64, token: [u8]) -> bool {
+    let epoch = now / ROTATE
+    token == n.token(ip, epoch) || (epoch > 0 && token == n.token(ip, epoch - 1))
+}
+
+priv fn field(d: bt.bencode.Doc, src: [u8], at: u64, name: str) -> [u8] from { src } {
+    if d.get(src, at, name) is .Some(i) {
+        if d.bytes(src, i) is .Some(b) { return b }
+    }
+    src[..0]
+}
+
+priv fn number(d: bt.bencode.Doc, src: [u8], at: u64, name: str) -> i64 {
+    if d.get(src, at, name) is .Some(i) { return d.int(i) ?? -1 }
+    0
+}
+
+priv fn query(id: [u8; 20], r: Request, port: u16, token: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:ad2:id20:")
+    b.push_bytes(id)
+    match r.purpose {
+        .Probe { .. } => b.push_str("e1:q4:ping"),
+        .SearchFor { goal } => {
+            if goal.peers { b.push_str("9:info_hash20:") } else { b.push_str("6:target20:") }
+            b.push_bytes(goal.target)
+            if goal.peers { b.push_str("e1:q9:get_peers") } else { b.push_str("e1:q9:find_node") }
+        }
+        .Announce { hash } => {
+            b.push_str("9:info_hash20:")
+            b.push_bytes(hash)
+            b.push_str("4:port")
+            bt.bencode.push_int(mut b, port.to_i64())
+            b.push_str("5:token")
+            bt.bencode.push_string(mut b, token)
+            b.push_str("e1:q13:announce_peer")
+        }
+    }
+    b.push_str("1:t8:")
+    b.push_u64_be(r.tx)
+    b.push_str("1:y1:qe")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn reject(to: Addr, tx: [u8], unknown: bool, mut out: Vec<Action>) {
+    let b = std.bytes.Bytes.new()
+    if unknown { b.push_str("d1:eli204e14:Method Unknowne1:t") }
+    else { b.push_str("d1:eli203e14:Protocol Errore1:t") }
+    bt.bencode.push_string(mut b, tx)
+    b.push_str("1:y1:ee")
+    out.push(Action.Send { to, packet: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn Node.nodes(n: Node, target: [u8; 20], now: u64, mut b: std.bytes.Bytes) {
+    let contacts = n.closest(target, now, true, K)
+    b.push_str("5:nodes")
+    b.push_u64(contacts.len() * 26)
+    b.push_byte(':')
+    for c in contacts { push_node(mut b, c) }
+}
+
+priv fn Node.peers(n: Node, hash: [u8; 20], from: Addr, now: u64, mut b: std.bytes.Bytes) {
+    let values = std.bytes.Bytes.new()
+    for s in n.swarms {
+        if s.hash != hash { continue }
+        for p in s.peers {
+            if elapsed(now, p.seen) >= PEER_TTL { continue }
+            values.push_str("6:")
+            push_peer(mut values, p.addr)
+        }
+        break
+    }
+    if values.is_empty() { n.nodes(hash, now, mut b) }
+    b.push_str("5:token20:")
+    b.push_bytes(n.token(from.ip, now / ROTATE))
+    if !values.is_empty() {
+        b.push_str("6:valuesl")
+        b.push_bytes(values)
+        b.push_byte('e')
+    }
+}
+
+priv fn Node.answer(mut n: Node, now: u64, from: Addr, d: bt.bencode.Doc, src: [u8], tx: [u8], mut out: Vec<Action>) {
+    let method = field(d, src, 0, "q")
+    let .Some(a) = d.get(src, 0, "a") else { return reject(from, tx, false, mut out) }
+    let .Some(id) = read_id(field(d, src, a, "id")) else { return reject(from, tx, false, mut out) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:rd2:id20:")
+    b.push_bytes(n.id)
+    if method == b"find_node" {
+        let .Some(target) = read_id(field(d, src, a, "target")) else { return reject(from, tx, false, mut out) }
+        n.nodes(target, now, mut b)
+    } else if method == b"get_peers" || method == b"announce_peer" {
+        let .Some(hash) = read_id(field(d, src, a, "info_hash")) else { return reject(from, tx, false, mut out) }
+        if method == b"get_peers" { n.peers(hash, from, now, mut b) }
+        else {
+            let implied = number(d, src, a, "implied_port")
+            let port = if implied > 0 { from.port.to_i64() } else { number(d, src, a, "port") }
+            if implied < 0 || port <= 0 || port > 65535 || !n.valid(from.ip, now, field(d, src, a, "token")) {
+                return reject(from, tx, false, mut out)
+            }
+            let peer = Addr { ip: from.ip, port: port.to_u16() }
+            remember(mut n, hash, peer, now)
+            // We may be looking for this torrent's peers ourselves.
+            out.push(Action.Peers { info_hash: hash, peers: [peer] })
+        }
+    } else if method != b"ping" { return reject(from, tx, !method.is_empty(), mut out) }
+    b.push_str("e1:t")
+    bt.bencode.push_string(mut b, tx)
+    b.push_str("1:y1:re")
+    out.push(Action.Send { to: from, packet: std.bytes.Bytes.into_vec(move b) })
+    if number(d, src, 0, "ro") == 0 { learn(mut n, Contact { id, addr: from }, false, now, mut out) }
+}
+
+pub fn Node.receive(mut n: Node, now_ns: u64, from: Addr, packet: [u8], mut out: Vec<Action>) {
+    if from.port == 0 || packet.len() > 4096 { return }
+    let limits = bt.bencode.DecodeLimits { strict_order: false, max_depth: 6, max_items: 256 }
+    let .Ok(d) = try bt.bencode.decode(packet, limits) else { return }
+    let tx = field(d, packet, 0, "t")
+    let kind = field(d, packet, 0, "y")
+    if tx.is_empty() || tx.len() > 64 { return }
+    if kind == b"q" { return n.answer(now_ns, from, d, packet, tx, mut out) }
+    if tx.len() != 8 || (kind != b"r" && kind != b"e") { return }
+    let serial = std.bytes.load_u64_be(tx, 0)
+    for i in 0..n.pending.len() {
+        let r = n.pending[i].clone()
+        if r.tx != serial || r.to != from || elapsed(now_ns, r.sent) >= TIMEOUT { continue }
+        if kind == b"e" {
+            let .Some(e) = d.get(packet, 0, "e") else { return }
+            let .Some(parts) = d.items(e) else { return }
+            if parts.len() != 2 || d.int(parts[0]).is_none() || d.bytes(packet, parts[1]).is_none() { return }
+            let _ = n.pending.try_remove(i)
+            n.failed(r, now_ns, false, mut out)
+            return
+        }
+        let .Some(at) = d.get(packet, 0, "r") else { return }
+        let .Some(id) = read_id(field(d, packet, at, "id")) else { return }
+        if id == n.id { return }
+        if r.expected is .Some(expected) { if expected != id { return } }
+        let _ = n.pending.try_remove(i)
+        let c = Contact { id, addr: from }
+        learn(mut n, c, true, now_ns, mut out)
+        if r.purpose is .SearchFor { goal } {
+            for j in 0..n.searches.len() {
+                if goal != n.searches[j].goal { continue }
+                n.searches[j].reply(c, n.id, d, packet, at, mut out)
+                n.drive(j, now_ns, mut out)
+                break
+            }
+        }
+        return
+    }
+}
+
+priv fn Search.reply(mut s: Search, c: Contact, own: [u8; 20], d: bt.bencode.Doc, src: [u8], at: u64, mut out: Vec<Action>) {
+    s.active -= 1
+    add_candidate(mut s, c, own)
+    let token = field(d, src, at, "token")
+    for item in mut s.candidates {
+        if item.node != c { continue }
+        item.asked = true
+        if s.goal.peers && token.len() <= 128 {
+            for byte in token { item.token.push(byte) }
+        }
+        break
+    }
+    let nodes = field(d, src, at, "nodes")
+    if nodes.len() % 26 == 0 {
+        for i in 0..std.num.min(nodes.len() / 26, 32) {
+            if decode_node(nodes[i * 26..i * 26 + 26]) is .Some(next) { add_candidate(mut s, next, own) }
+        }
+    }
+    if !s.goal.peers { return }
+    let .Some(values) = d.get(src, at, "values") else { return }
+    let .Some(list) = d.items(values) else { return }
+    let peers: Vec<Addr> = []
+    for i in list {
+        if d.bytes(src, i) is .Some(raw) {
+            if decode_peer(raw) is .Some(addr) { peers.push(addr) }
+        }
+        if peers.len() >= MAX_PEERS { break }
+    }
+    if !peers.is_empty() { out.push(Action.Peers { info_hash: s.goal.target, peers: move peers }) }
+}
+
+priv fn Node.failed(mut n: Node, r: Request, now: u64, timeout: bool, mut out: Vec<Action>) {
+    if timeout && r.expected is .Some(id) {
+        let at = n.bucket(id)
+        for i in 0..n.table[at].entries.len() {
+            let e = n.table[at].entries[i]
+            if e.contact.id != id || e.contact.addr != r.to || e.seen > r.sent || e.misses >= 2 { continue }
+            n.table[at].entries[i].misses += 1
+            if r.purpose is .Probe { replacement } {
+                if e.misses == 0 { n.probe(e.contact, replacement, now, mut out) }
+                else { learn(mut n, replacement.contact, replacement.verified, now, mut out) }
+            }
+            break
+        }
+    }
+    if r.purpose is .SearchFor { goal } {
+        for j in 0..n.searches.len() {
+            if n.searches[j].goal != goal { continue }
+            n.searches[j].active -= 1
+            for item in mut n.searches[j].candidates {
+                if item.node.addr == r.to { item.failed = true }
+            }
+            n.drive(j, now, mut out)
+            break
+        }
+    }
+}
+
+/// Keep the prefix fixed and vary the remaining bits within the bucket's range.
+priv fn Node.refresh_target(n: Node, index: u64, now: u64) -> [u8; 20] {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(n.id)
+    input.push_u64_be(now)
+    input.push_byte(index.to_u8())
+    let target = std.crypto.sha1(input)
+    for i in 0..index / 8 { target[i] = n.id[i] }
+    let at = index / 8
+    let bit = 128u8 >> (index % 8).to_u8()
+    let low = if index + 1 < n.table.len() { bit - 1 } else { bit | (bit - 1) }
+    let high = 255u8 - low
+    let flip = if index + 1 < n.table.len() { bit } else { 0u8 }
+    target[at] = ((n.id[at] ^ flip) & high) | (target[at] & low)
+    target
+}
+
+pub fn Node.tick(mut n: Node, now_ns: u64, mut out: Vec<Action>) {
+    n.expire(now_ns)
+    let i = n.pending.len()
+    while i > 0 {
+        i -= 1
+        let r = n.pending[i].clone()
+        if elapsed(now_ns, r.sent) < TIMEOUT { continue }
+        let _ = n.pending.try_remove(i)
+        n.failed(r, now_ns, true, mut out)
+    }
+    // Resume searches held back by the global transaction cap.
+    let j = n.searches.len()
+    while j > 0 {
+        j -= 1
+        n.drive(j, now_ns, mut out)
+    }
+    if n.searches.len() >= MAX_SEARCHES || n.node_count() == 0 { return }
+    for at in 0..n.table.len() {
+        if elapsed(now_ns, n.table[at].changed) < STALE { continue }
+        let target = n.refresh_target(at, now_ns)
+        n.table[at].changed = now_ns
+        n.start(Goal { target, peers: false }, .None, [], now_ns, mut out)
+        break
+    }
+}

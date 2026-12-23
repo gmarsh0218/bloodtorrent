@@ -1,0 +1,91 @@
+/// Blocking HTTPS for a worker that has already resolved and approved the destination.
+namespace bt.tls_ffi
+
+pub struct Options {
+    pub ip: str,
+    pub total_timeout_ms: u64 = 30000,
+    pub max_header_bytes: u64 = 65536,
+    pub max_body_bytes: u64 = 1048576,
+    /// Empty selects system roots. A nonempty path selects a trusted PEM bundle.
+    pub ca_file: str = "",
+    /// Optional inclusive HTTP `Range: bytes=start-end` request bounds.
+    pub range: Option<(u64, u64)> = .None,
+}
+
+pub shareable extern service Native {
+    priv fn open(ip: std.ffi.CStr, port: u16, host: std.ffi.CStr, ca: std.ffi.CStr,
+        ms: u64, request: [u8], mut error: i32) -> Option<std.ffi.MutPtr<u8>> = "bt_tls_open"
+    priv fn read(conn: std.ffi.MutPtr<u8>, mut dst: [u8]) -> i32 = "bt_tls_read"
+    priv fn close(conn: std.ffi.MutPtr<u8>) = "bt_tls_close"
+}
+
+priv fn failure(code: i32) -> Error {
+    if code == -2 { .Timeout }
+    else if code == -3 { .Verify }
+    else if code == -4 { .InvalidInput }
+    else { .Io }
+}
+
+priv struct Request { host: str, port: u16, wire: str }
+
+priv fn request(url: str, range: Option<(u64, u64)> = .None) -> Request fails { Error } {
+    if url.len() > 16384 { fail .InvalidInput }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) >= 127 { fail .InvalidInput }
+    }
+    if range is .Some((start, end)) && start > end { fail .InvalidInput }
+    let u = std.url.parse_view(url) catch { std.Malformed { .. } => fail .InvalidInput }
+    if !std.text.eq_ignore_ascii_case(u.scheme, "https") || u.host.is_empty() ||
+        !u.userinfo.is_empty() || url.len() <= 8 || u.host.starts_with(".") {
+        fail .InvalidInput
+    }
+    let authority = u.host.to_owned()
+    if url.byte(8) == 64 { fail .InvalidInput }
+    let host = if authority.starts_with("[") {
+        if !authority.contains(":") { fail .InvalidInput }
+        authority[1..authority.len() - 1].clone()
+    } else {
+        for i in 0..authority.len() {
+            let b = authority.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 { fail .InvalidInput }
+        }
+        authority.clone()
+    }
+    let port = u.port ?? 443
+    if port == 0 { fail .InvalidInput }
+    if u.port.is_some() { authority.push(":$port") }
+    let path = u.path.to_owned()
+    if u.query is .Some(q) { path.push("?$q") }
+    let range_hdr = if range is .Some((start, end)) { "Range: bytes=$start-$end\r\n" } else { "" }
+    Request { host, port, wire: "GET $path HTTP/1.1\r\nHost: $authority\r\n${range_hdr}Connection: close\r\n\r\n" }
+}
+
+/// Makes one request. Revalidate the destination before following any Location.
+pub fn get(url: str, options: Options) -> Response needs { Native } fails { Error } {
+    let req = request(url, options.range)?
+    if options.ip.len() > 45 || options.ca_file.len() > 4096 || options.total_timeout_ms > 2147483647 {
+        fail .InvalidInput
+    }
+    let code: i32 = 0
+    let handle = provide { std.mem.Arena } {
+        let ip = std.ffi.CStr.from_str(options.ip) catch { std.Malformed { .. } => fail .InvalidInput }
+        let host = std.ffi.CStr.from_str(req.host) catch { std.Malformed { .. } => fail .InvalidInput }
+        let ca = std.ffi.CStr.from_str(options.ca_file) catch { std.Malformed { .. } => fail .InvalidInput }
+        Native.open(ip, req.port, host, ca, options.total_timeout_ms, req.wire, mut code)
+    }
+    let .Some(conn) = handle else { fail failure(code) }
+    defer Native.close(conn)
+    let p = if options.range.is_some() {
+        Parser.new_range(options.max_header_bytes, options.max_body_bytes)
+    } else {
+        Parser.new(options.max_header_bytes, options.max_body_bytes)
+    }
+    let buf = std.bytes.Bytes.zeroed(16384)
+    while p.phase != .Done {
+        let n = Native.read(conn, mut buf.slice_mut(0, 16384))
+        if n < 0 { fail failure(n) }
+        if n == 0 { break }
+        feed(mut p, buf.view_of()[0..n.to_u64()])?
+    }
+    finish(move p)?
+}

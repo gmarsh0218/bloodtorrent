@@ -1,0 +1,157 @@
+/// Pure unit tests for state transitions, formatting, rate parsing, sanitization, and rate history.
+namespace bt.tui
+
+priv fn dummy_torrent(id: u64, name: str) -> TorrentEntry {
+    TorrentEntry {
+        id,
+        info_hash_hex: "0123456789abcdef0123456789abcdef01234567",
+        name: sanitize_display(name),
+        out_dir: "/dl",
+        is_magnet: false,
+        magnet_uri: "",
+        raw_torrent: [],
+        files: [
+            FileItem { path: "a.iso", length: 1000, priority: FilePriority.Normal },
+            FileItem { path: "b.txt", length: 500, priority: FilePriority.Normal },
+        ],
+    }
+}
+
+test "sanitize_display strips ANSI escape sequences and C0/C1/BiDi controls" {
+    let evil = "\u{1b}[31mubuntu\u{1b}[0m\u{07}\n\r\u{202e}exe"
+    let clean = sanitize_display(evil)
+    assert !terminal.has_term_hazard(clean)
+    assert clean.contains("ubuntu")
+    assert !clean.contains("\u{1b}")
+    assert !clean.contains("\n")
+    assert sanitize_display("debian-12.5.0-amd64.iso") == "debian-12.5.0-amd64.iso"
+}
+
+test "formatting bytes, rates, limits, and ETAs" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(1536) == "1.5 K"
+    assert format_bytes(2097152) == "2.0 M"
+    assert format_rate(1048576) == "1.0 M/s"
+    assert format_limit(0) == "unlimited"
+    assert format_limit(1024) == "1.0 K/s"
+
+    assert format_eta(1000, 0, TorrentStateKind.Downloading) == "--"
+    assert format_eta(1000, 500, TorrentStateKind.Paused) == "--"
+    assert format_eta(4500, 100, TorrentStateKind.Downloading) == "45s"
+    assert format_eta(12500, 100, TorrentStateKind.Downloading) == "2m5s"
+    assert format_eta(732000, 100, TorrentStateKind.Downloading) == "2h2m"
+}
+
+test "parse_rate_limit handles 0, units, suffixes, and rejects junk" {
+    assert parse_rate_limit("0") == .Ok(0)
+    assert parse_rate_limit("") == .Ok(0)
+    assert parse_rate_limit("unlimited") == .Ok(0)
+    assert parse_rate_limit("500K") == .Ok(512000)
+    assert parse_rate_limit("2m/s") == .Ok(2097152)
+    assert parse_rate_limit("1GB") == .Ok(1073741824)
+    assert parse_rate_limit("12345") == .Ok(12345)
+    assert parse_rate_limit("abc").is_err()
+    assert parse_rate_limit("-5").is_err()
+    assert parse_rate_limit("K").is_err()
+}
+
+test "RateHistory keeps rolling 180-sample window and peak" {
+    let h = RateHistory.new()
+    assert h.len() == 0
+    for i in 0..200 {
+        h.push(i * 10, i * 5)
+    }
+    assert h.len() == RATE_HISTORY_CAP
+    // Oldest kept sample should be i = 20 (down = 200, up = 100).
+    assert h.sample(0) == (200, 100)
+    assert h.sample(RATE_HISTORY_CAP - 1) == (1990, 995)
+    assert h.peak() == 1990
+}
+
+test "update handles navigation, pause, torrent/file priorities, remove, and clean double-quit" {
+    let s = AppState { alive_engines: 2 }
+    s.torrents.push(dummy_torrent(1, "Alpha\u{1b}[2J"))
+    s.torrents.push(dummy_torrent(2, "Beta"))
+    assert s.torrents[0].name == "Alpha"
+
+    // Navigation and pane switching
+    let _ = update(mut s, AppMsg.MoveSelection { delta: 1 })
+    assert s.selected == 1
+    let _ = update(mut s, AppMsg.SelectFirst)
+    assert s.selected == 0
+
+    // Pause selected emits push_orders and save_list
+    let fx1 = update(mut s, AppMsg.TogglePauseSelected)
+    assert s.torrents[0].paused && s.torrents[0].state is .Paused
+    assert fx1.push_orders.contains(1) && fx1.save_list
+
+    // Torrent priority cycle
+    let fx2 = update(mut s, AppMsg.CycleTorrentPriority { forward: true })
+    assert s.torrents[0].priority == Priority.High
+    assert fx2.save_list
+
+    // Switch to files pane and cycle file priority
+    let _ = update(mut s, AppMsg.SwitchPane)
+    assert s.focus_pane is .Files
+    let fx3 = update(mut s, AppMsg.SetFilePriority { priority: FilePriority.Skip })
+    assert s.torrents[0].files[0].priority == FilePriority.Skip
+    assert fx3.push_orders.contains(1) && fx3.save_list
+
+    // Remove confirmation stops engine without touching disk and updates selection
+    let _ = update(mut s, AppMsg.OpenRemoveModal)
+    assert s.modal is .ConfirmRemove { .. }
+    let fx4 = update(mut s, AppMsg.ConfirmRemove)
+    assert s.torrents.len() == 1 && s.torrents[0].id == 2
+    assert fx4.stop_torrent == .Some(1) && fx4.save_list
+
+    // First quit request stops all; second quit only updates quit_notice
+    let fx5 = update(mut s, AppMsg.RequestQuit)
+    assert s.quitting && fx5.stop_all && !fx5.quit_now
+    let fx6 = update(mut s, AppMsg.RequestQuit)
+    assert s.quitting && !fx6.stop_all && !fx6.quit_now
+    assert s.quit_notice.contains("Still stopping")
+
+    // When all engines finish, quit_now fires
+    let fx7 = update(mut s, AppMsg.EngineFinished { id: 1, error: .None })
+    assert !fx7.quit_now && s.alive_engines == 1
+    let fx8 = update(mut s, AppMsg.EngineFinished { id: 2, error: .None })
+    assert fx8.quit_now && fx8.save_list
+}
+
+test "update recomputes 1s rates and allocates global limits on Tick1s" {
+    let s = AppState { global_max_down: 7000, global_max_up: 0, alive_engines: 3 }
+    let t1 = dummy_torrent(1, "Low")
+    t1.priority = Priority.Low
+    t1.seen_report = true
+    t1.state = TorrentStateKind.Downloading
+    let t2 = dummy_torrent(2, "Norm")
+    t2.priority = Priority.Normal
+    t2.seen_report = true
+    t2.state = TorrentStateKind.Downloading
+    let t3 = dummy_torrent(3, "High")
+    t3.priority = Priority.High
+    t3.seen_report = true
+    t3.state = TorrentStateKind.Downloading
+    s.torrents.push(t1)
+    s.torrents.push(t2)
+    s.torrents.push(t3)
+
+    let _ = update(mut s, AppMsg.EngineReported {
+        id: 1,
+        report: bt.engine.Report {
+            status: bt.engine.Status { pieces: 10, have: 1, peers: 2, downloaded: 1000, uploaded: 200, bytes_left: 9000, total_length: 10000, wanted_left: 9000 },
+            name: "",
+            note: "",
+            files: [],
+        },
+    })
+    let fx = update(mut s, AppMsg.Tick1s)
+    assert s.torrents[0].down_bps == 1000
+    assert s.torrents[0].up_bps == 200
+    assert s.torrents[0].history.len() == 1
+    assert s.torrents[0].allocated_down == 1000
+    assert s.torrents[1].allocated_down == 2000
+    assert s.torrents[2].allocated_down == 4000
+    assert fx.push_orders.len() == 3
+}

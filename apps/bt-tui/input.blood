@@ -1,0 +1,153 @@
+/// Pure terminal-event-to-AppMsg mapping.
+namespace bt.tui
+
+priv fn is_ctrl_c_event(ev: terminal.Event) -> bool {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = mods & tui.engine.KEY_MOD_MASK
+        if m == terminal.MOD_CTRL {
+            if code == 'c' || code == 'C' || code == 3 { return true }
+            if key != 0 && (key == 'c' || key == 'C') { return true }
+            if us_key is .Some(u) && (u == 'c' || u == 'C') { return true }
+        }
+        return code == 3 && m == 0
+    }
+    false
+}
+
+priv fn key_matches(code: u32, key: u32, ch: u32) -> bool {
+    code == ch || (key != 0 && key == ch)
+}
+
+priv fn key_matches_ci(code: u32, key: u32, lower: u32) -> bool {
+    tui.engine.lower_ascii(code) == lower || (key != 0 && tui.engine.lower_ascii(key) == lower)
+}
+
+/// Maps a terminal event (with uncompacted `rx` for `Event.Paste`) to an `AppMsg`, if handled.
+pub fn handle_terminal_event(s: AppState, ev: terminal.Event, rx: [u8]) -> Option<AppMsg> {
+    match ev {
+        terminal.Event.Paste { span } => {
+            let off = span.off.to_u64()
+            let end = off + span.len.to_u64()
+            if end <= rx.len() {
+                let text = std.text.from_utf8_lossy(rx[off..end])
+                match s.modal {
+                    .AddTorrent { .. } => .Some(AppMsg.AddPaste { text }),
+                    .Limits { .. } => .Some(AppMsg.LimitsPaste { text }),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        terminal.Event.Mouse { kind, .. } => {
+            if s.modal is .None && !s.quitting {
+                if kind == terminal.MOUSE_SCROLL_UP { return .Some(AppMsg.MoveSelection { delta: -1 }) }
+                if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(AppMsg.MoveSelection { delta: 1 }) }
+            }
+            .None
+        }
+        terminal.Event.Key { code, mods, kind, key, us_key: _ } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if is_ctrl_c_event(ev) { return .Some(AppMsg.RequestQuit) }
+
+            let clean_mods = mods & tui.engine.KEY_MOD_MASK
+            let ke = tui.KeyEvent { code, mods, kind }
+
+            match s.modal {
+                .AddTorrent { .. } => {
+                    if code == terminal.KEY_ESCAPE && clean_mods == 0 { return .Some(AppMsg.CloseModal) }
+                    if code == terminal.KEY_ENTER && clean_mods == 0 { return .Some(AppMsg.SubmitAdd) }
+                    .Some(AppMsg.AddKey { ev: ke })
+                }
+                .ConfirmRemove { .. } => {
+                    if clean_mods == 0 && (code == terminal.KEY_ENTER || key_matches_ci(code, key, 'y')) {
+                        return .Some(AppMsg.ConfirmRemove)
+                    }
+                    if clean_mods == 0 && (code == terminal.KEY_ESCAPE || key_matches_ci(code, key, 'n')) {
+                        return .Some(AppMsg.CloseModal)
+                    }
+                    .None
+                }
+                .Limits { .. } => {
+                    if code == terminal.KEY_ESCAPE && clean_mods == 0 { return .Some(AppMsg.CloseModal) }
+                    if code == terminal.KEY_TAB && clean_mods == 0 { return .Some(AppMsg.LimitsNextField) }
+                    if code == terminal.KEY_ENTER && clean_mods == 0 { return .Some(AppMsg.SubmitLimits) }
+                    .Some(AppMsg.LimitsKey { ev: ke })
+                }
+                .Help => {
+                    if clean_mods == 0 && (code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || key_matches(code, key, '?') || key_matches_ci(code, key, 'h') || key_matches_ci(code, key, 'q')) {
+                        return .Some(AppMsg.CloseModal)
+                    }
+                    .None
+                }
+                .None => {
+                    if s.quitting {
+                        if clean_mods == 0 && key_matches_ci(code, key, 'q') {
+                            return .Some(AppMsg.RequestQuit)
+                        }
+                        return .None
+                    }
+                    if clean_mods != 0 && clean_mods != terminal.MOD_SHIFT {
+                        if clean_mods == terminal.MOD_CTRL {
+                            if key_matches_ci(code, key, 'u') { return .Some(AppMsg.MoveSelection { delta: -10 }) }
+                            if key_matches_ci(code, key, 'd') { return .Some(AppMsg.MoveSelection { delta: 10 }) }
+                        }
+                        return .None
+                    }
+                    if key_matches_ci(code, key, 'q') { return .Some(AppMsg.RequestQuit) }
+                    if key_matches(code, key, '?') || (clean_mods == 0 && key_matches(code, key, 'h')) {
+                        return .Some(AppMsg.OpenHelpModal)
+                    }
+                    if clean_mods == 0 && key_matches(code, key, 'a') { return .Some(AppMsg.OpenAddModal) }
+                    if key_matches_ci(code, key, 'l') { return .Some(AppMsg.OpenLimitsModal) }
+                    if clean_mods == 0 && (key_matches(code, key, 'x') || key_matches(code, key, 'd') || code == terminal.KEY_DELETE) {
+                        return .Some(AppMsg.OpenRemoveModal)
+                    }
+                    if clean_mods == 0 && key_matches(code, key, 'p') { return .Some(AppMsg.TogglePauseSelected) }
+                    if clean_mods == 0 && code == ' ' {
+                        return if s.focus_pane is .Files { .Some(AppMsg.CycleFilePriority { forward: true }) } else { .Some(AppMsg.TogglePauseSelected) }
+                    }
+                    if clean_mods == 0 && (code == terminal.KEY_TAB || key_matches(code, key, 'f')) {
+                        return .Some(AppMsg.SwitchPane)
+                    }
+                    if clean_mods == 0 && (code == terminal.KEY_UP || key_matches(code, key, 'k')) {
+                        return .Some(AppMsg.MoveSelection { delta: -1 })
+                    }
+                    if clean_mods == 0 && (code == terminal.KEY_DOWN || key_matches(code, key, 'j')) {
+                        return .Some(AppMsg.MoveSelection { delta: 1 })
+                    }
+                    if clean_mods == 0 && code == terminal.KEY_PAGE_UP { return .Some(AppMsg.MoveSelection { delta: -10 }) }
+                    if clean_mods == 0 && code == terminal.KEY_PAGE_DOWN { return .Some(AppMsg.MoveSelection { delta: 10 }) }
+                    // Before 'g', since a terminal may name the unshifted key along with a capital.
+                    if code == terminal.KEY_END || code == 'G' || (code == 'g' && clean_mods == terminal.MOD_SHIFT) { return .Some(AppMsg.SelectLast) }
+                    if clean_mods == 0 && (code == terminal.KEY_HOME || key_matches(code, key, 'g')) {
+                        return .Some(AppMsg.SelectFirst)
+                    }
+                    if key_matches(code, key, '+') || key_matches(code, key, '=') || key_matches(code, key, ']') {
+                        return if s.focus_pane is .Files {
+                            .Some(AppMsg.CycleFilePriority { forward: true })
+                        } else {
+                            .Some(AppMsg.CycleTorrentPriority { forward: true })
+                        }
+                    }
+                    if key_matches(code, key, '-') || key_matches(code, key, '[') {
+                        return if s.focus_pane is .Files {
+                            .Some(AppMsg.CycleFilePriority { forward: false })
+                        } else {
+                            .Some(AppMsg.CycleTorrentPriority { forward: false })
+                        }
+                    }
+                    if s.focus_pane is .Files && clean_mods == 0 {
+                        if code == '0' { return .Some(AppMsg.SetFilePriority { priority: FilePriority.Skip }) }
+                        if code == '1' { return .Some(AppMsg.SetFilePriority { priority: FilePriority.Low }) }
+                        if code == '2' { return .Some(AppMsg.SetFilePriority { priority: FilePriority.Normal }) }
+                        if code == '3' { return .Some(AppMsg.SetFilePriority { priority: FilePriority.High }) }
+                    }
+                    .None
+                }
+            }
+        }
+        _ => .None,
+    }
+}

@@ -1,0 +1,118 @@
+/// Tests for PCP (RFC 6887) MAP wire codec and state machine.
+namespace bt.lan
+
+priv fn test_nonce() -> [u8; 12] {
+    [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+}
+
+priv fn build_pcp_map_reply(
+    result: u8,
+    lifetime_s: u32,
+    epoch: u32,
+    nonce: [u8; 12],
+    proto: u8,
+    internal_port: u16,
+    external_port: u16,
+    external_ip: [u8; 16],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(2u8)
+    b.push_byte(0x81u8)
+    b.push_byte(0u8)
+    b.push_byte(result)
+    b.push_u32_be(lifetime_s)
+    b.push_u32_be(epoch)
+    for _ in 0..12 { b.push_byte(0u8) }
+    b.push_bytes(nonce)
+    b.push_byte(proto)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_be(internal_port)
+    b.push_u16_be(external_port)
+    b.push_bytes(external_ip)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "PCP MAP request encodes 60-byte RFC 6887 packet and decodes response" {
+    let client_ip = ipv4_to_mapped_v6(std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 50u8]))
+    let ext_ip = ipv4_to_mapped_v6(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 9u8]))
+    let req = PcpMapRequest {
+        client_ip,
+        lifetime_s: 3600u32,
+        nonce: test_nonce(),
+        proto: TransportProto.Tcp,
+        internal_port: 6881u16,
+        suggested_external_port: 6881u16,
+        suggested_external_ip: [0u8; 16],
+    }
+    let out = std.bytes.Bytes.new()
+    encode_pcp_map_request(req, mut out)
+    assert out.len() == 60u64
+    let v = out.view_of()
+    assert v[0] == 2u8 && v[1] == 1u8
+    assert v[20..24] == [192u8, 168u8, 1u8, 50u8]
+    assert v[24..36] == test_nonce()
+    assert v[36] == 6u8 // TCP
+
+    let reply = build_pcp_map_reply(0u8, 3600u32, 42u32, test_nonce(), 6u8, 6881u16, 51234u16, ext_ip)
+    let dec = decode_pcp_map_response(reply)?
+    assert dec.result == PcpResultCode.Success
+    assert dec.external_port == 51234u16
+    assert dec.external_ip == ext_ip
+    assert dec.epoch == 42u32
+
+    for len in 0..reply.len() {
+        assert (try decode_pcp_map_response(reply[0..len])).is_err()
+    }
+}
+
+test "PcpMapper retries, renews, remaps on backwards epoch, and deletes on shutdown" {
+    let sec: u64 = 1_000_000_000u64
+    let client_ip = ipv4_to_mapped_v6(std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 2u8]))
+    let ext_ip = ipv4_to_mapped_v6(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 8u8]))
+    let m = PcpMapper.new(client_ip, test_nonce(), TransportProto.Udp, 51413u16, 51413u16, 1200u32, 3u32)
+    let out = std.bytes.Bytes.new()
+
+    assert m.poll(0u64, mut out) == PcpStep.Send { retry_at_ns: 250_000_000u64 }
+    assert m.poll(250_000_000u64, mut out) == PcpStep.Send { retry_at_ns: 750_000_000u64 }
+
+    // Mismatched nonce is ignored.
+    let bad_nonce: [u8; 12] = [99u8; 12]
+    assert m.receive(300_000_000u64, build_pcp_map_reply(0u8, 1200u32, 500u32, bad_nonce, 17u8, 51413u16, 51413u16, ext_ip)).is_none()
+
+    let ev = m.receive(1u64 * sec, build_pcp_map_reply(0u8, 1200u32, 500u32, test_nonce(), 17u8, 51413u16, 51413u16, ext_ip))
+    assert ev == Option.Some(PcpEvent.Mapped {
+        external_ip: ext_ip,
+        external_port: 51413u16,
+        lifetime_s: 1200u32,
+        epoch: 500u32,
+    })
+
+    // Renews at half lifetime (t = 601s).
+    assert m.poll(600u64 * sec, mut out) == PcpStep.Wait { until_ns: 601u64 * sec }
+    assert m.poll(601u64 * sec, mut out) == PcpStep.Send { retry_at_ns: 601u64 * sec + 250_000_000u64 }
+    let _ = m.receive(601u64 * sec, build_pcp_map_reply(0u8, 1200u32, 1100u32, test_nonce(), 17u8, 51413u16, 51413u16, ext_ip))
+
+    // Backwards epoch triggers remap.
+    let reset = m.receive(700u64 * sec, build_pcp_map_reply(0u8, 1200u32, 10u32, test_nonce(), 17u8, 51413u16, 51413u16, ext_ip))
+    assert reset == Option.Some(PcpEvent.EpochReset { old_epoch: 1100u32, new_epoch: 10u32 })
+    assert m.poll(700u64 * sec, mut out) == PcpStep.Send { retry_at_ns: 700u64 * sec + 250_000_000u64 }
+    let _ = m.receive(700u64 * sec, build_pcp_map_reply(0u8, 1200u32, 10u32, test_nonce(), 17u8, 51413u16, 51413u16, ext_ip))
+
+    // Shutdown sends lifetime = 0.
+    m.shutdown()
+    assert m.poll(800u64 * sec, mut out) == PcpStep.Send { retry_at_ns: 800u64 * sec + 250_000_000u64 }
+    assert out.view_of()[4..8] == [0u8, 0u8, 0u8, 0u8]
+    assert m.receive(800u64 * sec, build_pcp_map_reply(0u8, 0u32, 110u32, test_nonce(), 17u8, 51413u16, 0u16, [0u8; 16])) == Option.Some(PcpEvent.Unmapped)
+    assert m.poll(801u64 * sec, mut out) == PcpStep.Done
+}
+
+test "fuzz arbitrary bytes against decode_pcp_map_response never traps" {
+    verify.property(seed: 103, trials: 1000) { mut t =>
+        let pkt = std.bytes.Bytes.new()
+        for _ in 0..t.pick(80) { pkt.push_byte(t.draw<u8>()) }
+        let _ = try decode_pcp_map_response(pkt)
+        true
+    }
+}

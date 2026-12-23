@@ -1,0 +1,152 @@
+/// Tests for NAT-PMP (RFC 6886) wire codecs, state machine, retries, renewal, epoch reset, and fuzzing.
+namespace bt.lan
+
+priv fn build_pub_addr_reply(result: u16, epoch: u32, ip: [u8; 4]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0u8)
+    b.push_byte(128u8)
+    b.push_u16_be(result)
+    b.push_u32_be(epoch)
+    b.push_bytes(ip)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_map_reply(
+    proto: TransportProto,
+    result: u16,
+    epoch: u32,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_s: u32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0u8)
+    b.push_byte(match proto { .Udp => 129u8, .Tcp => 130u8 })
+    b.push_u16_be(result)
+    b.push_u32_be(epoch)
+    b.push_u16_be(internal_port)
+    b.push_u16_be(external_port)
+    b.push_u32_be(lifetime_s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "RFC 6886 wire encoding and response decoding match spec byte-for-byte" {
+    let pub_req = std.bytes.Bytes.new()
+    encode_public_address_request(mut pub_req)
+    assert pub_req.view_of() == [0x00u8, 0x00u8]
+
+    let map_req = std.bytes.Bytes.new()
+    encode_map_request(TransportProto.Tcp, 6881u16, 6881u16, 7200u32, mut map_req)
+    let expected_tcp: [u8; 12] = [
+        0x00, 0x02, 0x00, 0x00, // ver=0, op=2 (TCP), reserved=0
+        0x1a, 0xe1,             // internal=6881
+        0x1a, 0xe1,             // suggested_external=6881
+        0x00, 0x00, 0x1c, 0x20, // lifetime=7200
+    ]
+    assert map_req.view_of() == expected_tcp
+
+    let del_req = std.bytes.Bytes.new()
+    encode_delete_request(TransportProto.Udp, 51413u16, mut del_req)
+    let expected_del: [u8; 12] = [
+        0x00, 0x01, 0x00, 0x00, // ver=0, op=1 (UDP), reserved=0
+        0xc8, 0xd5,             // internal=51413
+        0x00, 0x00,             // suggested_external=0
+        0x00, 0x00, 0x00, 0x00, // lifetime=0
+    ]
+    assert del_req.view_of() == expected_del
+
+    let pub_reply = build_pub_addr_reply(0u16, 12345u32, [203u8, 0u8, 113u8, 42u8])
+    let dec_pub = decode_natpmp_response(pub_reply)?
+    assert dec_pub == NatPmpResponse.PublicAddress {
+        result: NatPmpResultCode.Success,
+        epoch: 12345u32,
+        external_ip: std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 42u8]),
+    }
+
+    let map_reply = build_map_reply(TransportProto.Tcp, 2u16, 99u32, 6881u16, 0u16, 0u32)
+    let dec_map = decode_natpmp_response(map_reply)?
+    assert dec_map == NatPmpResponse.Mapping {
+        proto: TransportProto.Tcp,
+        result: NatPmpResultCode.NotAuthorized,
+        epoch: 99u32,
+        internal_port: 6881u16,
+        external_port: 0u16,
+        lifetime_s: 0u32,
+    }
+
+    // Truncation at every length fails.
+    for len in 0..pub_reply.len() {
+        assert (try decode_natpmp_response(pub_reply[0..len])).is_err()
+    }
+    for len in 0..map_reply.len() {
+        assert (try decode_natpmp_response(map_reply[0..len])).is_err()
+    }
+}
+
+test "NatPmpMapper retries with 250ms doubling up to 9 attempts" {
+    let m = NatPmpMapper.new(TransportProto.Udp, 6881u16, 0u16, 3600u32, 20u32)
+    let out = std.bytes.Bytes.new()
+    let now: u64 = 1_000_000_000u64
+
+    for n in 0u32..9u32 {
+        let delay = NATPMP_BASE_RETRY_NS << n
+        let step = m.poll(now, mut out)
+        assert step == NatPmpStep.Send { retry_at_ns: now + delay }
+        assert out.len() == 12u64
+        assert m.poll(now + delay - 1u64, mut out) == NatPmpStep.Wait { until_ns: now + delay }
+        now += delay
+    }
+    assert m.poll(now, mut out) == NatPmpStep.Failed { result: NatPmpResultCode.NetworkFailure }
+    assert m.next_poll_ns().is_none()
+}
+
+test "NatPmpMapper renews at half lifetime, remaps on backwards epoch, and deletes on shutdown" {
+    let sec: u64 = 1_000_000_000u64
+    let m = NatPmpMapper.new(TransportProto.Tcp, 6881u16, 6881u16, 7200u32, 4u32)
+    let out = std.bytes.Bytes.new()
+
+    assert m.poll(10u64 * sec, mut out) == NatPmpStep.Send { retry_at_ns: 10u64 * sec + NATPMP_BASE_RETRY_NS }
+    let ev = m.receive(10u64 * sec, build_map_reply(TransportProto.Tcp, 0u16, 500u32, 6881u16, 40000u16, 7200u32))
+    assert ev == Option.Some(NatPmpEvent.Mapped { external_port: 40000u16, lifetime_s: 7200u32, epoch: 500u32 })
+
+    // Wait until half lifetime (3600s -> t = 3610s).
+    assert m.poll(3609u64 * sec, mut out) == NatPmpStep.Wait { until_ns: 3610u64 * sec }
+    assert m.poll(3610u64 * sec, mut out) == NatPmpStep.Send { retry_at_ns: 3610u64 * sec + NATPMP_BASE_RETRY_NS }
+    let ev2 = m.receive(3610u64 * sec, build_map_reply(TransportProto.Tcp, 0u16, 4100u32, 6881u16, 40000u16, 7200u32))
+    assert ev2 == Option.Some(NatPmpEvent.Mapped { external_port: 40000u16, lifetime_s: 7200u32, epoch: 4100u32 })
+
+    // Gateway epoch goes backwards (e.g. rebooted to epoch 12) via PublicAddress packet -> triggers immediate remap.
+    let reset_ev = m.receive(4000u64 * sec, build_pub_addr_reply(0u16, 12u32, [198u8, 51u8, 100u8, 1u8]))
+    assert reset_ev == Option.Some(NatPmpEvent.EpochReset { old_epoch: 4100u32, new_epoch: 12u32 })
+    assert m.poll(4000u64 * sec, mut out) == NatPmpStep.Send { retry_at_ns: 4000u64 * sec + NATPMP_BASE_RETRY_NS }
+    let ev3 = m.receive(4000u64 * sec, build_map_reply(TransportProto.Tcp, 0u16, 12u32, 6881u16, 40001u16, 7200u32))
+    assert ev3 == Option.Some(NatPmpEvent.Mapped { external_port: 40001u16, lifetime_s: 7200u32, epoch: 12u32 })
+
+    // Backwards epoch via observe_epoch also schedules immediate remap.
+    assert m.observe_epoch(3u32)
+    assert m.poll(4005u64 * sec, mut out) == NatPmpStep.Send { retry_at_ns: 4005u64 * sec + NATPMP_BASE_RETRY_NS }
+    let _ = m.receive(4005u64 * sec, build_map_reply(TransportProto.Tcp, 0u16, 3u32, 6881u16, 40001u16, 7200u32))
+
+    // Shutdown sends lifetime=0 delete request and completes on response.
+    m.shutdown()
+    assert m.poll(5000u64 * sec, mut out) == NatPmpStep.Send { retry_at_ns: 5000u64 * sec + NATPMP_BASE_RETRY_NS }
+    assert out.view_of()[8..12] == [0x00u8, 0x00u8, 0x00u8, 0x00u8] // ext=0, lifetime_hi=0
+    assert out.view_of()[10..12] == [0x00u8, 0x00u8]
+    assert m.receive(5000u64 * sec, build_map_reply(TransportProto.Tcp, 0u16, 998u32, 6881u16, 0u16, 0u32)) == Option.Some(NatPmpEvent.Unmapped)
+    assert m.poll(5001u64 * sec, mut out) == NatPmpStep.Done
+}
+
+test "fuzz arbitrary bytes against decode_natpmp_response and NatPmpMapper.receive never traps" {
+    verify.property(seed: 102, trials: 1000) { mut t =>
+        let m = NatPmpMapper.new(TransportProto.Udp, 6881u16, 6881u16, 3600u32, 4u32)
+        let out = std.bytes.Bytes.new()
+        let _ = m.poll(0u64, mut out)
+        let pkt = std.bytes.Bytes.new()
+        for _ in 0..t.pick(32) {
+            pkt.push_byte(t.draw<u8>())
+        }
+        let _ = try decode_natpmp_response(pkt)
+        let _ = m.receive(t.draw<u64>(), pkt)
+        true
+    }
+}

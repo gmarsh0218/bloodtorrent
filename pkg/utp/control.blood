@@ -1,0 +1,102 @@
+namespace bt.utp
+
+const MSS: u64 = 1380
+/// The largest packet accepted. Others fill their packets fuller than we do, up to an Ethernet frame.
+const MAX_PACKET: u64 = 1500
+const MAX_BODY: u64 = MAX_PACKET - 20
+const CAP: u64 = 88320
+const SECOND: u64 = 1000000000
+
+priv fn after(now: u64, delta: u64) -> u64 {
+    now + std.num.min(delta, std.u64.MAX - now)
+}
+
+priv struct Control {
+    priv cwnd: u64 = 2760,
+    priv rtt: u64 = 0,
+    priv variance: u64 = 0,
+    priv rto: u64 = 1000000000,
+    priv minima: [u32; 120] = [0u32; 120],
+    priv seconds: [u64; 120] = [0u64; 120],
+    priv loss_until: u64 = 0,
+}
+
+priv fn sample(mut c: Control, ns: u64) {
+    let t = std.num.clamp(ns, 1, 60000000000)
+    if c.rtt == 0 {
+        c.rtt = t
+        c.variance = t / 2
+    } else {
+        let error = std.num.max(c.rtt, t) - std.num.min(c.rtt, t)
+        c.variance = (3 * c.variance + error) / 4
+        c.rtt = (7 * c.rtt + t) / 8
+    }
+    c.rto = std.num.max(500000000, c.rtt + 4 * c.variance)
+}
+
+/// The peer's clock offset can put the minimum on either side of zero.
+priv fn queue_us(mut c: Control, now: u64, delay: u32) -> u64 {
+    let sec = now / SECOND + 1
+    let i = sec % 120
+    if c.seconds[i] != sec || elapsed_us(c.minima[i], delay) < 2147483648 {
+        c.minima[i] = delay
+        c.seconds[i] = sec
+    }
+    let base = delay
+    for j in 0..120 {
+        if c.seconds[j] != 0 && c.seconds[j] + 120 > sec && elapsed_us(base, c.minima[j]) < 2147483648 {
+            base = c.minima[j]
+        }
+    }
+    elapsed_us(delay, base).to_u64()
+}
+
+/// At most one packet of increase per window acknowledged. No exponential startup.
+priv fn gain(mut c: Control, now: u64, delay: u32, bytes: u64) {
+    let queue = queue_us(mut c, now, delay)
+    let scale = MSS * std.num.min(bytes, c.cwnd)
+    if queue < 100000 {
+        c.cwnd = std.num.min(CAP, c.cwnd + scale * (100000 - queue) / (100000 * c.cwnd))
+    } else {
+        let drop = scale * (queue - 100000) / (100000 * c.cwnd)
+        c.cwnd -= std.num.min(c.cwnd - MSS, drop)
+    }
+}
+
+priv fn loss(mut c: Control, now: u64) {
+    if now >= c.loss_until {
+        c.cwnd = std.num.max(MSS, c.cwnd / 2)
+        c.loss_until = after(now, std.num.max(c.rtt, 1000000))
+    }
+}
+
+/// The send ring retains even selectively acknowledged bytes until the gap closes.
+priv struct Ring {
+    priv buf: std.bytes.Bytes,
+    priv head: u64 = 0,
+    priv len: u64 = 0,
+}
+
+priv fn new_ring() -> Ring { Ring { buf: std.bytes.Bytes.zeroed(CAP) } }
+
+priv fn append(mut r: Ring, data: [u8]) -> u64 {
+    let n = std.num.min(data.len(), CAP - r.len)
+    let at = (r.head + r.len) % CAP
+    let first = std.num.min(n, CAP - at)
+    r.buf.copy_from_slice(at, data, 0, first)
+    if n > first { r.buf.copy_from_slice(0, data, first, n - first) }
+    r.len += n
+    n
+}
+
+priv fn copy_to(r: Ring, mut out: std.bytes.Bytes, offset: u64, n: u64) {
+    let at = (r.head + offset) % CAP
+    let first = std.num.min(n, CAP - at)
+    out.push_bytes(r.buf.view_of()[at..at + first])
+    if n > first { out.push_bytes(r.buf.view_of()[..n - first]) }
+}
+
+priv fn consume(mut r: Ring, n: u64) {
+    r.head = (r.head + n) % CAP
+    r.len -= n
+}

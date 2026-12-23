@@ -1,0 +1,77 @@
+/// Dedicated worker. Closing the status channel cancels discovery, renewals and reporting.
+namespace bt.lan_net
+
+@derive(Copy, Eq, Show)
+pub enum Method { Pcp, NatPmp, Upnp }
+
+@derive(Eq, Show)
+pub enum Status {
+    Mapped { method: Method, tcp: std.sys.SocketAddr, udp: std.sys.SocketAddr },
+    Unavailable { reason: str },
+}
+
+pub struct Options {
+    pub gateway: Option<std.sys.SocketAddr> = .None,
+    pub ssdp: Option<std.sys.SocketAddr> = .None,
+}
+
+const SECOND: u64 = 1_000_000_000
+
+fn pause_until(ch: std.sync.Channel<Status>, deadline: u64) needs { std.sys.Clock } {
+    while !ch.is_closed() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+fn report(ch: std.sync.Channel<Status>, wake: std.sys.Waker, mut last: Option<Status>, status: Status) needs { std.sys.Clock } {
+    if last is .Some(old) { if old == status { return } }
+    while !ch.is_closed() {
+        if ch.try_send(status.clone()).is_ok() {
+            last = .Some(status.clone())
+            wake.wake()
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn gateway(options: Options) -> Option<std.sys.SocketAddr> needs { std.sys.Fs } {
+    if options.gateway.is_some() { return options.gateway }
+    let route = std.sys.Fs.read_text("/proc/net/route") ?? ""
+    let .Some(ip) = bt.lan.parse_linux_default_gateway(route) else { return .None }
+    .Some(std.sys.SocketAddr.v4(ip, bt.lan.PCP_PORT))
+}
+
+/// Pass a buffered channel. Drain on wake and close it before joining this worker.
+/// TCP and UDP may be assigned different public endpoints.
+pub fn map_ports(port: u16, options: Options, ch: std.sync.Channel<Status>, wake: std.sys.Waker)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.sys.Fs }
+{
+    let last: Option<Status> = .None
+    if port == 0 {
+        report(ch, wake, mut last, .Unavailable { reason: "Invalid listening port" })
+        return
+    }
+    let target = options.ssdp ?? std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bt.lan.SSDP_MULTICAST_V4), bt.lan.SSDP_PORT)
+    while !ch.is_closed() {
+        if gateway(options) is .Some(to) {
+            for method in [Method.Pcp, Method.NatPmp] {
+                if ch.is_closed() { return }
+                for _ in 0..3 {
+                    if ch.is_closed() { return }
+                    let reboot = run_udp(to, port, method, ch, wake, mut last) catch {
+                        std.sys.IoError { .. } => {
+                            if last is .Some(.Mapped { .. }) { report(ch, wake, mut last, .Unavailable { reason: "Gateway socket error" }) }
+                            false
+                        },
+                    }
+                    if !reboot { break }
+                }
+            }
+        }
+        if ch.is_closed() { return }
+        let reason = run_upnp(target, port, ch, wake, mut last) ?? "SSDP socket unavailable"
+        report(ch, wake, mut last, .Unavailable { reason })
+        pause_until(ch, std.sys.Clock.now() + 60 * SECOND)
+    }
+}

@@ -1,0 +1,135 @@
+/// Transports, encryption, limits and pausing between two whole engines.
+namespace bt.engine
+
+/// Lets a seed with one set of options serve a leecher with another. Answers how many rounds it
+/// took, or `None` if it was not done after `limit`.
+priv fn transfer_between(seed_options: Options, leech_options: Options, orders: Orders, limit: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, bt.metainfo.MetaError } {
+    let m = bare_torrent(false)?
+    let seed = client_with("/seed", m, true, false, seed_options)?
+    defer Client.close(move seed)
+    let leech = client_with("/leech", m, false, false, leech_options)?
+    defer Client.close(move leech)
+    leech.engine.obey(leech.q, orders)
+    leech.engine.add_peer(seed.addr(), Source.User)
+    for round in 0..limit {
+        seed.turn()?
+        leech.turn()?
+        if leech.is_complete() { return .Some(round) }
+    }
+    .None
+}
+
+priv fn with(utp: bool, encryption: Encryption) -> Options { Options { utp, encryption, ..client_options(false) } }
+
+test "every pair of encryption settings that can talk does, over TCP and uTP" {
+    let all = [Encryption.Off, Encryption.Accept, Encryption.Prefer, Encryption.Require]
+    for utp in [false, true] {
+        for theirs in all {
+            for ours in all {
+                provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+                    std.sim.Env.seed(21)
+                    let can = !((theirs is .Off && ours is .Require) || (theirs is .Require && ours is .Off))
+                    let took = transfer_between(with(utp, theirs), with(utp, ours), Orders {}, if can { 3000 } else { 300 })?
+                    assert took.is_some() == can
+                }
+            }
+        }
+    }
+}
+
+test "a peer without uTP is reached over TCP after a short wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(22)
+        assert transfer_between(with(false, Encryption.Accept), with(true, Encryption.Accept), Orders {}, 3000)?.is_some()
+    }
+}
+
+test "a download limit is kept, over TCP and uTP" {
+    for utp in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.seed(23)
+            let start = std.sys.Clock.now()
+            assert transfer_between(with(utp, Encryption.Accept), with(utp, Encryption.Accept), Orders { max_down: 40000 }, 6000)?.is_some()
+            let seconds = (std.sys.Clock.now() - start) / SECOND
+            // 197 KB at 40 KB/s, with room for the greeting and the first burst.
+            assert seconds >= 4 && seconds <= 9
+        }
+    }
+}
+
+test "pausing drops everyone and resuming finishes the job" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(24)
+        let m = bare_torrent(false)?
+        let seed = client("/seed", m, true, false, false)?
+        defer Client.close(move seed)
+        let leech = client("/leech", m, false, false, false)?
+        defer Client.close(move leech)
+        leech.engine.add_peer(seed.addr(), Source.User)
+        leech.engine.obey(leech.q, Orders { max_down: 40000 })
+        for _ in 0..150 {
+            seed.turn()?
+            leech.turn()?
+        }
+        assert leech.engine.status().downloaded > 0 && !leech.is_complete()
+        leech.engine.obey(leech.q, Orders { paused: true })
+        for _ in 0..150 {
+            seed.turn()?
+            leech.turn()?
+        }
+        let stuck = leech.engine.status()
+        assert stuck.paused && stuck.peers == 0 && seed.engine.status().peers == 0
+        // Nor can anyone come in.
+        seed.engine.add_peer(leech.addr(), Source.User)
+        for _ in 0..300 {
+            seed.turn()?
+            leech.turn()?
+        }
+        assert leech.engine.status().downloaded == stuck.downloaded && leech.engine.conns.is_empty()
+        leech.engine.obey(leech.q, Orders {})
+        for _ in 0..3000 {
+            seed.turn()?
+            leech.turn()?
+            if leech.is_complete() { break }
+        }
+        assert std.sys.Fs.read("/leech/file")? == content()
+    }
+}
+
+test "a pace earns its rate over uneven steps and never saves up much" {
+    let p = Pace {}
+    assert p.allowance() == std.u64.MAX
+    p.set(100000)
+    let now: u64 = SECOND
+    p.refill(now)
+    p.spend(p.allowance())
+    let earned: u64 = 0
+    for i in 0..1000 {
+        now += 1000000 + i % 7 * 100000
+        p.refill(now)
+        earned += p.allowance()
+        p.spend(p.allowance())
+    }
+    let expected = (now - SECOND) / 10000
+    assert earned <= expected && earned + 200 > expected
+    now += 100 * SECOND
+    p.refill(now)
+    assert p.allowance() == 20000
+}
+
+test "a pace that was overspent makes up for it first" {
+    let p = Pace {}
+    p.set(100000)
+    let now: u64 = SECOND
+    p.refill(now)
+    p.spend(p.allowance() + 150000)
+    now += SECOND
+    p.refill(now)
+    assert p.allowance() == 0
+    now += SECOND
+    p.refill(now)
+    assert p.allowance() == 20000
+    p.spend(50000)
+    p.set(0)
+    assert p.allowance() == std.u64.MAX
+}

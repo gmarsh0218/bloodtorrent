@@ -1,0 +1,122 @@
+namespace bt.engine
+
+/// Pieces 0 and 2 cross file boundaries. The last piece is short.
+priv fn cut_meta() -> bt.metainfo.TorrentMeta fails { std.sys.IoError } {
+    let info = std.bytes.Bytes.new()
+    info.push_str("d5:filesld6:lengthi3e4:pathl1:aeed6:lengthi6e4:pathl1:beed6:lengthi5e4:pathl1:ceee")
+    info.push_str("4:name3:set12:piece lengthi4e6:pieces80:")
+    for piece in ["abcd", "efgh", "ijkl", "mn"] { info.push_bytes(std.crypto.sha1(std.bytes.of_str(piece))) }
+    info.push_str("e")
+    bt.metainfo.parse_info(info, std.crypto.sha1(info), []) catch { _ => fail std.sys.io(.Invalid, "info") }
+}
+
+priv fn cut_write(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pieces = ["abcd", "efgh", "ijkl", "mn"]
+    if !bt.storage.write_piece(layout, mut cache, i, std.bytes.of_str(pieces[i]))? { fail std.sys.io(.Invalid, "piece $i") }
+}
+
+priv fn cut_snapshot(m: bt.metainfo.TorrentMeta, n: u64) -> Snapshot {
+    Snapshot {
+        info_hash: m.info_hash, piece_count: 4, bits: [255u8 << (8 - n).to_u8()],
+        fresh: if n == 2 { [0, 1] } else { [n - 1] }, uploaded: 0, downloaded: std.num.min(n * 4, 14),
+        raw_info: if n == 2 { .Some(m.raw_info.clone()) } else { .None }, trackers: [], dht: .None,
+    }
+}
+
+priv layer DownloadCut: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs, std.tasks.Tasks } {
+    let committed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn setup() fails { std.sys.IoError } {
+        committed.store(0, .Release)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        // Durable, correctly sized zeroes make a missing sync indistinguishable by length.
+        let layout = new_layout(cut_meta()?, "/dl")
+        let cache = bt.storage.FileCache.new(3)
+        defer bt.storage.FileCache.close(move cache)
+        bt.storage.prepare(layout, mut cache)?
+        bt.storage.sync_pieces(layout, [0, 1, 2, 3])?
+        for dir in ["/dl/set", "/dl", "/"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+    }
+    fn run() fails { std.sys.IoError } {
+        let m = cut_meta()?
+        let layout = new_layout(m, "/dl")
+        let shelf = Shelf { path: "/db", key: [0u8; 16] }
+        let a = bt.storage.FileCache.new(3)
+        defer bt.storage.FileCache.close(move a)
+        let b = bt.storage.FileCache.new(3)
+        defer bt.storage.FileCache.close(move b)
+        cut_write(layout, mut a, 0)?
+        cut_write(layout, mut b, 1)?
+        for n in 2..=4 {
+            let shot = cut_snapshot(m, n)
+            // The next worker finishes while the snapshot waits in the save queue.
+            if n == 2 { cut_write(layout, mut a, 2)? }
+            if n == 3 { cut_write(layout, mut b, 3)? }
+            if shelf.keep(layout, move shot) is .Some(e) { fail std.sys.io(.Invalid, e) }
+            committed.store(n, .Release)
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let m = cut_meta()?
+        let layout = new_layout(m, "/dl")
+        let shelf = Shelf { path: "/db", key: [0u8; 16] }
+        let cache = bt.storage.FileCache.new(3)
+        defer bt.storage.FileCache.close(move cache)
+        let done = committed.load(.Acquire)
+        if shelf.progress(m) is .Some(old) {
+            let known = still_known(layout, m, old)
+            if known != [0b1111_0000u8] || old.raw_info != m.raw_info { return false }
+            // A cut inside keep may already have committed the in-flight snapshot.
+            let valid = false
+            for n in 2..=4 {
+                if n < done || n > std.num.max(2, done + 1) { continue }
+                let shot = cut_snapshot(m, n)
+                if old.bits == shot.bits && old.downloaded == shot.downloaded { valid = true }
+            }
+            if !valid { return false }
+            let scratch = std.bytes.Bytes.new()
+            for i in 0..4 {
+                if bit(known, i) && bit(old.bits, i) && !bt.storage.check_piece(layout, mut cache, i, mut scratch)? { return false }
+            }
+        } else if done != 0 { return false }
+        let plan = new_plan(move m, "/dl", shelf)?
+        for i in 0..4 { if !plan.have[i] { cut_write(plan.layout, mut cache, i)? } }
+        std.sys.Fs.read("/dl/set/a")? == std.bytes.of_str("abc") &&
+            std.sys.Fs.read("/dl/set/b")? == std.bytes.of_str("defghi") &&
+            std.sys.Fs.read("/dl/set/c")? == std.bytes.of_str("jklmn")
+    }
+}
+
+test "every power cut leaves only durable pieces trusted and the download can finish" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic, DownloadCut } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.edges() > 3 && sweep.checks() > sweep.edges() * 2
+    assert sweep.first_bad() == (0u64, false)
+    assert sweep.passed()
+}
+
+test "a same-length rewrite invalidates just the pieces touching the changed file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bt_stamps")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let m = cut_meta()?
+        let layout = new_layout(m, td.path())
+        let shelf = Shelf.new(td.join("db")?)?
+        let cache = bt.storage.FileCache.new(3)
+        defer bt.storage.FileCache.close(move cache)
+        bt.storage.prepare(layout, mut cache)?
+        for i in 0..4 { cut_write(layout, mut cache, i)? }
+        // SimFs only updates times explicitly. Backdate once so a real write needs no sleep.
+        let path = std.path.join(td.path(), "set/b")
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        for n in 2..=4 { assert shelf.keep(layout, cut_snapshot(m, n)).is_none() }
+        let .Some(before) = shelf.progress(m) else { assert false; return }
+        assert still_known(layout, m, before) == [0b1111_0000u8]
+        std.sys.Fs.write(path, std.bytes.of_str("dXXXXi"))?
+        let .Some(old) = shelf.progress(m) else { assert false; return }
+        assert still_known(layout, m, old) == [0b0001_0000u8]
+        let plan = new_plan(move m, td.path(), shelf)?
+        assert plan.have == [true, false, true, true]
+    }
+}

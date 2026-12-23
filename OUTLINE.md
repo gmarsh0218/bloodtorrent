@@ -11,20 +11,20 @@ Tick an item only when it works and its tests pass. Phase details and exit gates
 ### Phase 0: Bootstrap
 - [x] Blood `v0.0.19` and Clang installed in the `bloodtorrent` WSL2 distro
 - [x] Throwaway project passes check, lint, test, build and run
-- [x] `workspace.blood` and skeleton packages with strict `caps` (`bt-tui` and `tls_ffi` wait for their own phases)
+- [x] `workspace.blood` and skeleton packages with strict `caps`
 - [ ] CI runs check, lint and test (workflow written; not run on GitHub yet)
 - [x] **Gate:** empty workspace passes `blood check && blood lint && blood test`
 
 ### Design fixes (before Phase 1)
 - [x] Add missing caps: `.Process` for `tracker`, `.Stdio` for `storage`, both for `engine`
 - [x] Keep `core`, `dht` and `utp` pure: pass in map keys, node IDs and time
-- [x] Split `tracker` into a pure UDP state machine and an HTTP adapter (split done; the UDP state machine itself is Phase 2)
+- [x] Split `tracker` into a pure UDP state machine and an HTTP adapter 
 - [x] Set the HTTP client policy: allow plain HTTP; private addresses only by opt-in
-- [x] Define the crash-safe order: write piece, sync, then commit resume data (design only; code is Phase 2)
-- [x] Define what happens when magnet metadata reveals a private torrent (design only; code is Phase 2)
+- [x] Define the crash-safe order: write piece, sync, then commit resume data
+- [x] Define what happens when magnet metadata reveals a private torrent
 - [x] Add a basic choker to Phase 1, since its gate requires seeding
 - [x] Have `core.step` write actions to a reusable buffer
-- [ ] Use `bsqlite`'s `*_with_key` constructors for peer-supplied data
+- [x] Use `bsqlite`'s `*_with_key` constructors for peer-supplied data
 - [x] Prove one reactor, one worker and one channel run under simulation (they can't; the fallback in §4, Tier 3 is adopted and tested)
 
 ### Phase 1: Core v1 MVP
@@ -40,37 +40,37 @@ Tick an item only when it works and its tests pass. Phase details and exit gates
 - [x] **Gate:** download and seed a real Linux ISO with `libtorrent` or `transmission`
 
 ### Phase 2: Modern Swarms
-- [ ] UDP trackers
-- [ ] Extension Protocol and magnet metadata
-- [ ] Mainline DHT
-- [ ] Peer Exchange
-- [ ] Fast Extension
-- [ ] Fast resume with `bsqlite`
-- [ ] **Gate:** download from only a magnet link, with no `.torrent` file or HTTP tracker
+- [x] UDP trackers
+- [x] Extension Protocol and magnet metadata
+- [x] Mainline DHT (IPv4 only)
+- [x] Peer Exchange (IPv4 only)
+- [x] Fast Extension
+- [x] Fast resume with `bsqlite`
+- [x] **Gate:** download from only a magnet link, with no `.torrent` file or HTTP tracker
 
 ### Phase 3: Congestion & Performance
-- [ ] uTP with LEDBAT
-- [ ] Bandwidth limits
-- [ ] Linux `io_uring` fast path
-- [ ] `mmap` / `sendfile` seeding
-- [ ] Choker tuning
-- [ ] Model checks and crash tests
-- [ ] **Gate:** zero-allocation budgets, line-rate loopback benchmarks and all model proofs pass
+- [x] uTP with LEDBAT
+- [x] Bandwidth limits
+- [ ] ~~Linux `io_uring` fast path~~ — measured and not built; see [§3.6](#io_uring-sendfile-and-mmap-measured-not-built)
+- [ ] ~~`mmap` / `sendfile` seeding~~ — the same
+- [x] Choker tuning
+- [x] Model checks and crash tests
+- [x] **Gate:** zero-allocation budgets, line-rate loopback benchmarks and all model proofs pass (10 Gbit/s over plain TCP; encryption reaches 4 and uTP 2.4)
 
 ### Phase 4: Hardening & Compatibility
-- [ ] TLS 1.2+ HTTPS trackers (optional `tls_ffi`)
-- [ ] IPv6
-- [ ] Local Service Discovery
-- [ ] UPnP / NAT-PMP
-- [ ] WebSeeds
-- [ ] Protocol encryption (optional)
-- [ ] **Gate:** full interoperability matrix passes
+- [x] TLS 1.2+ HTTPS trackers (`tls_ffi`)
+- [x] IPv6 (trackers, peers and listening; not DHT, uTP or PEX)
+- [x] Local Service Discovery
+- [x] UPnP / NAT-PMP (tested against simulated routers only)
+- [x] WebSeeds
+- [x] Protocol encryption
+- [x] **Gate:** full interoperability matrix passes (`tools/interop.sh`)
 
 ### Phase 5: UI & BitTorrent v2
-- [ ] Terminal UI (`apps/bt-tui`)
-- [ ] Desktop UI (optional)
-- [ ] BitTorrent v2 and hybrid torrents
-- [ ] **Gate:** TUI manages multiple v1, hybrid and v2 torrents with pause/resume, priorities and bandwidth graphs
+- [x] Terminal UI (`apps/bt-tui`)
+- [ ] Desktop UI (optional; not started)
+- [x] BitTorrent v2 and hybrid torrents
+- [x] **Gate:** TUI manages multiple v1, hybrid and v2 torrents with pause/resume, priorities and bandwidth graphs
 
 ---
 
@@ -95,8 +95,8 @@ Tick an item only when it works and its tests pass. Phase details and exit gates
 Blood's type and effect system (`needs`, `fails`, `provide`, package-level `caps`, linear handles, and `std.sim`) naturally drives a four-layer design:
 
 1. **Pure Sans-I/O Protocol Core (`caps: []`)** — Every codec, parser, and protocol state machine (Bencode, Metainfo, Peer Wire, Piece Picker, Choker, DHT, uTP) takes bytes/events in and returns typed actions out. Zero sockets, zero disk, zero clocks, zero randomness, enforced at compile time by `caps: []`. Time, node IDs, hash keys, seeds and secrets are always passed in by `pkg/engine`.
-2. **Single-Threaded (or Sharded) Network Reactor** — Drives hundreds of non-blocking TCP sockets and shared UDP sockets via `std.sys.Net` + `std.sys.Poll` + `std.sys.TimerHeap` (`Poll.wait_timers`), with an optional Linux `std.sys.Uring` (`io_uring`) fast path and `pkg/ratelimit` byte pacing.
-3. **Offloaded Disk & Hashing Worker Pool** — Runs positional file I/O (`std.sys.Fs.read_at`/`write_at`), read-only `mmap_ro_fd` seeding, SHA-1/SHA-256 piece verification, and `bsqlite` fast-resume persistence on `std.tasks.PoolTasks`, communicating with the reactor over bounded `std.sync.Channel` queues.
+2. **Single-Threaded (or Sharded) Network Reactor** — Drives hundreds of non-blocking TCP sockets and shared UDP sockets via `std.sys.Net` + `std.sys.Poll` + `std.sys.TimerHeap` (`Poll.wait_timers`), and byte pacing.
+3. **Offloaded Disk & Hashing Worker Pool** — Runs positional file I/O (`std.sys.Fs.read_at`/`write_at`), SHA-1/SHA-256 piece verification, and `bsqlite` fast-resume persistence on `std.tasks.PoolTasks`, communicating with the reactor over bounded `std.sync.Channel` queues.
 4. **Deterministic Simulation & Formal Verification First** — Because the runtime depends only on Blood services (`Net`, `Poll`, `Fs`, `Clock`, `Random`, `Tasks`), the goal is for the *entire* engine to run unmodified under `std.sim.SimNet` + `SimPoll` + `SimFs` + `SimClock` + `Tasks.Deterministic` for reproducible swarm fault injection, alongside `pkg/verify` property tests and finite-state model checks. The Phase 0 spike showed one exception: disk and tracker workers can't be simulated as forks, so simulation runs their queued jobs on the reactor (see §4, Tier 3).
 
 ```mermaid
@@ -108,8 +108,8 @@ flowchart LR
 
     subgraph Engine["Runtime Reactor (pkg/engine)"]
         CMD["Command / Event Channels"]
-        LOOP["Reactor Loop\n(std.sys.Poll + TimerHeap\n/ optional std.sys.Uring)"]
-        RL["Bandwidth Pacer\n(pkg/ratelimit)"]
+        LOOP["Reactor Loop\n(std.sys.Poll + TimerHeap)"]
+        RL["Bandwidth Pacer\n(per torrent)"]
         HTRK["pkg/tracker_http\n(HTTP adapter on PoolTasks)"]
         MUX["UDP Demux\n(Tracker / DHT / uTP)"]
     end
@@ -124,7 +124,7 @@ flowchart LR
 
     subgraph Disk["Disk & State Pool (pkg/storage)"]
         POOL["PoolTasks Workers"]
-        IO["Positional File I/O\n(Fs.read_at / write_at / mmap)"]
+        IO["Positional File I/O\n(Fs.read_at / write_at)"]
         HASH["SHA-1 / SHA-256\n(std.crypto)"]
         DB["Fast Resume DB\n(pkg/bsqlite)"]
     end
@@ -172,7 +172,12 @@ bloodtorrent/
 │   ├── tracker_http/     # caps: [.Net, .Clock, .Fs, .Process, .Random, .Scheduler] — pkg/http adapter
 │   ├── storage/          # caps: [.Fs, .Clock, .Scheduler, .Stdio] — Multi-file I/O, hashing, bsqlite state
 │   ├── engine/           # caps: [.Net, .Fs, .Clock, .Random, .Scheduler, .Process, .Stdio] — Reactor & public API
-│   └── tls_ffi/          # (optional) allow_ffi: true — Audited OpenSSL/Schannel shim for TLS 1.2 trackers
+│   ├── hashtree/         # caps: [] — BitTorrent v2 Merkle trees and proofs (BEP 52)
+│   ├── mse/              # caps: [] — Encrypted handshake and RC4 (MSE/PE)
+│   ├── resume/           # Progress database (bsqlite)
+│   ├── lan/, lan_net/    # Local discovery and port mapping: pure codecs, and their sockets
+│   ├── webseed/, webfetch/ # Web seeds (BEP 19): pure range mapping, and the HTTP client
+│   └── tls_ffi/          # allow_ffi: true — OpenSSL shim for HTTPS in TLS 1.2 and 1.3
 └── apps/
     ├── bt/               # CLI downloader & headless daemon (@derive(std.cli.Command))
     └── bt-tui/           # Interactive terminal UI (pkg/tui)
@@ -380,7 +385,7 @@ Maps logical `(piece_index, offset, len)` byte ranges onto one or many OS files 
   - Opens files with `std.sys.OpenHow.ReadWriteCreateNoFollow` (prevents symlink escape attacks) under a managed LRU descriptor cache (respecting OS open-file limits on torrents with thousands of files).
   - Uses **`std.sys.Fs.truncate(fd, file_len)`** for instant sparse preallocation (avoids slow zero-filling on modern filesystems; optional full preallocation flag).
   - Uses **`std.sys.Fs.read_at`** and **`std.sys.Fs.write_at`** (POSIX `pread`/`pwrite`, Win32 overlapped offset I/O) so multiple workers can read/write disjoint pieces without file-cursor races.
-  - **Seeding fast path:** For completed, immutable files, optionally map with **`std.sys.Fs.mmap_ro_fd`** or stream directly via **`std.sys.Net.try_sendfile_os`** (when unencrypted TCP is used) for near-zero-copy uploads.
+  - **Seeding:** Workers read adjacent requested blocks (up to 8) in one call. `mmap` and `sendfile` were considered and left out; see [§3.6](#io_uring-sendfile-and-mmap-measured-not-built).
 - **Verification & Worker Pool:**
   - When the last 16 KiB block of a piece arrives (or on initial disk recheck), the reactor submits a `DiskJob.VerifyAndCommit` over a bounded `std.sync.Channel` to a `PoolTasks` worker pool.
   - Workers hash via streaming `std.crypto.Sha1` (or `Sha256` for v2) — never blocking the network event loop.
@@ -402,6 +407,19 @@ Maps logical `(piece_index, offset, len)` byte ranges onto one or many OS files 
 
 ### 3.6 `pkg/engine` — Network Reactor, Concurrency & Rate Limiting
 
+#### `io_uring`, `sendfile` and `mmap`: measured, not built
+`tools/bench.sh` sends 1 GiB from one `bt` to another over loopback, both on a RAM disk (WSL2, 16 cores):
+
+| Transport | Rate | Seeder CPU | Leecher CPU |
+|---|---|---|---|
+| TCP | 10 Gbit/s | 0.9 s/GiB | 1.3 s/GiB |
+| TCP, encrypted | 4.2 Gbit/s | 2.1 s/GiB | 2.3 s/GiB |
+| uTP | 2.4 Gbit/s | 3.9 s/GiB | 3.3 s/GiB |
+
+- **`io_uring`** saves system calls on sockets, but before any tuning the seeder already made only 0.14 `sendto`, 0.15 `recvfrom` and 0.07 `epoll` calls per 16 KiB block. The cost was one `pread` and 1.4 `futex` calls per block for handing work to the disk threads, so adjacent blocks are now read together. `std.sys.Uring` cannot send datagrams to an address, so it does not help uTP, where calls per packet do dominate.
+- **`sendfile` and `mmap`** would make the reactor wait for the disk whenever data is not cached, stalling every peer. They also cannot serve encrypted or uTP peers.
+- **What limits each now:** SHA-1 in the leecher over TCP, RC4 when encrypted, and the kernel's work per datagram for uTP. Batching datagrams (`sendmmsg`, GSO) would help uTP most, once Blood's standard library offers it.
+
 #### Why a Reactor Over `Poll` + `TimerHeap` (Not Thread-Per-Peer)
 Blood's `std.tasks.PoolTasks` runs on OS threads, so spawning 500 tasks for 500 peers would waste threads and contention. Instead, `pkg/engine` follows the proven `libtorrent` / `pkg/http` reactor pattern:
 
@@ -410,14 +428,12 @@ Blood's `std.tasks.PoolTasks` runs on OS threads, so spawning 500 tasks for 500 
   - `timers: std.sys.TimerHeap` — drives keep-alives (120s), request timeouts (15–30s), choke ticks (10s), optimistic unchoke (30s), tracker re-announces, DHT transaction timeouts, and uTP retransmit timers in one unified `std.sys.Poll.wait_timers(mut poller, mut timers, mut events, max_wait)` call.
   - **Cross-thread wakeup:** a `std.sys.Waker` from `Poller.waker` signaled whenever the Disk Pool or CLI/TUI pushes a message into the reactor's `std.sync.Channel`.
   - **Level-triggered readiness by default:** Important for cross-platform compatibility because Windows `WSAPoll` rejects `InterestFlag.Edge` with `ENOTSUP`.
-- **Optional Linux `io_uring` Acceleration (`std.sys.Uring`):**
-  - On startup, probe `std.sys.Uring.open()`. If `.Some(ring)` (Linux kernel with `io_uring` + provided buffer rings allowed), use multishot `recv` and batched `send` for TCP peer sockets; if `.None` (macOS, Windows, restricted Docker seccomp, or `SimNet` tests), fall back transparently to `std.sys.Poll`.
 - **Non-blocking TCP Lifecycle:**
   1. Outbound dial: `std.sys.Net.connect_start(addr)` → if `.InProgress(fd)`, register `Writable` with `Poll` + connect timeout in `TimerHeap` → on `Writable`, call `std.sys.Net.connect_finish(fd)`.
   2. Inbound accept: `std.sys.Net.accept_nonblocking(listener)`.
   3. Writes: `std.sys.Net.send_from(fd, tx, off)` (or `send_vectored2` for `Piece` header + body); register `Writable` interest only while `tx` is non-empty.
   4. Reads: `std.sys.Net.recv_upto(fd, mut rx, budget)` capped by the download rate limiter's admitted byte budget.
-- **Bandwidth Throttling (`pkg/ratelimit`):**
+- **Bandwidth Throttling** (planned with `pkg/ratelimit`; built as a small token bucket, `Pace` in `pkg/engine/link.blood`, which the terminal UI divides among torrents by priority):
   - Global + per-torrent `ratelimit.Limiter` (exact 128-bit rational GCRA token bucket, zero heap allocations).
   - Weighted byte reservations (`check_n(now_ns, bytes)` / `reserve_n`) gate both `recv_upto` read budgets and `send_from` write slices, with `TimerHeap` re-arming sockets at `now_ns + retry_after_ns`.
 - **Shared UDP Multiplexing:**
@@ -582,6 +598,6 @@ test "3-peer swarm completes download under packet loss and resets" (seed: u64) 
 | **Phase 1a: One Peer** | Download one single-file torrent from one known local peer. No tracker, choker, endgame or database. | `bencode`, `metainfo`, `wire`, minimal `core`, `storage`, `engine`, `bt` | File matches bit-for-bit from a local `transmission`/`libtorrent` seeder, and the same transfer passes under simulation |
 | **Phase 1b: Core v1 MVP** | Bencode, `.torrent` parser (BEP 3/12/27), SHA-1, Peer Wire (BEP 3), PiecePicker + Endgame, basic Choker (fixed upload slots + optimistic unchoke), positional multi-file disk I/O, HTTP tracker (BEP 3/23), `Poll`+`TimerHeap` reactor, minimal CLI (`apps/bt`). No fast-resume yet: recheck existing files on startup. | `bencode`, `metainfo`, `wire`, `core`, `storage`, `tracker`, `tracker_http`, `engine`, `bt` | Download & seed a real Linux ISO `.torrent` cleanly against `libtorrent`/`transmission` + pass `SimNet` 3-peer swarm test |
 | **Phase 2: Modern Swarms** | UDP Trackers (BEP 15), Extension Protocol (BEP 10), Magnet + `ut_metadata` (BEP 9), Mainline DHT (BEP 5), PEX (BEP 11), Fast Extension (BEP 6), private-magnet handling, `bsqlite` fast-resume with sync-before-commit ordering and `CutSweep` crash tests. | `dht`, `wire`, `tracker`, `storage`, `engine` | Download a torrent starting *only* from a `magnet:?xt=urn:btih:...` URI with no `.torrent` file and no HTTP trackers; private-magnet and crash-consistency tests pass |
-| **Phase 3: Congestion & Perf** | uTP (BEP 29 LEDBAT) over shared UDP, `ratelimit` bandwidth shaping, Linux `std.sys.Uring` fast path, `mmap_ro_fd` / `sendfile` seeding, Choker tuning, `verify` model checks. | `utp`, `core`, `storage`, `engine` | Zero-alloc hot-path budgets pass; sustained line-rate loopback benchmarks; all `verify.Model` proofs `.Proved` |
+| **Phase 3: Congestion & Perf** | uTP (BEP 29 LEDBAT) over shared UDP, `ratelimit` bandwidth shaping, evaluation of `std.sys.Uring`, `mmap_ro_fd` and `sendfile` (left out, §3.6), Choker tuning, `verify` model checks. | `utp`, `core`, `storage`, `engine` | Zero-alloc hot-path budgets pass; sustained line-rate loopback benchmarks; all `verify.Model` proofs `.Proved` |
 | **Phase 4: Hardening & Compat** | Optional `pkg/tls_ffi` (TLS 1.2+ audited HTTPS trackers), IPv6 (BEP 7, including an IPv6-capable tracker dialer), LSD (BEP 14), UPnP/NAT-PMP, WebSeeds (BEP 19), optional MSE/PE. | `tls_ffi`, `tracker`, `tracker_http`, `engine` | Interop matrix passes across public/private HTTP, HTTPS (TLS 1.2/1.3), UDP, IPv4/IPv6, and encrypted peers |
 | **Phase 5: UI & BitTorrent v2** | Interactive TUI (`apps/bt-tui` via `pkg/tui`), optional native desktop UI (`pkg/ui`), BEP 52 BitTorrent v2 / hybrid torrent support (`pkg/merkle` + `Sha256`). | `bt-tui`, `metainfo`, `wire`, `storage` | Live TUI managing multiple concurrent v1/hybrid/v2 torrents with pause/resume, priorities, and bandwidth graphs |

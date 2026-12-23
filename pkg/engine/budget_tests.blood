@@ -1,0 +1,54 @@
+/// The reactor's path for a block that arrives must not allocate: that is what a fast download does
+/// most. Only a new piece needs a buffer.
+namespace bt.engine
+
+const BLOCKS: u64 = 64
+
+@budget(max_heap_allocs: 0)
+priv fn take_blocks(mut e: Engine, q: Queues, id: u64, body: [u8], count: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked: u64 = 0
+    for _ in 0..count {
+        // Answer the oldest request the engine has written.
+        let next = (try bt.wire.decode(e.conns[0].tx, 1024))
+        let .Ok(bt.wire.Decoded.Frame { msg: .Request { req }, consumed }) = next else { break }
+        e.conns[0].tx.consume(consumed)
+        bt.wire.push_piece(mut e.conns[0].rx, req.piece, req.begin, body)
+        e.read_messages(q, id)
+        asked += 1
+    }
+    asked
+}
+
+test "a block that arrives is kept and the next one requested without allocating" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(1)
+        let size = BLOCKS * bt.wire.BLOCK_LEN
+        let m = bt.metainfo.TorrentMeta {
+            info_hash: [1u8; 20], name: "f", piece_length: size, total_length: size, pieces: [0u8 for _ in 0..20],
+            files: [bt.metainfo.FileEntry { path: ["f"], length: size, offset: 0 }],
+            announce_tiers: [], is_private: false, raw_info: [],
+        }
+        let options = Options { listen: std.sys.SocketAddr.localhost(0) }
+        let e = Engine.open(m, options, [false], .None)?
+        defer Engine.close(move e)
+        let q = Queues.new(1, options)
+        defer Queues.release(move q)
+        let id = e.next_id
+        assert e.add_conn(NO_FD, .None, Phase.Open, 0)
+        e.conns[0].tx.reserve(4096)
+        e.conns[0].rx.reserve(2 * bt.wire.BLOCK_LEN)
+        e.apply(q, bt.core.Event.Joined { peer: id, fast: true }, [])
+        e.apply(q, bt.core.Event.HaveAll { peer: id }, [])
+        e.conns[0].tx.clear()
+        e.apply(q, bt.core.Event.Unchoked { peer: id }, [])
+        let body: Vec<u8> = [9u8 for _ in 0..bt.wire.BLOCK_LEN]
+        // The first block brings the piece's buffer, the last one hands it to the disk.
+        let warm = (try bt.wire.decode(e.conns[0].tx, 1024))
+        let .Ok(bt.wire.Decoded.Frame { msg: .Request { req }, consumed }) = warm else { fail std.NotFound {} }
+        e.conns[0].tx.consume(consumed)
+        bt.wire.push_piece(mut e.conns[0].rx, req.piece, req.begin, body)
+        e.read_messages(q, id)
+        assert take_blocks(mut e, q, id, body, BLOCKS - 2) == BLOCKS - 2
+        assert e.downloaded == size - bt.wire.BLOCK_LEN && e.buffers.len() == 1
+    }
+}

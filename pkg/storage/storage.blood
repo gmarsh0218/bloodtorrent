@@ -1,8 +1,10 @@
-/// Multi-file positional disk I/O and SHA-1 piece verification for BitTorrent v1.
+/// Multi-file positional disk I/O and piece verification for BitTorrent v1, v2 and hybrids.
 ///
 /// A [[bt.storage.Layout]] maps `(piece, begin, len)` byte ranges onto sanitized multi-file
 /// paths using cumulative byte offsets and binary search, skipping zero-length files. It is
 /// immutable and `Shareable` so multiple `fork`ed disk workers can borrow one layout concurrently.
+/// Files of a v2 torrent start at piece boundaries; the gaps between them read as zeros and are
+/// never written.
 ///
 /// Each worker owns a linear [[bt.storage.FileCache]] holding a bounded LRU of open descriptors
 /// and tracking which files have been written since the last [[bt.storage.sync_written]].
@@ -15,6 +17,8 @@ namespace bt.storage
 pub struct FileSpec {
     pub path: Vec<str>,
     pub length: u64,
+    /// Where the file starts in the torrent's address space; by default right after the last one.
+    pub offset: Option<u64> = .None,
 }
 
 /// One contiguous byte range within a single file produced by [[bt.storage.Layout.slices]].
@@ -40,7 +44,7 @@ priv struct NonEmptyFile {
     end: u64,
 }
 
-/// Immutable, `Shareable` piece-to-file mapping and SHA-1 piece digest table.
+/// Immutable, `Shareable` piece-to-file mapping and piece digest table.
 pub struct Layout {
     priv root: str,
     priv files: Vec<FileEntry>,
@@ -49,6 +53,12 @@ pub struct Layout {
     priv total_length: u64,
     priv piece_count: u64,
     priv pieces: Vec<u8>,
+    /// A BEP 52 subtree root of 32 bytes per piece, or empty.
+    priv roots: Vec<u8> = [],
+    /// Files may leave gaps between them.
+    priv gaps: bool = false,
+    /// Every piece ends where its file does, as in a torrent without v1 hashes.
+    priv trimmed: bool = false,
     priv valid: bool,
 }
 
@@ -91,7 +101,7 @@ pub fn Layout.new(root: str, move files: Vec<FileSpec>, piece_length: u64, move 
     let idx: u64 = 0
 
     for spec in move files {
-        let FileSpec { path, length } = spec
+        let FileSpec { path, length, offset } = spec
         let file_valid = path.len() > 0 && length <= std.sys.MAX_FILE_LEN
         let full = root.clone()
         for comp in path {
@@ -102,14 +112,12 @@ pub fn Layout.new(root: str, move files: Vec<FileSpec>, piece_length: u64, move 
             }
         }
         if !file_valid { valid = false }
-        if length > std.u64.MAX - total {
+        let start = offset ?? total
+        if length > std.u64.MAX - start || (length > 0 && start < total) {
             valid = false
-        } else {
-            let start = total
-            total += length
-            if length > 0 {
-                non_empty.push(NonEmptyFile { file_idx: idx, start, end: total })
-            }
+        } else if length > 0 {
+            total = start + length
+            non_empty.push(NonEmptyFile { file_idx: idx, start, end: total })
         }
         entries.push(FileEntry { path, full_path: full, length, valid: file_valid })
         idx += 1
@@ -138,6 +146,25 @@ pub fn Layout.new(root: str, move files: Vec<FileSpec>, piece_length: u64, move 
     }
 }
 
+/// Builds the `Layout` of a v2 or hybrid torrent, whose `files` carry their offsets. `roots` holds
+/// a 32-byte subtree root per piece and `pieces` the v1 hashes; either may be empty, and with both
+/// present both must match. `total_length` includes the gaps and any padding after the last file.
+pub fn Layout.aligned(root: str, move files: Vec<FileSpec>, piece_length: u64, total_length: u64, move pieces: Vec<u8>, move roots: Vec<u8>) -> Layout {
+    let l = Layout.new(root, move files, piece_length, move pieces)
+    if !l.valid || l.total_length == 0 || total_length < l.total_length {
+        l.valid = false
+        l.piece_count = 0
+        return l
+    }
+    l.total_length = total_length
+    l.piece_count = (total_length - 1) / piece_length + 1
+    l.roots = roots
+    l.gaps = true
+    l.trimmed = l.pieces.is_empty()
+    for f in l.non_empty { if f.start % piece_length != 0 { l.valid = false } }
+    l
+}
+
 /// Number of pieces in `l`.
 pub fn Layout.piece_count(l: Layout) -> u64 { l.piece_count }
 
@@ -149,6 +176,12 @@ pub fn Layout.piece_size(l: Layout, index: u64) -> u64 {
     if !l.valid || l.piece_length == 0 || l.total_length == 0 || index >= l.piece_count {
         return 0
     }
+    if l.trimmed {
+        let start = index * l.piece_length
+        let i = l.file_at(start)
+        if i == l.non_empty.len() || l.non_empty[i].start > start { return 0 }
+        return std.num.min(l.piece_length, l.non_empty[i].end - start)
+    }
     if index + 1 < l.piece_count {
         return l.piece_length
     }
@@ -156,15 +189,8 @@ pub fn Layout.piece_size(l: Layout, index: u64) -> u64 {
     if rem == 0 { l.piece_length } else { rem }
 }
 
-/// Resolves `(piece, begin, len)` into file slices via binary search over cumulative offsets,
-/// clearing `out` first and skipping zero-length files.
-pub fn Layout.slices(l: Layout, piece: u64, begin: u64, len: u64, mut out: Vec<FileSlice>) {
-    out.clear()
-    if !l.valid || piece >= l.piece_count { return }
-    let psize = l.piece_size(piece)
-    if begin > psize || len > psize - begin || len == 0 { return }
-
-    let pos = piece * l.piece_length + begin
+/// Index in `non_empty` of the first file that ends after `pos`.
+priv fn Layout.file_at(l: Layout, pos: u64) -> u64 {
     let lo: u64 = 0
     let hi: u64 = l.non_empty.len()
     while lo < hi {
@@ -175,12 +201,30 @@ pub fn Layout.slices(l: Layout, piece: u64, begin: u64, len: u64, mut out: Vec<F
             hi = mid
         }
     }
+    lo
+}
 
+/// Resolves `(piece, begin, len)` into file slices via binary search over cumulative offsets,
+/// clearing `out` first and skipping zero-length files and gaps.
+pub fn Layout.slices(l: Layout, piece: u64, begin: u64, len: u64, mut out: Vec<FileSlice>) {
+    out.clear()
+    if !l.valid || piece >= l.piece_count { return }
+    let psize = l.piece_size(piece)
+    if begin > psize || len > psize - begin || len == 0 { return }
+
+    let pos = piece * l.piece_length + begin
     let rem = len
     let buf_off: u64 = 0
-    let i = lo
+    let i = l.file_at(pos)
     while rem > 0 && i < l.non_empty.len() {
         let entry = l.non_empty[i]
+        if pos < entry.start {
+            let gap = std.num.min(entry.start - pos, rem)
+            pos += gap
+            buf_off += gap
+            rem -= gap
+            if rem == 0 { return }
+        }
         let file_off = pos - entry.start
         let avail = entry.end - pos
         let take = if rem < avail { rem } else { avail }
@@ -457,22 +501,23 @@ priv fn read_fd_exact(fd: std.os.Fd, path: str, offset: u64, len: u64, mut out: 
 }
 
 /// Appends exactly `len` bytes from `(piece, begin)` onto `out`, looping over short reads and
-/// failing with `IoKind.UnexpectedEof` if a file ends early.
+/// failing with `IoKind.UnexpectedEof` if a file ends early. Where a v2 file ends inside a piece,
+/// `len` may go on into the zeros after it.
 pub fn read_block(l: Layout, mut c: FileCache, piece: u64, begin: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !l.valid || piece >= l.piece_count {
         fail std.sys.io(std.sys.IoKind.Invalid, l.root)
     }
     let psize = l.piece_size(piece)
-    if begin > psize || len > psize - begin {
+    if begin > psize || len > (if l.trimmed { l.piece_length } else { psize }) - begin {
         fail std.sys.io(std.sys.IoKind.Invalid, l.root)
     }
     if len == 0 { return }
 
     let slices: Vec<FileSlice> = []
-    l.slices(piece, begin, len, mut slices)
+    l.slices(piece, begin, std.num.min(len, psize - begin), mut slices)
     let covered: u64 = 0
     for s in slices { covered += s.len }
-    if covered != len {
+    if covered != len && !l.gaps {
         fail std.sys.io(std.sys.IoKind.Invalid, l.root)
     }
 
@@ -482,6 +527,7 @@ pub fn read_block(l: Layout, mut c: FileCache, piece: u64, begin: u64, len: u64,
 
     for s in slices {
         let path = l.files[s.file].full_path
+        out.resize(start_len + s.buf_offset, 0)
         if c.max_open == 0 {
             let fd = open_checked(l, s.file, std.sys.OpenHow.ReadNonBlockNoFollow, false)?
             let r = try {
@@ -497,27 +543,33 @@ pub fn read_block(l: Layout, mut c: FileCache, piece: u64, begin: u64, len: u64,
             read_fd_exact(c.entries[slot].fd, path, s.file_offset, s.len, mut out)?
         }
     }
+    out.resize(start_len + len, 0)
 }
 
-/// Verifies `data` against piece `piece`'s expected length and 20-byte SHA-1 hash.
+/// Whether there is a digest for every piece.
+priv fn Layout.has_digests(l: Layout) -> bool {
+    let v1 = l.pieces.len() % 20 == 0 && l.pieces.len() / 20 == l.piece_count
+    let v2 = l.roots.len() % 32 == 0 && l.roots.len() / 32 == l.piece_count
+    l.valid && (v1 || l.pieces.is_empty()) && (v2 || l.roots.is_empty()) && (v1 || v2)
+}
+
+/// Verifies `data` against piece `piece`'s expected length and every digest there is for it.
 pub fn verify(l: Layout, piece: u64, data: [u8]) -> bool {
-    if !l.valid || l.pieces.len() % 20 != 0 || l.pieces.len() / 20 != l.piece_count {
-        return false
+    if piece >= l.piece_count || !l.has_digests() { return false }
+    if data.len() != l.piece_size(piece) || data.len() >= (1u64 << 61) { return false }
+    if !l.pieces.is_empty() {
+        let digest = std.crypto.sha1(data)
+        if digest[..] != l.pieces.view_of()[piece * 20..piece * 20 + 20] { return false }
     }
-    if piece >= l.piece_count {
-        return false
-    }
-    let expected_len = l.piece_size(piece)
-    if data.len() != expected_len || data.len() >= (1u64 << 61) {
-        return false
-    }
-    let digest = std.crypto.sha1(data)
-    let off = piece * 20
-    let expected = l.pieces.view_of()[off..off + 20]
-    for i in 0..20 {
-        if digest[i] != expected[i] { return false }
-    }
-    true
+    if l.roots.is_empty() { return true }
+    let start = piece * l.piece_length
+    let i = l.file_at(start)
+    if i == l.non_empty.len() || l.non_empty[i].start > start { return false }
+    let file = l.non_empty[i]
+    // Only a hybrid's piece can go on past its file, with padding the v1 hash covers.
+    let own = std.num.min(data.len(), file.end - start)
+    let .Some(got) = bt.hashtree.piece_root(data[0..own], l.piece_length, file.end - file.start) else { return false }
+    got[..] == l.roots.view_of()[piece * 32..piece * 32 + 32]
 }
 
 priv fn write_fd_exact(fd: std.os.Fd, path: str, offset: u64, chunk: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -569,12 +621,10 @@ pub fn write_piece(l: Layout, mut c: FileCache, piece: u64, data: [u8]) -> bool 
     true
 }
 
-/// Reads piece `piece` into `scratch` and verifies its SHA-1 digest. Missing or short files
+/// Reads piece `piece` into `scratch` and verifies it. Missing or short files
 /// answer `false` rather than failing; other I/O and symlink errors propagate.
 pub fn check_piece(l: Layout, mut c: FileCache, piece: u64, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !l.valid || l.pieces.len() % 20 != 0 || l.pieces.len() / 20 != l.piece_count || piece >= l.piece_count {
-        return false
-    }
+    if piece >= l.piece_count || !l.has_digests() { return false }
     let psize = l.piece_size(piece)
     scratch.clear()
     let read_ok = try {
@@ -596,5 +646,37 @@ pub fn sync_written(mut c: FileCache) needs { std.sys.Fs } fails { std.sys.IoErr
             std.sys.Fs.sync(c.entries[i].fd, std.os.SyncMode.Stable)?
             c.entries[i].dirty = false
         }
+    }
+}
+
+/// A file's length and when it was last changed, in nanoseconds since 1970.
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub length: u64, pub mtime: i64 }
+
+/// The stamp of every file in `l`, or `None` for one that cannot be looked at.
+pub fn stamps(l: Layout) -> Vec<Option<Stamp>> needs { std.sys.Fs } {
+    let out: Vec<Option<Stamp>> = []
+    for f in l.files {
+        let found = try { std.sys.Fs.lstat(f.full_path)? }
+        out.push(if found is .Ok(st) { .Some(Stamp { length: st.len, mtime: st.modified.ns }) } else { .None })
+    }
+    out
+}
+
+/// Makes the contents of `pieces` durable, whichever worker wrote them.
+pub fn sync_pieces(l: Layout, pieces: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let touched: Vec<bool> = [false for _ in 0..l.files.len()]
+    let slices: Vec<FileSlice> = []
+    for p in pieces {
+        slices.clear()
+        l.slices(p, 0, l.piece_size(p), mut slices)
+        for s in slices { touched[s.file] = true }
+    }
+    for i in 0..touched.len() {
+        if !touched[i] { continue }
+        let fd = open_checked(l, i, std.sys.OpenHow.ReadNonBlockNoFollow, false)?
+        let synced = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+        std.sys.close_quiet(move fd)
+        synced?
     }
 }

@@ -1,0 +1,157 @@
+/// Tests for `bt.metainfo.parse_magnet`: hex/base32 vectors, escapes, schemes, errors, bounds, fuzzing.
+namespace bt.metainfo
+
+test "parses real magnet links in hex and base32 encodings" {
+    // 20-byte hash 0x01..0x14:
+    // hex:    0102030405060708090a0b0c0d0e0f1011121314
+    // base32: AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU
+    let expected: [u8; 20] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+        0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+    ]
+
+    let hex_uri = "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&dn=Ubuntu+24.04%20LTS&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fa%3Db%2Bc&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&x.pe=192.0.2.10%3A6881"
+    let m_hex = parse_magnet(hex_uri)?
+    assert m_hex.info_hash == expected
+    assert m_hex.name == .Some("Ubuntu 24.04 LTS")
+    assert m_hex.trackers == [
+        "https://tracker.example/announce?a=b+c",
+        "udp://tracker.opentrackr.org:1337/announce",
+    ]
+    assert m_hex.peers == ["192.0.2.10:6881"]
+
+    // Same info_hash encoded in uppercase and lowercase base32, case-insensitive scheme/prefix
+    let b32_upper = "MAGNET:?XT=URN:BTIH:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU&dn=Test"
+    let b32_lower = "Magnet:?xt=urn:btih:aebagbafaydqqcikbmga2dqpcaireeyu"
+    let m_b32_u = parse_magnet(b32_upper)?
+    let m_b32_l = parse_magnet(b32_lower)?
+    assert m_b32_u.info_hash == expected
+    assert m_b32_l.info_hash == expected
+    assert m_b32_u.name == .Some("Test")
+    assert m_b32_l.name == .None
+
+    // Real-world Ubuntu-style hex magnet (uppercase hex, multiple trackers, unknown params)
+    let real_hex = "magnet:?xt=urn:btih:2C6B6858D61DA9543D4231A71DB4B1C9264B0685&dn=ubuntu-22.04.3-desktop-amd64.iso&xl=5038487552&tr=https%3A%2F%2Ftorrent.ubuntu.com%2Fannounce&tr=https%3A%2F%2Fipv6.torrent.ubuntu.com%2Fannounce"
+    let m_real = parse_magnet(real_hex)?
+    assert m_real.info_hash[0] == 0x2c
+    assert m_real.info_hash[19] == 0x85
+    assert m_real.name == .Some("ubuntu-22.04.3-desktop-amd64.iso")
+    assert m_real.trackers.len() == 2
+}
+
+test "supports xt.N, tr.N, x.pe.N, deduplication, scheme filtering, + rules and control stripping" {
+    let uri = "magnet:?foo=bar&xt.1=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&xt.2=urn:btih:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU&dn=a+b%2B%00%0A%7F%C2%80c&tr.1=http://t1.example/a?x=1+2&tr.2=ftp://bad.example/a&tr.3=UDP://t2.example:6969&tr.4=http://t1.example/a?x=1+2&tr=ws://ws.example/a&tr.5=https://t3.example/ann&x.pe=127.0.0.1:6881&x.pe.1=[::1]:6881&x.pe.2=127.0.0.1:6881&x.pe.3=notapeer&x.pe.4=seed.example.org:51413#frag"
+    let m = parse_magnet(uri)?
+    assert m.name == .Some("a b+c")
+    assert m.trackers == [
+        "http://t1.example/a?x=1+2",
+        "UDP://t2.example:6969",
+        "https://t3.example/ann",
+    ]
+    assert m.peers == ["127.0.0.1:6881", "[::1]:6881", "seed.example.org:51413"]
+}
+
+test "web seeds are kept in order without repeats" {
+    let m = parse_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&ws=http%3A%2F%2Fa%2Ff&ws.1=https://b/&ws=http://a/f&ws=&ws=x%20y")?
+    assert m.web_seeds == ["http://a/f", "https://b/"]
+}
+
+test "hybrid v1+v2 magnet succeeds using v1 btih; v2-only magnet routes by truncated SHA-256" {
+    let hybrid = "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&xt.1=urn:btih:0102030405060708090a0b0c0d0e0f1011121314"
+    let m = parse_magnet(hybrid)?
+    assert m.info_hash[0] == 0x01
+    assert m.info_hash[19] == 0x14
+
+    let v2_only = "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&dn=v2"
+    let v = parse_magnet(v2_only)?
+    assert !v.has_v1 && m.has_v1
+    assert v.info_hash_v2 == m.info_hash_v2 && v.info_hash_v2.is_some()
+    assert v.info_hash[0] == 1 && v.info_hash[19] == 0x67
+    assert (try parse_magnet("magnet:?xt=urn:btmh:1220aa")) == .Err(MagnetError.BadInfoHash)
+}
+
+test "rejects every MagnetError and hostile percent escapes" {
+    // NotMagnet
+    assert (try parse_magnet("")) == .Err(MagnetError.NotMagnet)
+    assert (try parse_magnet("http://example.com/?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314")) == .Err(MagnetError.NotMagnet)
+    assert (try parse_magnet("magnet:")) == .Err(MagnetError.NotMagnet)
+    assert (try parse_magnet("magnet:xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314")) == .Err(MagnetError.NotMagnet)
+
+    // TooLong (> MAX_MAGNET_LEN)
+    let pad = "a".repeat(MAX_MAGNET_LEN)
+    let too_long = "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&dn=$pad"
+    assert (try parse_magnet(too_long)) == .Err(MagnetError.TooLong)
+
+    // MissingHash
+    assert (try parse_magnet("magnet:?dn=only-name&tr=udp://t:6969")) == .Err(MagnetError.MissingHash)
+    assert (try parse_magnet("magnet:?xt=urn:sha1:AEBAGBAFAYDQQCIKBMGA2DQPCAIREEYU")) == .Err(MagnetError.MissingHash)
+
+    // BadInfoHash (wrong length, bad hex, bad base32)
+    assert (try parse_magnet("magnet:?xt=urn:btih:")) == .Err(MagnetError.BadInfoHash)
+    assert (try parse_magnet("magnet:?xt=urn:btih:0102")) == .Err(MagnetError.BadInfoHash)
+    assert (try parse_magnet("magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f101112131g")) == .Err(MagnetError.BadInfoHash)
+    assert (try parse_magnet("magnet:?xt=urn:btih:00000000000000000000000000000000")) == .Err(MagnetError.BadInfoHash)
+
+    // ConflictingHashes
+    let conflict = "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&xt.1=urn:btih:ffffffffffffffffffffffffffffffffffffffff"
+    assert (try parse_magnet(conflict)) == .Err(MagnetError.ConflictingHashes)
+
+    // Hostile percent escapes (BadEscape)
+    let h = "0102030405060708090a0b0c0d0e0f1011121314"
+    for bad in [
+        "magnet:?xt=urn:btih:$h&dn=%",
+        "magnet:?xt=urn:btih:$h&dn=%2",
+        "magnet:?xt=urn:btih:$h&dn=%ZZ",
+        "magnet:?xt=urn:btih:$h&tr=http://a/%2G",
+        "magnet:?xt=urn:btih:$h&x.pe=1.2.3.4%3",
+        "magnet:?xt=urn%ZZbtih:$h",
+        "magnet:?%FF=1&xt=urn:btih:$h",
+    ] {
+        let r = try parse_magnet(bad)
+        assert r == .Err(MagnetError.BadEscape) || r == .Err(MagnetError.InvalidUtf8)
+    }
+
+    // Invalid UTF-8 after valid percent-decoding (InvalidUtf8)
+    assert (try parse_magnet("magnet:?xt=urn:btih:$h&dn=%FF%FE")) == .Err(MagnetError.InvalidUtf8)
+    assert (try parse_magnet("magnet:?xt=urn:btih:$h&dn=%C0%AF")) == .Err(MagnetError.InvalidUtf8)
+    assert (try parse_magnet("magnet:?xt=urn:btih:$h&dn=%E2%82")) == .Err(MagnetError.InvalidUtf8)
+    assert (try parse_magnet("magnet:?xt=urn:btih:$h&tr=http://a/%80")) == .Err(MagnetError.InvalidUtf8)
+    assert (try parse_magnet("magnet:?xt=urn:btih:$h&x.pe=1.2.3.4:%80")) == .Err(MagnetError.InvalidUtf8)
+}
+
+test "bounds number of trackers and peers" {
+    let sb = "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314"
+    for i in 0u64..200u64 {
+        sb.push("&tr=http://t${i}.ex/a&x.pe=10.0.${i / 250}.${i % 250}:6881")
+    }
+    let m = parse_magnet(sb)?
+    assert m.trackers.len() == MAX_MAGNET_TRACKERS
+    assert m.peers.len() == MAX_MAGNET_PEERS
+}
+
+test "arbitrary and mutated magnet inputs never trap" {
+    let base = "magnet:?xt=urn:btih:0102030405060708090a0b0c0d0e0f1011121314&dn=test+name&tr=http://t.ex/a&x.pe=1.2.3.4:6881"
+    verify.property(seed: 12, trials: 1000) { mut t =>
+        let raw = std.bytes.Bytes.new()
+        let mode = t.pick(3)
+        if mode == 0 {
+            raw.push_str(base)
+            for _ in 0..(1 + t.pick(6)) {
+                let at = t.pick(raw.len())
+                let hole = raw.slice_mut(at, at + 1)
+                hole[0] = t.draw<u8>()
+            }
+        } else if mode == 1 {
+            let keep = t.pick(base.len() + 1)
+            raw.push_bytes(base[0..keep])
+        } else {
+            let alpha: [u8] = "magnet:?xt=urnbtihbtmh0123456789abcdefABCDEF%&+=.#/:[]"
+            for _ in 0..t.pick(120) {
+                raw.push_byte(alpha[t.pick(alpha.len())])
+            }
+        }
+        let s = std.text.from_utf8_lossy(raw.view_of())
+        let _ = (try parse_magnet(s)).is_ok()
+        true
+    }
+}

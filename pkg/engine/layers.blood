@@ -1,0 +1,147 @@
+/// The v2 hashes that metadata leaves out (BEP 52): a magnet link's peers send the info dictionary,
+/// which has one hash per file, and must then be asked for the hash of each piece.
+namespace bt.engine
+
+const MAX_HASHES: u64 = 512
+const HASH_ASKS: u64 = 4
+const HASH_TIMEOUT: u64 = 15 * SECOND
+
+/// A run of one file's piece hashes.
+struct Chunk {
+    file: u64,
+    req: bt.wire.HashReq,
+    /// Of the file's tree, from its blocks to its root.
+    height: u64,
+    hashes: Vec<u8>,
+    /// Who was asked, and when.
+    peer: u64 = 0,
+    asked_ns: u64 = 0,
+}
+
+struct LayerFetch { meta: bt.metainfo.TorrentMeta, chunks: Vec<Chunk> }
+
+/// What it takes to answer others: a file's root and its piece hashes.
+struct Layer { root: [u8; 32], height: u64, base: u64, hashes: Vec<u8> }
+
+fn layers_of(meta: bt.metainfo.TorrentMeta) -> Vec<Layer> {
+    let layers: Vec<Layer> = []
+    for f in meta.files {
+        let .Some(root) = f.pieces_root else { continue }
+        if f.piece_layer.is_empty() { continue }
+        layers.push(Layer { root: root.bytes, height: bt.hashtree.tree_height(f.length), base: bt.hashtree.tree_height(meta.piece_length), hashes: f.piece_layer.clone() })
+    }
+    layers
+}
+
+/// Keeps the torrent waiting until peers have sent the piece hashes `meta` lacks.
+pub fn Engine.want_layers(mut e: Engine, move meta: bt.metainfo.TorrentMeta) {
+    let base = bt.hashtree.tree_height(meta.piece_length)
+    let chunks: Vec<Chunk> = []
+    for file in meta.missing_layers() {
+        let .Some(root) = meta.files[file].pieces_root else { continue }
+        let pieces = (meta.files[file].length - 1) / meta.piece_length + 1
+        let count: u64 = 2
+        while count < pieces && count < MAX_HASHES { count *= 2 }
+        let height = bt.hashtree.tree_height(meta.files[file].length)
+        let index: u64 = 0
+        while index < pieces {
+            let req = bt.wire.HashReq { root: root.bytes, base: base.to_u32(), index: index.to_u32(), length: count.to_u32(), proof_layers: (height - base - 1).to_u32() }
+            chunks.push(Chunk { file, req, height, hashes: [] })
+            index += count
+        }
+    }
+    e.layering = .Some(LayerFetch { meta, chunks })
+}
+
+/// The metadata with every piece hash in it, once all have arrived.
+pub fn Engine.take_layers(mut e: Engine) -> Option<bt.metainfo.TorrentMeta> {
+    let .Some(f) = e.layering else { return .None }
+    for c in f.chunks { if c.hashes.is_empty() { return .None } }
+    let whole = std.mem.replace(mut e.layering, .None)
+    let .Some(fetch) = move whole else { return .None }
+    let LayerFetch { meta, chunks } = move fetch
+    for file in meta.missing_layers() {
+        let raw: Vec<u8> = []
+        for c in chunks { if c.file == file { raw.push_bytes(c.hashes) } }
+        raw.truncate(((meta.files[file].length - 1) / meta.piece_length + 1) * 32)
+        if (try meta.install_layer(file, raw)).is_err() {
+            // Each run matched the root, so the torrent itself has hashes past the file's end.
+            e.failure = .Some("the torrent's piece hashes are malformed")
+            return .None
+        }
+    }
+    .Some(meta)
+}
+
+/// Asks the peer for as many missing runs as it should have outstanding.
+fn Engine.ask_layers(mut e: Engine, i: u64, now: u64) {
+    // Everyone in a v2 swarm can answer; not all say so in the handshake.
+    if e.layering.is_none() || now < e.conns[i].ext.hashes_after_ns { return }
+    let peer = e.conns[i].id
+    let taken = std.mem.replace(mut e.layering, .None)
+    let .Some(f) = move taken else { return }
+    let out: u64 = 0
+    for c in f.chunks { if c.peer == peer && c.hashes.is_empty() && now - c.asked_ns < HASH_TIMEOUT { out += 1 } }
+    for c in mut f.chunks {
+        if out >= HASH_ASKS { break }
+        if !c.hashes.is_empty() || (c.peer != 0 && now - c.asked_ns < HASH_TIMEOUT) { continue }
+        // The request is one we built ourselves, so it always fits the file.
+        if (try bt.wire.push_hash_request(mut e.conns[i].tx, c.req, c.height)).is_err() { break }
+        c.peer = peer
+        c.asked_ns = now
+        out += 1
+    }
+    e.layering = .Some(move f)
+}
+
+/// Handles a hash message, given its whole frame.
+fn Engine.on_hashes(mut e: Engine, q: Queues, peer: u64, frame: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = e.find(peer) else { return }
+    if frame.len() < 37 || !e.v2 { return }
+    let root = frame[5..37]
+    for l in e.layers {
+        if l.root[..] != root { continue }
+        let .Ok(msg) = (try bt.wire.decode_hash(frame, l.height)) else { return e.drop_and_report(q, peer) }
+        let .HashRequest { req } = msg else { return }
+        let proof = if req.base.to_u64() != l.base || e.conns[i].tx.len() - e.conns[i].sent >= TX_HIGH { Option<Vec<u8>>.None } else { bt.hashtree.prove(l.hashes, l.base, req.index.to_u64(), req.length.to_u64(), req.proof_layers.to_u64()) }
+        // Neither can fail for a request that decoded.
+        if proof is .Some(hashes) {
+            let _ = bt.wire.push_hashes(mut e.conns[i].tx, req, l.height, hashes) ?? ()
+        } else {
+            let _ = bt.wire.push_hash_reject(mut e.conns[i].tx, req, l.height) ?? ()
+        }
+        return
+    }
+    let taken = std.mem.replace(mut e.layering, .None)
+    let .Some(f) = move taken else { return }
+    let lied = false
+    for c in mut f.chunks {
+        if c.peer != peer || !c.hashes.is_empty() || c.req.root[..] != root { continue }
+        match (try bt.wire.decode_hash(frame, c.height)) {
+            .Err(_) => lied = true,
+            .Ok(.HashReject { req }) => {
+                if req != c.req { continue }
+                c.peer = 0
+                e.conns[i].ext.hashes_after_ns = std.sys.Clock.now() + HASH_TIMEOUT
+            }
+            .Ok(.Hashes { req, data }) => {
+                if req != c.req { continue }
+                let payload = frame[data.start..data.end]
+                let base = c.req.base.to_u64()
+                if bt.hashtree.verify_proof(payload, req.index.to_u64(), req.length.to_u64(), c.height - base, c.req.root) {
+                    c.hashes = std.slice.to_vec(payload[..req.length.to_u64() * 32])
+                } else {
+                    lied = true
+                }
+            }
+            .Ok(.HashRequest { .. }) => {}
+        }
+        break
+    }
+    e.layering = .Some(move f)
+    if lied {
+        e.drop_conn(peer, true)
+        return e.report_left(q)
+    }
+    e.ask_layers(i, std.sys.Clock.now())
+}

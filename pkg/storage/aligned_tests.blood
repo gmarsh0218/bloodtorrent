@@ -1,0 +1,151 @@
+/// Tests for v2 and hybrid layouts, whose files start at piece boundaries.
+namespace bt.storage
+
+priv const PIECE: u64 = 16384
+
+priv fn noise(len: u64, seed: u64) -> Vec<u8> { [((i * 131 + seed * 17 + i / 251) % 256).to_u8() for i in 0..len] }
+
+/// The address space with zeros in the gaps, up to `end`.
+priv fn flat(files: [(u64, Vec<u8>)], end: u64) -> Vec<u8> {
+    let all: Vec<u8> = [0u8 for _ in 0..end]
+    for (start, data) in files { all.copy_from_slice(start, data, 0, data.len()) }
+    all
+}
+
+priv fn roots_of(files: [(u64, Vec<u8>)]) -> Vec<u8> {
+    let roots: Vec<u8> = []
+    for (_, data) in files {
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + PIECE, data.len())
+            let .Some(root) = bt.hashtree.piece_root(data.view_of()[at..end], PIECE, data.len()) else { return [] }
+            roots.push_bytes(root)
+            at = end
+        }
+    }
+    roots
+}
+
+priv fn hashes_of(all: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + PIECE, all.len())
+        out.push_bytes(std.crypto.sha1(all[at..end]))
+        at = end
+    }
+    out
+}
+
+priv fn example() -> Vec<(u64, Vec<u8>)> { [(0, noise(PIECE + 100, 1)), (2 * PIECE, noise(50, 2)), (3 * PIECE, noise(2 * PIECE, 3))] }
+
+priv fn specs() -> Vec<FileSpec> {
+    [
+        FileSpec { path: ["t", "a"], length: PIECE + 100, offset: .Some(0) },
+        FileSpec { path: ["t", "b"], length: 50, offset: .Some(2 * PIECE) },
+        FileSpec { path: ["t", "none"], length: 0, offset: .Some(3 * PIECE) },
+        FileSpec { path: ["t", "c"], length: 2 * PIECE, offset: .Some(3 * PIECE) },
+    ]
+}
+
+/// Writes every piece, refusing a damaged copy first, then reads everything back.
+priv fn round_trip(l: Layout, all: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cache = FileCache.new(2)
+    defer FileCache.close(move cache)
+    round_trip_through(l, mut cache, all)?
+}
+
+priv fn round_trip_through(l: Layout, mut cache: FileCache, all: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    prepare(l, mut cache)?
+    let scratch = std.bytes.Bytes.new()
+    for p in 0..l.piece_count() {
+        let data = std.slice.to_vec(all[p * PIECE..p * PIECE + l.piece_size(p)])
+        let ok1 = check_piece(l, mut cache, p, mut scratch)?
+        assert !ok1
+        data[data.len() - 1] ^= 1
+        let ok2 = write_piece(l, mut cache, p, data)?
+        assert !ok2
+        data[data.len() - 1] ^= 1
+        let ok3 = write_piece(l, mut cache, p, data)?
+        assert ok3
+        let ok4 = check_piece(l, mut cache, p, mut scratch)?
+        assert ok4
+        // A block that begins in one file and ends in the padding after it.
+        scratch.clear()
+        read_block(l, mut cache, p, 7, data.len() - 7, mut scratch)?
+        assert scratch.view_of() == data.view_of()[7..]
+    }
+    sync_written(mut cache)?
+}
+
+/// No gap ever reached the disk.
+priv fn assert_files(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, file) in [("a", 0u64), ("b", 1), ("c", 2)] {
+        let (_, want) = example()[file]
+        let got = std.sys.Fs.read("$root/t/$name")?
+        assert got == want
+    }
+}
+
+test "a v2 torrent's pieces end with their files and are checked by merkle root" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aligned")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let files = example()
+        let l = Layout.aligned(td.path(), specs(), PIECE, 5 * PIECE, [], roots_of(files))
+        assert l.piece_count() == 5
+        assert [l.piece_size(i) for i in 0..6] == [PIECE, 100, 50, PIECE, PIECE, 0]
+        round_trip(l, flat(files, 5 * PIECE))?
+        assert_files(td.path())?
+        // Some clients ask for whole blocks whether or not the file goes on that long.
+        let cache = FileCache.new(2)
+        defer FileCache.close(move cache)
+        let out = std.bytes.Bytes.new()
+        read_block(l, mut cache, 1, 0, PIECE, mut out)?
+        assert out.view_of() == flat(files, 5 * PIECE).view_of()[PIECE..2 * PIECE]
+        assert (try read_block(l, mut cache, 1, 1, PIECE, mut out)).is_err()
+    }
+}
+
+test "a hybrid's pieces include their padding, which never reaches the disk" {
+    provide { std.sys.Host } {
+        let files = example()
+        let all = flat(files, 5 * PIECE)
+        for with_roots in [true, false] {
+            let td = std.r#test.TempDir.with_prefix("aligned")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let l = Layout.aligned(td.path(), specs(), PIECE, 5 * PIECE, hashes_of(all), if with_roots { roots_of(files) } else { [] })
+            assert l.piece_size(1) == PIECE
+            round_trip(l, all)?
+            assert_files(td.path())?
+        }
+    }
+}
+
+test "both digests of a hybrid must match" {
+    let files = example()
+    let all = flat(files, 5 * PIECE)
+    let roots = roots_of(files)
+    roots[0] ^= 1
+    let l = Layout.aligned("/x", specs(), PIECE, 5 * PIECE, hashes_of(all), roots)
+    assert !verify(l, 0, all.view_of()[..PIECE])
+    assert verify(l, 1, all.view_of()[PIECE..2 * PIECE])
+    let padded = std.slice.to_vec(all.view_of()[PIECE..2 * PIECE])
+    padded[PIECE - 1] = 1
+    assert !verify(l, 1, padded)
+}
+
+test "layouts that overlap, are misaligned or lack digests verify nothing" {
+    let files = example()
+    let all = flat(files, 5 * PIECE)
+    let block = all.view_of()[..PIECE]
+    let overlapping = specs()
+    overlapping[1].offset = .Some(PIECE)
+    assert !verify(Layout.aligned("/x", move overlapping, PIECE, 5 * PIECE, [], roots_of(files)), 0, block)
+    let crooked = specs()
+    crooked[1].offset = .Some(2 * PIECE + 1)
+    assert !verify(Layout.aligned("/x", move crooked, PIECE, 5 * PIECE, [], roots_of(files)), 0, block)
+    assert !verify(Layout.aligned("/x", specs(), PIECE, 5 * PIECE, [], []), 0, block)
+    assert !verify(Layout.aligned("/x", specs(), PIECE, 5 * PIECE, [], std.slice.to_vec(roots_of(files).view_of()[32..])), 0, block)
+    assert !verify(Layout.aligned("/x", specs(), PIECE, 4 * PIECE, [], roots_of(files)), 0, block)
+}

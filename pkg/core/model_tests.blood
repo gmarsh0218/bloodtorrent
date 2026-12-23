@@ -1,0 +1,162 @@
+/// Exhaustive interleavings of two one-request pipelines and three pieces.
+/// Peer 1 always serves. Peer 2 may serve, leave, choke or reject once.
+/// Replaying the short history keeps the model on the production transition path.
+namespace bt.core
+
+@derive(Copy)
+priv struct Swarm { fast: bool }
+
+@derive(Copy, Eq, Hash)
+priv enum Turn { Honest, Other, Leave, Choke, Reject, Timeout, Wait }
+
+@derive(Eq, Hash)
+priv struct History {
+    turns: Vec<Turn>,
+    complete: bool = false,
+    pending: bool = false,
+    failed: bool = false,
+    honest: bool = false,
+    other: bool = false,
+    broken: bool = false,
+}
+
+priv fn observe(t: Torrent, out: [Action]) -> bool {
+    if !consistent(t) { return false }
+    for a in out {
+        if a is .SendRequest { req, .. } {
+            if t.has_piece(req.piece.to_u64()) { return false }
+        }
+    }
+    for p in t.peers {
+        for r in p.in_flight { if t.has_piece(r.req.piece.to_u64()) { return false } }
+    }
+    for a in t.picker.active {
+        for n in a.asked {
+            if n > 1 {
+                if t.picker.missing > 0 { return false }
+                for other in t.picker.active { if other.idle > 0 { return false } }
+            }
+        }
+    }
+    true
+}
+
+priv fn replay(m: Swarm, move turns: Vec<Turn>) -> History {
+    let t = Torrent.new(Config { seed: 1, piece_length: 1, total_length: 3, upload_slots: 1 }, [false, false, false])
+    let out: Vec<Action> = []
+    let s = History { turns: [] }
+    for peer in 1u64..3 {
+        t.step(T0, Event.Joined { peer, fast: peer == 2 && m.fast }, mut out)
+        t.peers[peer - 1].pipeline = 1
+        t.step(T0, Event.Interested { peer }, mut out)
+        t.step(T0, Event.Bitfield { peer, bits: [224u8] }, mut out)
+        t.step(T0, Event.Unchoked { peer }, mut out)
+        if !observe(t, out) || unchoked(t) != 1 { s.broken = true }
+        out.clear()
+    }
+    let now = T0
+    for turn in turns {
+        out.clear()
+        match turn {
+            .Honest | .Other => {
+                let peer = if turn == Turn.Honest { 1u64 } else { 2u64 }
+                let req = t.peers[peer - 1].in_flight[0].req
+                t.step(now, Event.Block { peer, req }, mut out)
+                if !observe(t, out) { s.broken = true }
+                if out.contains(Action.VerifyPiece { piece: req.piece.to_u64() }) {
+                    out.clear()
+                    t.step(now, Event.Verified { piece: req.piece.to_u64(), ok: true }, mut out)
+                }
+            }
+            .Leave | .Choke | .Reject => {
+                s.failed = true
+                let req = t.peers[1].in_flight[0].req
+                if turn == Turn.Leave {
+                    t.step(now, Event.Left { peer: 2 }, mut out)
+                } else if turn == Turn.Reject {
+                    t.step(now, Event.Rejected { peer: 2, req }, mut out)
+                } else {
+                    t.step(now, Event.Choked { peer: 2 }, mut out)
+                }
+                if turn != Turn.Choke || !m.fast {
+                    if t.peers.len() > 1 && !t.peers[1].in_flight.is_empty() { s.broken = true }
+                }
+            }
+            .Timeout => {
+                now += REQUEST_TIMEOUT
+                t.step(now, Event.Tick, mut out)
+            }
+            .Wait => {}
+        }
+        if !observe(t, out) || (!t.is_complete() && unchoked(t) != 1) { s.broken = true }
+    }
+    s.turns = move turns
+    s.complete = t.is_complete()
+    s.honest = !t.peers[0].in_flight.is_empty()
+    s.other = t.peers.len() > 1 && !t.peers[1].in_flight.is_empty()
+    s.pending = s.failed && s.other && t.peers[1].choking_us
+    s
+}
+
+impl verify.Model<History, Turn> for Swarm {
+    fn init(m: Self, mut out: Vec<History>) { out.push(replay(m, [])) }
+    fn actions(m: Self, s: History, mut out: Vec<Turn>) {
+        out.push(.Wait)
+        if s.complete { return }
+        if s.honest { out.push(.Honest) }
+        if s.other {
+            out.push(.Other)
+            if !s.failed {
+                out.push(.Leave)
+                out.push(.Choke)
+                if m.fast { out.push(.Reject) }
+            }
+        }
+        if s.pending || (!s.honest && !s.other) { out.push(.Timeout) }
+    }
+    fn step(m: Self, s: History, a: Turn) -> Option<History> {
+        if a == Turn.Wait { return .Some(s.clone()) }
+        let turns = s.turns.clone()
+        turns.push(a)
+        .Some(replay(m, move turns))
+    }
+    fn check(_m: Self, s: History, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("picker", .Custom("request or slot accounting"))) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Goal { Complete, Released }
+
+@derive(Copy, Eq)
+priv enum Service { Reply, Timer }
+
+impl verify.Temporal<History, Turn, Goal, Service> for Swarm {
+    fn law(_m: Self, a: Turn) -> Option<Service> {
+        match a {
+            .Honest => .Some(.Reply),
+            .Timeout => .Some(.Timer),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Service) -> u8 { if law == Service.Reply { 0 } else { 1 } }
+    fn holds(_m: Self, p: Goal, s: History) -> bool {
+        if p == Goal.Complete { s.complete } else { !s.pending }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Service>>) {
+        props.push(.Eventually { pred: .Complete })
+        props.push(.AlwaysEventually { pred: .Released })
+        fair.push(.Weak { law: .Reply })
+        fair.push(.Weak { law: .Timer })
+    }
+}
+
+test "model proves request safety, slot accounting, eventual release and completion" {
+    for fast in [false, true] {
+        let spec = verify.spec<Swarm, History, Turn>(Swarm { fast })
+        let found = spec.try_explore(.{ name: "swarm" })
+        found.verdict.assert_proved()
+        let live: verify.Proof<Turn> = spec.try_liveness(found.space.clone(), .{ name: "swarm" })
+        live.assert_proved()
+    }
+}

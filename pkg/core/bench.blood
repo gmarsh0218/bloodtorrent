@@ -1,0 +1,28 @@
+namespace bt.core
+
+/// A hundred seeds, one block per piece. Drain one request per peer per round.
+pub fn bench_download_10000(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 0
+    while b.step() {
+        let have: Vec<bool> = [false for _ in 0..10000]
+        let t = Torrent.new(Config { piece_length: 16384, total_length: 163840000, seed: 1 }, have)
+        let out: Vec<Action> = []
+        for peer in 0u64..100 {
+            t.step(0, Event.Joined { peer, fast: true }, mut out)
+            t.step(0, Event.HaveAll { peer }, mut out)
+            t.step(0, Event.Unchoked { peer }, mut out)
+        }
+        while !t.is_complete() {
+            for i in 0..t.peers.len() {
+                if t.peers[i].in_flight.is_empty() { continue }
+                let req = t.peers[i].in_flight[0].req
+                out.clear()
+                t.step(0, Event.Block { peer: i, req }, mut out)
+                t.step(0, Event.Verified { piece: req.piece.to_u64(), ok: true }, mut out)
+            }
+        }
+        count += t.have_count()
+    }
+    count
+}
+

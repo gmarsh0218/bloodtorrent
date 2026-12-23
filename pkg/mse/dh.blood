@@ -1,0 +1,94 @@
+namespace bt.mse
+
+// Vuze MSE group, little-endian limbs. R = 2^768.
+const PRIME: [u64; 12] = [
+    0x0000000000090563, 0xf44c42e9a63a3621, 0xe485b576625e7ec6,
+    0x4fe1356d6d51c245, 0x302b0a6df25f1437, 0xef9519b3cd3a431b,
+    0x514a08798e3404dd, 0x020bbea63b139b22, 0x29024e088a67cc74,
+    0xc4c6628b80dc1cd1, 0xc90fdaa22168c234, 0xffffffffffffffff,
+]
+const R_SQUARED: [u64; 12] = [
+    0x95f0194046281a8e, 0xff0ca2a3d838c985, 0x6d9f175993af6d83,
+    0xd4c85168a99a751f, 0x3423ecee2ddc6158, 0xd515b23cd4ace6dd,
+    0x112ce56282e51749, 0x3361bff33a35e04b, 0xafbc083554e85ee3,
+    0xa95d0ecbc5679266, 0x8d001cb98c6f28c7, 0xa6130c9d54da3d53,
+]
+const NEG_INV: u64 = 0x6d5d6e6995075bb5
+
+priv fn subtract_prime(a: [u64; 12]) -> ([u64; 12], u64) {
+    let diff = [0u64; 12]
+    let borrow = 0u64
+    for i in 0..12 {
+        let (word, next) = a[i].sub_borrow(PRIME[i], borrow)
+        diff[i] = word
+        borrow = next
+    }
+    (diff, borrow)
+}
+
+// Add x*y to the accumulator. The high word includes any previous carry.
+@overflow(wrap)
+priv fn add_product(mut t: [u64; 14], x: [u64; 12], y: u64) {
+    let carry = 0u64
+    for i in 0..12 {
+        let prod = x[i].mul_wide(y)
+        let (lo, c1) = prod.lo.add_carry(t[i], 0)
+        let (word, c2) = lo.add_carry(carry, 0)
+        t[i] = word
+        carry = prod.hi + c1 + c2
+    }
+    let (top, extra) = t[12].add_carry(carry, 0)
+    t[12] = top
+    t[13] += extra
+}
+
+// Each round cancels the low word before shifting. The result is < 2P.
+priv fn mont(a: [u64; 12], b: [u64; 12]) -> [u64; 12] {
+    let t = [0u64; 14]
+    for i in 0..12 {
+        add_product(mut t, a, b[i])
+        let factor = t[0].wrapping_mul(NEG_INV)
+        add_product(mut t, PRIME, factor)
+        for j in 0..13 { t[j] = t[j + 1] }
+        t[13] = 0
+    }
+    let low = [0u64; 12]
+    for i in 0..12 { low[i] = t[i] }
+    let (diff, borrow) = subtract_prime(low)
+    if t[12] >= borrow { diff } else { low }
+}
+
+priv fn power(base: [u64; 12], exponent: [u8; 20]) -> [u8; 96] {
+    let one = [0u64; 12]
+    one[0] = 1
+    let x = mont(base, R_SQUARED)
+    let acc = mont(one, R_SQUARED)
+    for byte in exponent {
+        for i in 0..8 {
+            acc = mont(acc, acc)
+            if byte & (128u8 >> i.to_u8()) != 0 { acc = mont(acc, x) }
+        }
+    }
+    let value = mont(acc, one)
+    let out = [0u8; 96]
+    for i in 0..96 { out[95 - i] = ((value[i / 8] >> (8 * (i % 8))) & 255).to_u8() }
+    out
+}
+
+priv fn public_key(exponent: [u8; 20]) -> [u8; 96] {
+    let two = [0u64; 12]
+    two[0] = 2
+    power(two, exponent)
+}
+
+priv fn shared(peer: [u8], exponent: [u8; 20]) -> [u8; 96] fails { Error } {
+    let base = [0u64; 12]
+    for i in 0..96 { base[i / 8] |= peer[95 - i].to_u64() << (8 * (i % 8)) }
+    let limit = PRIME
+    limit[0] -= 1
+    let high = 0u64
+    for i in 1..12 { high |= base[i] }
+    let (_, borrow) = subtract_prime(base)
+    if borrow == 0 || base == limit || (high == 0 && base[0] < 2) { fail .BadKey }
+    power(base, exponent)
+}

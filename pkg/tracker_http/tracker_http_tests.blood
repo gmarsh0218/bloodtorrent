@@ -59,7 +59,7 @@ priv fn serve_loopback(listener: std.os.Fd, replies: Vec<Vec<u8>>) -> Vec<str> n
 }
 
 test "announce succeeds against 127.0.0.1 with allow_private_ips: true and runs on PoolTasks worker" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -101,7 +101,7 @@ test "announce succeeds against 127.0.0.1 with allow_private_ips: true and runs 
 }
 
 test "announce refuses 127.0.0.1 with default options (allow_private_ips: false)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -115,7 +115,7 @@ test "announce refuses 127.0.0.1 with default options (allow_private_ips: false)
 }
 
 test "announce follows redirects up to 5 hops and rejects too many redirects" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -170,7 +170,7 @@ test "announce follows redirects up to 5 hops and rejects too many redirects" {
 }
 
 test "announce fails with Http on 404 and Tracker on failure reason" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -200,7 +200,7 @@ test "announce fails with Http on 404 and Tracker on failure reason" {
 }
 
 test "announce rejects non-200 status (201) and bodies over 2 MiB" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -227,5 +227,139 @@ test "announce rejects non-200 status (201) and bodies over 2 MiB" {
         }
         assert is_201_err
         assert is_oversize_err
+    }
+}
+
+test "plain http announce works over ipv6 loopback and parses peers6" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let body = std.bytes.Bytes.new()
+        body.push_str("d8:intervali240e6:peers6")
+        bt.bencode.push_string(mut body, [
+            0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x03u8, 0x1au8, 0xe1u8,
+        ])
+        body.push_str("e")
+
+        let replies: Vec<Vec<u8>> = [
+            make_http_reply("302 Found", "Location: /v6final\r\n", b""),
+            make_http_reply("200 OK", "", body.view_of()),
+        ]
+        let opts = HttpOptions { allow_private_ips: true, total_timeout_ms: 5000u64 }
+
+        // Refuses ::1 by default.
+        let refused = match (try announce("http://[::1]:$port/announce", test_req(), HttpOptions {})) {
+            .Err(AnnounceError.Http { .. }) => true,
+            _ => false,
+        }
+        assert refused
+
+        let (seen, resp_res) = scope {
+            let srv = fork { serve_loopback(listener, replies) }
+            let r = try announce("http://[::1]:$port/announce", test_req(), opts)
+            let s = std.tasks.Task.join_ok(move srv)
+            (s, r)
+        }
+        let resp = resp_res?
+        assert seen.len() == 2u64
+        assert seen[0].starts_with("GET /announce?info_hash=")
+        assert seen[1].starts_with("GET /v6final ")
+        assert resp.interval_s == 240u64
+        assert resp.peers.len() == 1u64
+        assert resp.peers[0].text() == "[2001:db8::3]:6881"
+    }
+}
+
+test "https tracker announce uses tls_ffi (TLS 1.2/1.3), follows redirects, enforces policy, and redacts passkeys" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "pkg/tracker_http/tls_test_server.py")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer { let _ = try std.sys.IoChild.close(move child) }
+        let out = std.bytes.Bytes.new()
+        while !out.to_str()?.ends_with("\n") {
+            assert child.read_stdout_within(mut out, 5000000000)? > 0
+        }
+        let parts = out.to_str()?.trim().split(" ")
+        assert parts.len() == 5
+        let ca_file = parts[0].clone()
+        let tls12_port = parts[1]
+        let tls13_port = parts[2]
+        let self_port = parts[3]
+        let _plain_port = parts[4]
+
+        provide { std.sys.Dns.Memory } {
+            // Map tracker.test to 127.0.0.1 and test private-address refusal first.
+            std.sys.DnsTable.set("tracker.test", ["127.0.0.1"])
+            let blocked = match (try announce_with_ca("https://tracker.test:$tls12_port/SECRET_PASSKEY/announce?passkey=SECRET_QUERY", test_req(), HttpOptions {}, ca_file)) {
+                .Err(AnnounceError.Http { detail }) => detail,
+                _ => "",
+            }
+            assert blocked.contains("private")
+            assert !blocked.contains("SECRET_PASSKEY")
+            assert !blocked.contains("SECRET_QUERY")
+
+            let opts = HttpOptions { allow_private_ips: true, total_timeout_ms: 5000u64 }
+            // TLS 1.2 announce with peers and peers6.
+            let r12 = announce_with_ca("https://tracker.test:$tls12_port/announce?passkey=k", test_req(), opts, ca_file)?
+            assert r12.interval_s == 180u64
+            assert r12.peers.len() == 2u64
+            assert r12.peers[0].text() == "198.51.100.1:6881"
+            assert r12.peers[1].text() == "[2001:db8::7]:51413"
+
+            // TLS 1.3 announce.
+            let r13 = announce_with_ca("https://tracker.test:$tls13_port/announce", test_req(), opts, ca_file)?
+            assert r13.peers.len() == 2u64
+
+            // Redirects on HTTPS.
+            let r_redir = announce_with_ca("https://tracker.test:$tls12_port/redir", test_req(), opts, ca_file)?
+            assert r_redir.peers.len() == 2u64
+
+            // Too many redirects (> 5) fails.
+            let r_loop = try announce_with_ca("https://tracker.test:$tls12_port/loop0", test_req(), opts, ca_file)
+            assert match r_loop { .Err(AnnounceError.Http { .. }) => true, _ => false }
+
+            // HTTPS -> HTTP downgrade refused.
+            let r_down = try announce_with_ca("https://tracker.test:$tls12_port/redir_downgrade", test_req(), opts, ca_file)
+            assert match r_down { .Err(AnnounceError.Http { detail }) => detail.contains("downgrade") || detail.contains("refused"), _ => false }
+
+            // Self-signed cert fails TLS verification.
+            let r_self = try announce_with_ca("https://tracker.test:$self_port/announce", test_req(), opts, ca_file)
+            assert match r_self { .Err(AnnounceError.Http { .. }) => true, _ => false }
+
+            // Passkeys in path, query, and redirect Location never leak into error text.
+            let e_secret = match (try announce_with_ca("https://tracker.test:$tls12_port/SECRET_PATH_KEY/secret_hop?passkey=SECRET_QUERY_KEY", test_req(), opts, ca_file)) {
+                .Err(AnnounceError.Http { detail }) => detail,
+                _ => "",
+            }
+            assert e_secret.contains("404")
+            assert !e_secret.contains("SECRET_")
+
+            // Certificate verification errors omit passkeys.
+            let e_verify = match (try announce_with_ca("https://tracker.test:$self_port/SECRET_PATH_KEY/announce?passkey=SECRET_QUERY_KEY", test_req(), opts, ca_file)) {
+                .Err(AnnounceError.Http { detail }) => detail,
+                _ => "",
+            }
+            assert !e_verify.contains("SECRET_") && !e_verify.is_empty()
+
+            // Redirects to private IPv4/IPv6 destinations are re-checked per hop and refused without passkey leaks.
+            let start_u = http.parse_url("https://tracker.example/SECRET_START?passkey=SECRET_Q")?
+            std.sys.DnsTable.set("internal.test", ["::ffff:127.0.0.1"])
+            for priv_loc in [
+                "https://127.0.0.1/SECRET_HOP",
+                "https://[::1]/SECRET_HOP",
+                "https://internal.test/SECRET_HOP?passkey=SECRET_HOP_Q",
+            ] {
+                let redir_err = match (try plan_redirect_hop(start_u, 302u16, .Some(priv_loc.clone()), 0u32, false)) {
+                    .Err(AnnounceError.Http { detail }) => detail,
+                    _ => "",
+                }
+                assert redir_err.contains("private")
+                assert !redir_err.contains("SECRET_")
+            }
+        }
     }
 }

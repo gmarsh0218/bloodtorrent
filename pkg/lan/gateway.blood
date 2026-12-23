@@ -1,0 +1,97 @@
+/// Parses the default IPv4 gateway from Linux `/proc/net/route` text.
+namespace bt.lan
+
+priv const RTF_UP: u32 = 0x0001u32
+priv const RTF_GATEWAY: u32 = 0x0002u32
+
+priv fn parse_hex_u32(bs: [u8]) -> Option<u32> {
+    if bs.len() == 0 || bs.len() > 8 { return .None }
+    let v: u32 = 0u32
+    for b in bs {
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        v = (v << 4u32) | nib.to_u32()
+    }
+    .Some(v)
+}
+
+priv fn parse_dec_u64(bs: [u8]) -> Option<u64> {
+    if bs.len() == 0 || bs.len() > 19 { return .None }
+    let v: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn split_ws_fields(line: [u8]) -> Vec<(u64, u64)> {
+    let fields: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && line[i] != ' ' && line[i] != '\t' { i += 1 }
+        fields.push((start, i))
+        if fields.len() >= 16 { break }
+    }
+    fields
+}
+
+/// Parses the active IPv4 default gateway (`Destination == 00000000`, `Mask == 00000000`,
+/// `RTF_UP | RTF_GATEWAY`, non-zero gateway) from the contents of Linux `/proc/net/route`.
+///
+/// Selects the lowest-metric default route when multiple interfaces have default gateways.
+/// Returns `None` on empty, header-only, or unparseable input without trapping.
+pub fn parse_linux_default_gateway(route_text: str) -> Option<std.sys.Ipv4Addr> {
+    let bs: [u8] = route_text
+    let best_ip: Option<std.sys.Ipv4Addr> = .None
+    let best_metric: u64 = std.u64.MAX
+    let pos: u64 = 0
+    let line_idx: u64 = 0
+
+    while pos < bs.len() {
+        let lf = std.bytes.find_byte(bs, pos, bs.len(), '\n')
+        let end = if lf > pos && bs[lf - 1] == '\r' { lf - 1 } else { lf }
+        let line = bs[pos..end]
+        pos = if lf < bs.len() { lf + 1 } else { bs.len() }
+
+        if line_idx == 0 {
+            line_idx += 1
+            continue
+        }
+        line_idx += 1
+        if line_idx > 4096 { break }
+
+        let fields = split_ws_fields(line)
+        if fields.len() < 8 { continue }
+        let (d0, d1) = fields[1]
+        let (g0, g1) = fields[2]
+        let (f0, f1) = fields[3]
+        let (m0, m1) = fields[6]
+        let (k0, k1) = fields[7]
+        let .Some(dest) = parse_hex_u32(line[d0..d1]) else { continue }
+        let .Some(gw_raw) = parse_hex_u32(line[g0..g1]) else { continue }
+        let .Some(flags) = parse_hex_u32(line[f0..f1]) else { continue }
+        let .Some(metric) = parse_dec_u64(line[m0..m1]) else { continue }
+        let .Some(mask) = parse_hex_u32(line[k0..k1]) else { continue }
+
+        if dest != 0u32 || mask != 0u32 || gw_raw == 0u32 { continue }
+        if (flags & (RTF_UP | RTF_GATEWAY)) != (RTF_UP | RTF_GATEWAY) { continue }
+
+        if best_ip.is_none() || metric < best_metric {
+            // /proc/net/route prints the 32-bit kernel address as host-order hex (little-endian on x86/arm64).
+            let ip = std.sys.Ipv4Addr.from_octets([
+                (gw_raw & 0xffu32).to_u8(),
+                ((gw_raw >> 8u32) & 0xffu32).to_u8(),
+                ((gw_raw >> 16u32) & 0xffu32).to_u8(),
+                ((gw_raw >> 24u32) & 0xffu32).to_u8(),
+            ])
+            best_ip = .Some(ip)
+            best_metric = metric
+        }
+    }
+
+    best_ip
+}

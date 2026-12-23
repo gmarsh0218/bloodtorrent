@@ -1,0 +1,301 @@
+namespace bt.resume
+
+priv fn key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([17u8; 16]) }
+
+priv fn sample(n: u8) -> Saved {
+    Saved {
+        piece_count: 9, bits: [n, 128], uploaded: n.to_u64(), downloaded: n.to_u64() + 7,
+        stamps: [Stamp { length: 9, mtime: -n.to_i64() }],
+        raw_info: std.bytes.of_str("d1:xi${n}ee"),
+        trackers: ["udp://example.org:80", "https://example.org/a?b='"],
+    }
+}
+
+priv fn round_trip(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let hash = [42u8; 20]
+    let other = [43u8; 20]
+    let node = Node { id: [23u8; 20], ip: [127, 0, 0, 1], port: 65535 }
+    let dht = Dht { id: [5u8; 20], nodes: Vec.filled<Node>(200, node) }
+    let saved = sample(12)
+    let empty = try {
+        let s = Store.open(path, key())?
+        defer Store.close(move s)
+        let empty = s.load(hash, 9)?.is_none() && s.load_dht()?.is_none()
+        s.save(hash, sample(3))?
+        s.save(other, sample(5))?
+        s.save(hash, saved)?
+        s.save_dht(dht)?
+        saved.bits[0] = 255
+        saved.stamps[0].mtime = std.i64.MIN
+        saved.uploaded = std.i64.MAX.to_u64()
+        saved.downloaded = std.i64.MAX.to_u64()
+        s.save_progress(hash, saved.bits, std.u64.MAX, saved.downloaded + 1, saved.stamps)?
+        empty
+    }?
+    let reopened = Store.open(path, std.crypto.SipKey.from_bytes([1u8; 16]))?
+    defer Store.close(move reopened)
+    empty && reopened.load(hash, 9)? == Option.Some(saved.clone()) &&
+        reopened.load(other, 9)? == Option.Some(sample(5)) &&
+        reopened.load_info(hash)? == Option.Some(saved.raw_info) &&
+        reopened.load_dht()? == Option.Some(move dht)
+}
+
+test "reopen a real WAL database with a fresh SipKey" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bt_resume")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert round_trip(std.path.join(td.path(), "db"))?
+    }
+}
+
+test "reopen on SimFs" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { assert round_trip("/db")? }
+}
+
+test "invalid updates leave the previous snapshot intact" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/db", key())?
+        defer Store.close(move s)
+        let hash = [9u8; 20]
+        let x = sample(3)
+        assert (try s.save_progress(hash, x.bits, 0, 0, x.stamps)).is_err()
+        s.save(hash, x)?
+        assert (try s.load(hash, 10)).is_err()
+        assert (try s.save_progress(hash, [1], 0, 0, x.stamps)).is_err()
+        assert (try s.save_progress(hash, [1, 1], 0, 0, x.stamps)).is_err()
+        assert (try s.save_progress(hash, x.bits, 0, 0, [])).is_err()
+        let node = Node { id: hash, ip: [1, 2, 3, 4], port: 1 }
+        assert (try s.save_dht(Dht { id: hash, nodes: Vec.filled<Node>(201, node) })).is_err()
+        assert s.load(hash, 9)? == Option.Some(move x)
+    }
+}
+
+priv fn write_sample(n: u8) needs { std.sys.Fs } fails { Error } {
+    let s = Store.open("/db", key())?
+    defer Store.close(move s)
+    s.save([1u8; 20], sample(n))?
+}
+
+priv fn update_sample() needs { std.sys.Fs } fails { Error } {
+    let s = Store.open("/db", key())?
+    defer Store.close(move s)
+    let x = sample(2)
+    s.save_progress([1u8; 20], x.bits, x.uploaded, x.downloaded, x.stamps)?
+}
+
+priv layer SaveCut(progress: bool): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    let committed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn setup() fails { std.sys.IoError } {
+        committed.store(false, .Release)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        write_sample(1) catch { _ => fail std.sys.io(.Invalid, "/db") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if progress {
+            update_sample() catch { _ => fail std.sys.io(.Invalid, "/db") }
+        } else {
+            write_sample(2) catch { _ => fail std.sys.io(.Invalid, "/db") }
+        }
+        committed.store(true, .Release)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            let s = Store.open("/db", key())?
+            defer Store.close(move s)
+            let got = s.load([1u8; 20], 9)?
+            let new = sample(2)
+            if progress { new.raw_info = sample(1).raw_info }
+            (!committed.load(.Acquire) && got == Option.Some(sample(1))) || got == Option.Some(move new)
+        } catch { _ => fail std.sys.io(.Invalid, "/db") }
+    }
+}
+
+test "a power cut between WAL writes recovers the complete old or new snapshot" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SaveCut(false) } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.passed() && sweep.edges() >= 2 && sweep.checks() > sweep.edges() * 2
+}
+
+test "progress-only WAL updates survive every power cut" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SaveCut(true) } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.passed() && sweep.edges() >= 2 && sweep.checks() > sweep.edges() * 2
+}
+
+priv fn rejected() -> bool needs { std.sys.Fs } {
+    try {
+        let s = Store.open("/db", key())?
+        Store.close(move s)
+        false
+    } catch { Error.Schema | Error.Database(_) => true, Error.Invalid | Error.Missing | Error.Io => false }
+}
+
+test "foreign, empty, malformed and truncated databases fail closed" {
+    provide { std.sys.MemFs } {
+        execute("CREATE TABLE other(v INTEGER)")?
+        assert rejected()
+        std.sys.Fs.remove("/db")?
+        write_sample(1)?
+        execute("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let bytes = std.sys.Fs.read("/db")?
+        for n in [0u64, 1, 99, 100, bytes.len() - 1] {
+            std.sys.Fs.write("/db", bytes.slice(0, n))?
+            assert rejected()
+        }
+        std.sys.Fs.write("/db", Vec.filled<u8>(4096, 42))?
+        assert rejected()
+    }
+}
+
+priv fn execute(sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_with_key("/db", key())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn damage_progress() needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_with_key("/db", key())?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT v FROM bt_resume WHERE substr(k,1,1)=x'70'")?
+    let .Some(.Blob(blob)) = rows.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+    let damaged = blob.clone()
+    if damaged.len() <= 45 { fail bsqlite.Error.Corrupt }
+    damaged[45] ^= 1
+    let _ = db.exec_params("UPDATE bt_resume SET v=? WHERE substr(k,1,1)=x'70'", [bsqlite.OwnedVal.Blob(move damaged)])?
+}
+
+test "bad checksums, short blobs and future schema versions are errors" {
+    provide { std.sys.MemFs } {
+        write_sample(1)?
+        damage_progress()?
+        execute("INSERT INTO bt_resume VALUES (x'64',x'0102')")?
+        let invalid = try {
+            let s = Store.open("/db", key())?
+            defer Store.close(move s)
+            (try s.load([1u8; 20], 9)).is_err() && (try s.load_dht()).is_err()
+        }?
+        assert invalid
+        execute("UPDATE bt_resume SET v=2 WHERE k=x'76'")?
+        assert rejected()
+    }
+}
+
+test "trust follows the byte-by-byte model across empty and shared files" {
+    verify.property(seed: 31, trials: 1000) { mut t =>
+        let starts: Vec<u64> = []
+        let lengths: Vec<u64> = []
+        let saved: Vec<Stamp> = []
+        let current: Vec<Option<Stamp>> = []
+        let piece = t.pick(17) + 1
+        let total: u64 = 0
+        for _ in 0..t.pick(20) {
+            let n = t.pick(12)
+            // Alignment gaps, as in v2 torrents; only a file's own bytes matter.
+            let start = total + (if t.pick(3) == 0 { t.pick(9) } else { 0 })
+            starts.push(start)
+            lengths.push(n)
+            if n > 0 { total = start + n }
+            let f = Stamp { length: n, mtime: 1 }
+            saved.push(f)
+            match t.pick(6) {
+                0 => current.push(.None),
+                1 => current.push(.Some(Stamp { length: n, mtime: 2 })),
+                2 => current.push(.Some(Stamp { length: n + 1, mtime: 1 })),
+                _ => current.push(.Some(f)),
+            }
+        }
+        let count = (total + piece - 1) / piece
+        let bits = Vec.filled<u8>((count + 7) / 8, 0)
+        for i in 0..count {
+            if t.pick(2) == 1 { bits[i / 8] |= 128u8 >> (i % 8).to_u8() }
+        }
+        let want = bits.clone()
+        for i in 0..lengths.len() {
+            for offset in starts[i]..starts[i] + lengths[i] {
+                let p = offset / piece
+                if current[i] != Option.Some(saved[i]) { want[p / 8] &= ~(128u8 >> (p % 8).to_u8()) }
+            }
+        }
+        (try trusted_bits(bits, saved, current, starts, lengths, piece)) == Result.Ok(move want)
+    }
+}
+
+test "invalid file layouts fail before indexing bits" {
+    let f = Stamp { length: 1, mtime: 1 }
+    assert (try trusted_bits([], [], [], [], [], 0)).is_err()
+    assert (try trusted_bits([], [f], [], [0], [1], 1)).is_err()
+    assert (try trusted_bits([], [f, f], [.None, .None], [0, std.u64.MAX], [std.u64.MAX, 1], 1)).is_err()
+    assert (try trusted_bits([], [f], [.None], [0], [1], 1)).is_err()
+    assert (try trusted_bits([128], [f, f], [.None, .None], [0, 0], [1, 1], 1)).is_err()
+}
+
+test "progress writes for 20000 pieces leave the large dictionary intact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bt_resume_large")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let s = Store.open(std.path.join(td.path(), "db"), key())?
+        defer Store.close(move s)
+        let state = sample(0)
+        state.piece_count = 20000
+        state.bits = Vec.filled<u8>(2500, 0)
+        state.raw_info = Vec.filled<u8>(400000, 42)
+        let hash = [8u8; 20]
+        s.save(hash, state)?
+        let start = std.sys.Clock.now()
+        for i in 0..50 {
+            state.bits[0] = i.to_u8()
+            state.downloaded = i
+            s.save_progress(hash, state.bits, state.uploaded, i, state.stamps)?
+        }
+        let elapsed = std.sys.Clock.now() - start
+        std.sys.Stdio.eprintln("save_progress mean ${elapsed / 50} ns")
+        assert s.load(hash, 20000)? == Option.Some(move state)
+    }
+}
+
+// Recompute the checksum so malformed payloads reach the inner decoders.
+priv fn inject(kind: u8, payload: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_with_key("/db", key())?
+    defer bsqlite.Database.close(move db)
+    let k: Vec<u8> = [kind]
+    if kind != 'd' { k.push_bytes([1u8; 20]) }
+    let blob = k.clone()
+    blob.push_bytes(payload)
+    let digest = std.crypto.sha256(blob)
+    blob.push_bytes(digest)
+    let args: Vec<bsqlite.OwnedVal> = [.Blob(move k), .Blob(move blob)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bt_resume VALUES (?,?)", args)?
+}
+
+test "checksummed malformed records fail safely" {
+    verify.property(seed: 191, trials: 80) { mut t =>
+        let kind = "mpd".byte(t.pick(3))
+        let payload = std.bytes.Bytes.new()
+        if t.pick(2) == 0 && kind != 'd' {
+            payload.push_u64_be(9)
+            payload.push_u64_be(1)
+            payload.push_u64_be(t.pick(16))
+        }
+        for _ in 0..t.pick(64) { payload.push_byte(t.draw<u8>()) }
+        provide { std.sys.MemFs } {
+            try {
+                write_sample(1)?
+                inject(kind, payload)?
+                let s = Store.open("/db", key())?
+                defer Store.close(move s)
+                if kind == 'd' {
+                    let valid = payload.len() == 20 || payload.len() == 46
+                    (try s.load_dht()).is_ok() == valid
+                } else {
+                    match (try s.load([1u8; 20], 9)) {
+                        .Ok(.Some(x)) => x.bits.len() == 2 && (x.bits[1] & 127) == 0 && x.stamps.len() == 1,
+                        .Err(.Invalid) => true,
+                        _ => false,
+                    }
+                }
+            } catch { e => { let _ = e; false } }
+        }
+    }
+}

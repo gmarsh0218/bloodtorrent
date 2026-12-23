@@ -1,4 +1,4 @@
-/// BitTorrent v1 metainfo (`.torrent`, BEP 3, 12, 27) parser and path sanitizer.
+/// BitTorrent metainfo (`.torrent`, BEP 3, 12, 27, 52) parser and path sanitizer.
 namespace bt.metainfo
 
 /// Maximum allowed piece length: 256 MiB.
@@ -19,20 +19,27 @@ pub struct FileEntry {
     pub path: Vec<str>,
     pub length: u64,
     pub offset: u64,
+    pub pieces_root: Option<Sha256Hash> = .None,
+    pub piece_layer: Vec<u8> = [],
 }
 
-/// Validated metadata extracted from a BitTorrent v1 `.torrent` file.
+/// Validated metadata extracted from a BitTorrent `.torrent` file.
 @derive(Eq, Show)
 pub struct TorrentMeta {
+    /// SHA-1 for v1 and hybrid, truncated SHA-256 for pure v2.
     pub info_hash: [u8; 20],
+    pub info_hash_v2: Option<Sha256Hash> = .None,
     pub name: str,
     pub piece_length: u64,
+    /// Logical address space, including alignment gaps and any trailing hybrid padding.
     pub total_length: u64,
     pub pieces: Vec<u8>,
     pub files: Vec<FileEntry>,
     pub announce_tiers: Vec<Vec<str>>,
     pub is_private: bool,
     pub raw_info: Vec<u8>,
+    /// HTTP servers that hold the files themselves (BEP 19), for the caller to validate.
+    pub web_seeds: Vec<str> = [],
 }
 
 /// Typed errors produced while parsing and validating a `.torrent` file.
@@ -43,6 +50,9 @@ pub enum MetaError {
     InvalidFieldType,
     ConflictingFields,
     UnsupportedV2Only,
+    UnsupportedVersion,
+    BadPieceLayer,
+    HybridMismatch,
     BadPieceLength,
     BadPieceCount,
     BadLength,
@@ -52,9 +62,10 @@ pub enum MetaError {
     UnsafePath,
     DuplicatePath,
     PathConflict,
+    HashMismatch,
 }
 
-/// Parses and validates a BitTorrent v1 `.torrent` file from raw bencoded bytes.
+/// Parses and validates a BitTorrent `.torrent` file from raw bencoded bytes.
 pub fn parse(src: [u8]) -> TorrentMeta fails { MetaError } {
     let limits = bt.bencode.DecodeLimits {
         max_depth: MAX_BENCODE_DEPTH,
@@ -74,11 +85,61 @@ pub fn parse(src: [u8]) -> TorrentMeta fails { MetaError } {
 
     // Hash the exact raw bytes of `info` as received, never a re-encoding.
     let raw_info_slice = doc.raw(src, info_idx)
-    let info_hash = std.crypto.sha1(raw_info_slice)
+    let announce_tiers = parse_announce_tiers(doc, src)
+
+    let meta = parse_info_doc(doc, src, info_idx, raw_info_slice, announce_tiers)?
+    meta.web_seeds = parse_web_seeds(doc, src)
+    meta
+}
+
+/// Parses and validates a `TorrentMeta` from raw BEP 9 `info` dictionary bytes.
+///
+/// Accepts a 20-byte SHA-1 or the full 32-byte SHA-256, never a truncated SHA-256.
+pub fn parse_info(info: [u8], info_hash: [u8], trackers: Vec<Vec<str>>) -> TorrentMeta fails { MetaError } {
+    if info.len() >= (1u64 << 61) { fail MetaError.LengthOverflow }
+    if info_hash.len() == 32 {
+        let digest = std.crypto.sha256(info)
+        if digest[..] != info_hash { fail MetaError.HashMismatch }
+    } else {
+        let digest = std.crypto.sha1(info)
+        if digest[..] != info_hash { fail MetaError.HashMismatch }
+    }
+
+    let limits = bt.bencode.DecodeLimits {
+        max_depth: MAX_BENCODE_DEPTH,
+        max_items: MAX_BENCODE_ITEMS,
+        strict_order: false,
+    }
+    let doc = try {
+        bt.bencode.decode(info, limits)?
+    } catch {
+        err => fail MetaError.BadBencode { err }
+    }
+
+    if !(doc.node(0).kind is .Dict) { fail MetaError.InvalidFieldType }
+
+    let meta = parse_info_doc(doc, info, 0, info, trackers)?
+    if info_hash.len() == 32 && meta.info_hash_v2.is_none() { fail MetaError.HashMismatch }
+    if info_hash.len() == 20 && meta.pieces.is_empty() { fail MetaError.HashMismatch }
+    meta
+}
+
+priv fn parse_info_doc(
+    doc: bt.bencode.Doc,
+    src: [u8],
+    info_idx: u64,
+    raw_info_slice: [u8],
+    announce_tiers: Vec<Vec<str>>,
+) -> TorrentMeta fails { MetaError } {
     let raw_info: Vec<u8> = Vec.with_capacity_u8(raw_info_slice.len())
     raw_info.push_bytes(raw_info_slice)
 
-    let pieces_slice = extract_pieces(doc, src, info_idx)?
+    let v2 = if doc.get(src, info_idx, "meta version") is .Some(version) {
+        if !(doc.int(version) is .Some(2)) { fail MetaError.UnsupportedVersion }
+        true
+    } else {
+        false
+    }
     let piece_length = parse_piece_length(doc, src, info_idx)?
     let name = parse_preferred_component(doc, src, info_idx, "name.utf-8", "name")?
 
@@ -92,12 +153,42 @@ pub fn parse(src: [u8]) -> TorrentMeta fails { MetaError } {
     let files_opt = doc.get(src, info_idx, "files")
     if len_opt.is_some() && files_opt.is_some() { fail MetaError.ConflictingFields }
 
+    let tree: Vec<FileEntry> = []
+    let info_hash_v2: Option<Sha256Hash> = .None
+    if v2 {
+        let hash = std.crypto.sha256(raw_info_slice)
+        info_hash_v2 = .Some(Sha256Hash { bytes: hash })
+        let multi = files_opt.is_some()
+        tree = parse_tree(doc, src, info_idx, name, piece_length, multi)?
+        if doc.get(src, info_idx, "pieces").is_none() {
+            if multi || len_opt.is_some() { fail MetaError.HybridMismatch }
+            let last = tree.len() - 1
+            let total_length = tree[last].offset + tree[last].length
+            return TorrentMeta {
+                info_hash: truncated_hash(hash), info_hash_v2, name, piece_length, total_length,
+                pieces: [], files: tree, announce_tiers: announce_tiers.clone(), is_private, raw_info,
+            }
+        }
+    }
+
+    let pieces_slice = extract_pieces(doc, src, info_idx)?
     let (total_length, files) = if len_opt is .Some(len_idx) {
         parse_single_file(doc, len_idx, move name.clone())?
     } else if files_opt is .Some(files_idx) {
-        parse_multi_file(doc, src, files_idx, name)?
+        parse_multi_file(doc, src, files_idx, name, if v2 { piece_length } else { 0 })?
     } else {
         fail MetaError.MissingField
+    }
+
+    if v2 {
+        if files.len() != tree.len() { fail MetaError.HybridMismatch }
+        for i in 0..files.len() {
+            if files[i].path != tree[i].path || files[i].length != tree[i].length
+                || (files[i].length != 0 && files[i].offset != tree[i].offset) {
+                fail MetaError.HybridMismatch
+            }
+        }
+        files = move tree
     }
 
     // total_length > 0 and piece_length > 0 are already enforced above.
@@ -109,16 +200,15 @@ pub fn parse(src: [u8]) -> TorrentMeta fails { MetaError } {
     let pieces: Vec<u8> = Vec.with_capacity_u8(pieces_slice.len())
     pieces.push_bytes(pieces_slice)
 
-    let announce_tiers = parse_announce_tiers(doc, src)
-
     TorrentMeta {
-        info_hash,
+        info_hash: std.crypto.sha1(raw_info_slice),
+        info_hash_v2,
         name,
         piece_length,
         total_length,
         pieces,
         files,
-        announce_tiers,
+        announce_tiers: announce_tiers.clone(),
         is_private,
         raw_info,
     }
@@ -136,16 +226,20 @@ pub fn TorrentMeta.piece_count(m: TorrentMeta) -> u64 {
 pub fn TorrentMeta.piece_size(m: TorrentMeta, index: u64) -> u64 {
     let count = m.piece_count()
     if index >= count { return 0 }
+    if m.info_hash_v2.is_some() {
+        let .Some(piece) = m.piece_location(index) else { return 0 }
+        return piece.size
+    }
     if index + 1 < count { return m.piece_length }
     let rem = m.total_length % m.piece_length
     if rem == 0 { m.piece_length } else { rem }
 }
 
-/// 20-byte SHA-1 digest view for piece `index`.
+/// SHA-1 digest for this index, or an empty view if absent.
 pub fn TorrentMeta.piece_hash(m: TorrentMeta, index: u64) -> [u8] {
     let count = m.piece_count()
-    if index >= count || index > (std.u64.MAX - 20) / 20 {
-        return m.pieces.view_range(m.pieces.len(), m.pieces.len() + 1)
+    if index >= count || index >= m.pieces.len() / 20 {
+        return m.pieces.view_range(0, 0)
     }
     let start = index * 20
     m.pieces.view_range(start, start + 20)
@@ -153,9 +247,6 @@ pub fn TorrentMeta.piece_hash(m: TorrentMeta, index: u64) -> [u8] {
 
 priv fn extract_pieces(doc: bt.bencode.Doc, src: [u8], info_idx: u64) -> [u8] from { src } fails { MetaError } {
     let .Some(pieces_idx) = doc.get(src, info_idx, "pieces") else {
-        if doc.get(src, info_idx, "meta version") is .Some(mv_idx) {
-            if doc.int(mv_idx) is .Some(2) { fail MetaError.UnsupportedV2Only }
-        }
         if doc.get(src, info_idx, "file tree").is_some() {
             fail MetaError.UnsupportedV2Only
         }
@@ -203,10 +294,12 @@ priv fn parse_multi_file(
     src: [u8],
     files_idx: u64,
     root_name: str,
+    alignment: u64,
 ) -> (u64, Vec<FileEntry>) fails { MetaError } {
     let .Some(file_items) = doc.items(files_idx) else { fail MetaError.InvalidFieldType }
     if file_items.len() == 0 { fail MetaError.NoFiles }
 
+    if alignment != 0 && file_items.len() > 200000 { fail MetaError.LengthOverflow }
     let files: Vec<FileEntry> = Vec.with_capacity(file_items.len())
     let total: u64 = 0
 
@@ -236,6 +329,11 @@ priv fn parse_multi_file(
             entry_path.push(validate_path_component(comp_bytes)?)
         }
 
+        if alignment != 0 && is_padding(doc, src, f_idx)? {
+            if total % alignment == 0 || len != alignment - total % alignment { fail MetaError.HybridMismatch }
+            total += len
+            continue
+        }
         files.push(FileEntry { path: entry_path, length: len, offset: total })
         total = total + len
     }
@@ -381,6 +479,21 @@ priv fn parse_announce_tiers(doc: bt.bencode.Doc, src: [u8]) -> Vec<Vec<str>> {
         }
     }
     []
+}
+
+const MAX_WEB_SEEDS: u64 = 64
+
+/// `url-list` is one string or a list of them.
+priv fn parse_web_seeds(doc: bt.bencode.Doc, src: [u8]) -> Vec<str> {
+    let urls: Vec<str> = []
+    let .Some(at) = doc.get(src, 0, "url-list") else { return urls }
+    let entries: Vec<u64> = if doc.items(at) is .Some(list) { list } else { [at] }
+    for entry in entries {
+        let .Some(raw) = doc.bytes(src, entry) else { continue }
+        let .Some(url) = try_usable_url(raw) else { continue }
+        if urls.len() < MAX_WEB_SEEDS && !urls.contains(url) { urls.push(url) }
+    }
+    urls
 }
 
 priv fn try_usable_url(bytes: [u8]) -> Option<str> {

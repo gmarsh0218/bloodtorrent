@@ -1,0 +1,655 @@
+/// `bt-tui`: interactive terminal UI for managing multiple torrents concurrently.
+namespace bt.tui
+
+const TICK_NS: u64 = 1000000000
+const MAX_ENGINE_BATCH: u64 = 256
+/// The engine itself, two disk workers, the keeper, the announcer, the resolver and the port
+/// mapper, and two fetchers where there are web seeds.
+const TASKS_PER_TORRENT: u64 = 9
+
+/// Command-line options matching `apps/bt` plus multi-torrent and global limit flags.
+@derive(cli.Command)
+@cli.Command(name: "bt-tui")
+pub struct Args {
+    @cli.Command(short: "o", default: ".", help: "Directory to download into")
+    pub out: str,
+    @cli.Command(short: "p", default: "6881", help: "TCP port for the first torrent (others use 0)")
+    pub port: u64,
+    @cli.Command(default: "8", help: "Upload slots per torrent")
+    pub slots: u64,
+    @cli.Command(help: "Global download limit in bytes/s (supports K/M/G suffix, 0 = unlimited)")
+    pub max_down: Option<str>,
+    @cli.Command(help: "Global upload limit in bytes/s (supports K/M/G suffix, 0 = unlimited)")
+    pub max_up: Option<str>,
+    @cli.Command(help: "Let trackers be on private and loopback addresses")
+    pub allow_private_trackers: bool,
+    @cli.Command(help: "Do not join the DHT; rely on trackers and peers alone")
+    pub no_dht: bool,
+    @cli.Command(help: "Use TCP only, without uTP")
+    pub no_utp: bool,
+    @cli.Command(default: "accept", help: "Protocol obfuscation: off, accept, prefer or require")
+    pub encryption: str,
+    @cli.Command(help: "Do not look for peers on the local network")
+    pub no_lan: bool,
+    @cli.Command(help: "Do not ask the router to forward ports")
+    pub no_map: bool,
+    @cli.Command(default: "", help: "Resume database file (default: bloodtorrent/resume.db in XDG/HOME state dir)")
+    pub state: str,
+    @cli.Command(help: "Neither read nor write remembered torrents or resume progress")
+    pub no_resume: bool,
+    @cli.Command(positional: true, help: "Zero or more .torrent files or magnet links")
+    pub torrents: Vec<str>,
+}
+
+/// Validated launch configuration derived from CLI arguments.
+pub struct LaunchConfig {
+    pub out_dir: str,
+    pub first_port: u16,
+    pub slots: u64,
+    pub max_down_override: Option<u64>,
+    pub max_up_override: Option<u64>,
+    pub allow_private_trackers: bool,
+    pub dht: bool,
+    pub utp: bool,
+    pub encryption: bt.engine.Encryption,
+    pub lan: bool,
+    pub map_port: bool,
+    pub state_path: str,
+    pub list_path: str,
+    pub torrents: Vec<str>,
+}
+
+/// Validates parsed CLI flags into a `LaunchConfig` or returns a user-facing error.
+pub fn validate_args(args: Args, default_state_path: str) -> Result<LaunchConfig, str> {
+    if args.port > 65535 { return .Err("--port must be at most 65535") }
+    if args.slots == 0 { return .Err("--slots must be at least 1") }
+    let max_down_override: Option<u64> = match args.max_down {
+        .None => .None,
+        .Some(raw) => match parse_rate_limit(raw) {
+            .Ok(v) => .Some(v),
+            .Err(msg) => return .Err("--max-down: $msg"),
+        }
+    }
+    let max_up_override: Option<u64> = match args.max_up {
+        .None => .None,
+        .Some(raw) => match parse_rate_limit(raw) {
+            .Ok(v) => .Some(v),
+            .Err(msg) => return .Err("--max-up: $msg"),
+        }
+    }
+    let state_path = if args.no_resume {
+        ""
+    } else if !args.state.is_empty() {
+        args.state.clone()
+    } else {
+        default_state_path
+    }
+    let list_path = list_path_for_state(state_path)
+    let encryption = match args.encryption {
+        "off" => bt.engine.Encryption.Off,
+        "accept" => bt.engine.Encryption.Accept,
+        "prefer" => bt.engine.Encryption.Prefer,
+        "require" => bt.engine.Encryption.Require,
+        _ => return .Err("--encryption must be off, accept, prefer or require"),
+    }
+    .Ok(LaunchConfig {
+        out_dir: args.out.clone(),
+        first_port: args.port.to_u16(),
+        slots: args.slots,
+        max_down_override,
+        max_up_override,
+        allow_private_trackers: args.allow_private_trackers,
+        dht: !args.no_dht,
+        utp: !args.no_utp,
+        encryption,
+        lan: !args.no_lan,
+        map_port: !args.no_map,
+        state_path,
+        list_path,
+        torrents: args.torrents.clone(),
+    })
+}
+
+priv fn default_state() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(dir) {
+        if dir.starts_with("/") { return "$dir/bloodtorrent/resume.db" }
+    }
+    if std.sys.Env.var("HOME") is .Some(dir) {
+        if !dir.is_empty() { return "$dir/.local/state/bloodtorrent/resume.db" }
+    }
+    ""
+}
+
+priv fn join_meta_path(parts: [str]) -> str {
+    let out = std.text.with_capacity(64)
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn build_torrent_from_bytes(
+    id: u64,
+    raw: [u8],
+    out_dir: str,
+    paused: bool,
+    priority: Priority,
+    file_pris: [u8],
+) -> Result<(bt.engine.Want, TorrentEntry), str> {
+    let meta = bt.metainfo.parse(raw) catch { e => return .Err("unusable torrent: ${std.text.show(e)}") }
+    let hash_hex = format_info_hash(meta.info_hash)
+    let files: Vec<FileItem> = []
+    for i in 0..meta.files.len() {
+        let f = meta.files[i]
+        let fp = if i < file_pris.len() { FilePriority.from_u8(file_pris[i]) } else { FilePriority.Normal }
+        files.push(FileItem {
+            path: sanitize_display(join_meta_path(f.path.view_of())),
+            length: f.length,
+            priority: fp,
+        })
+    }
+    let name = sanitize_display(meta.name)
+    let total_len = meta.total_length
+    let pieces = std.num.max(1, meta.piece_count())
+    let entry = TorrentEntry {
+        id,
+        info_hash_hex: hash_hex,
+        name,
+        out_dir: out_dir.clone(),
+        is_magnet: false,
+        magnet_uri: "",
+        raw_torrent: raw.to_vec(),
+        priority,
+        state: if paused { TorrentStateKind.Paused } else { TorrentStateKind.Checking },
+        status: bt.engine.Status {
+            pieces,
+            have: 0,
+            peers: 0,
+            downloaded: 0,
+            uploaded: 0,
+            bytes_left: total_len,
+            total_length: total_len,
+            wanted_left: total_len,
+            fetching: false,
+            paused,
+        },
+        files,
+        paused,
+        running: true,
+    }
+    .Ok((bt.engine.Want.Torrent { meta }, entry))
+}
+
+priv fn build_torrent_from_magnet(
+    id: u64,
+    uri: str,
+    out_dir: str,
+    paused: bool,
+    priority: Priority,
+) -> Result<(bt.engine.Want, TorrentEntry), str> {
+    let link = bt.metainfo.parse_magnet(uri) catch { e => return .Err("unusable magnet link: ${std.text.show(e)}") }
+    let hash_hex = format_info_hash(link.info_hash)
+    let name = sanitize_display(link.name ?? "magnet-${hash_hex[0..8]}")
+    let entry = TorrentEntry {
+        id,
+        info_hash_hex: hash_hex,
+        name,
+        out_dir: out_dir.clone(),
+        is_magnet: true,
+        magnet_uri: uri.clone(),
+        raw_torrent: [],
+        priority,
+        state: if paused { TorrentStateKind.Paused } else { TorrentStateKind.Fetching },
+        status: bt.engine.Status {
+            fetching: true,
+            paused,
+        },
+        paused,
+        running: true,
+    }
+    .Ok((bt.engine.Want.Magnet { link }, entry))
+}
+
+priv fn load_source(id: u64, source: str, out_dir: str) -> Result<(bt.engine.Want, TorrentEntry), str> needs { std.sys.Fs } {
+    if std.bytes.eq_ignore_ascii_case(source, 0, std.num.min(source.len(), 7), "magnet:") {
+        return build_torrent_from_magnet(id, source, out_dir, false, Priority.Normal)
+    }
+    let raw = std.sys.Fs.read(source) catch { e => return .Err("$source: ${e.kind.message()}") }
+    build_torrent_from_bytes(id, raw, out_dir, false, Priority.Normal, [])
+}
+
+priv fn has_info_hash(torrents: [TorrentEntry], hash_hex: str) -> bool {
+    for t in torrents {
+        if t.info_hash_hex == hash_hex { return true }
+    }
+    false
+}
+
+priv fn make_setup(cfg: LaunchConfig, out_dir: str, port: u16) -> bt.engine.Setup {
+    bt.engine.Setup {
+        root: out_dir.clone(),
+        options: bt.engine.Options {
+            listen: std.sys.SocketAddr.unspecified(port),
+            upload_slots: cfg.slots,
+            dht: cfg.dht,
+            utp: cfg.utp,
+            encryption: cfg.encryption,
+        },
+        peers: [],
+        dht_nodes: [],
+        lan: cfg.lan,
+        map_port: cfg.map_port,
+        http: bt.tracker_http.HttpOptions { allow_private_ips: cfg.allow_private_trackers },
+        state: cfg.state_path.clone(),
+    }
+}
+
+priv fn push_orders_to_handles(st: AppState, handles: [EngineHandle], ids: [u64]) {
+    for target_id in ids {
+        let orders_opt: Option<bt.engine.Orders> = for t in st.torrents {
+            if t.id == target_id { break .Some(t.to_orders()) }
+        } else {
+            .None
+        }
+        let .Some(orders) = move orders_opt else { continue }
+        for i in 0..handles.len() {
+            if handles[i].id == target_id {
+                handles[i].set_orders(move orders)
+                break
+            }
+        }
+    }
+}
+
+priv fn stop_handle_by_id(handles: [EngineHandle], target_id: u64) {
+    for i in 0..handles.len() {
+        if handles[i].id == target_id {
+            handles[i].request_stop()
+            break
+        }
+    }
+}
+
+priv fn stop_all_handles(handles: [EngineHandle]) {
+    for i in 0..handles.len() {
+        handles[i].request_stop()
+    }
+}
+
+priv fn save_if_enabled(cfg: LaunchConfig, mut st: AppState) needs { std.sys.Fs } {
+    if cfg.list_path.is_empty() { return }
+    save_list(cfg.list_path, st.to_persisted()) catch {
+        e => st.status_notice = sanitize_display("cannot save torrent list: ${e.kind.message()}")
+    }
+}
+
+priv fn left_wait_ns(deadline: u64, now: u64) -> i64 {
+    if deadline == 0 { return -1i64 }
+    if deadline <= now { return 0i64 }
+    let diff = deadline - now
+    if diff > 9223372036854775807u64 { 9223372036854775807i64 } else { diff.to_i64() }
+}
+
+priv fn send_launch(ch: std.sync.Channel<EngineLaunch>, move launch: EngineLaunch) {
+    match ch.send(move launch) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let EngineLaunch { orders, .. } = move item
+            std.sync.Shared.release_mutex(move orders)
+        }
+    }
+}
+
+priv fn min_dl(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else if a < b { a } else { b }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, bt.tls_ffi.Native,
+    } {
+        let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
+        let cfg = match validate_args(args, default_state()) {
+            .Ok(c) => c,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("bt-tui: $problem")
+                return 1
+            }
+        }
+        run_tui(cfg)
+    }
+}
+
+priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, bt.tls_ffi.Native,
+    std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup,
+} {
+    // Open signal watcher before opening the host or forking any worker tasks so all threads inherit the mask.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        e => {
+            std.sys.Stdio.eprintln("bt-tui: cannot watch signals: ${e.kind.message()}")
+            return 1
+        }
+    }
+    defer { let _ = std.sys.Signals.close(move signals) ?? () }
+    let sig_fd: i32 = match std.sys.Signals.poll_fd(signals) {
+        .Some(bfd) => std.os.BorrowedFd.raw_fd(bfd),
+        .None => -1i32,
+    }
+
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: true,
+        title: "bloodtorrent",
+    }
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("bt-tui: cannot open wake channel (${wch.status()})")
+        return 1
+    }
+
+    let h = tui.open_host(run_cfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        std.sys.Stdio.eprintln("bt-tui: requires an interactive terminal (TTY)")
+        return 1
+    }
+
+    let ws = h.size()
+    let init_cols = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+    let init_rows = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<UiMsg>(init_cols, init_rows, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(ws)
+
+    let (saved_list, load_warn) = load_list(cfg.list_path)
+    let st = AppState {
+        global_max_down: cfg.max_down_override ?? saved_list.max_down,
+        global_max_up: cfg.max_up_override ?? saved_list.max_up,
+        status_notice: load_warn ?? "",
+        default_out_dir: cfg.out_dir.clone(),
+    }
+
+    let next_id: u64 = 1
+    let pending_launches: Vec<(bt.engine.Want, bt.engine.Setup, bt.engine.Orders, u64)> = []
+
+    // 1. Load remembered torrents first.
+    for item in saved_list.torrents {
+        let pri = Priority.from_u8(item.priority)
+        let built = if item.is_magnet {
+            build_torrent_from_magnet(next_id, item.magnet_uri, item.out_dir, item.paused, pri)
+        } else {
+            let raw = decode_torrent_hex(item.torrent_hex) catch { std.Malformed { .. } => continue }
+            build_torrent_from_bytes(next_id, raw, item.out_dir, item.paused, pri, item.file_priorities.view_of())
+        }
+        let .Ok((want, entry)) = move built else { continue }
+        if has_info_hash(st.torrents.view_of(), entry.info_hash_hex) { continue }
+        let port = if pending_launches.is_empty() { cfg.first_port } else { 0u16 }
+        let setup = make_setup(cfg, entry.out_dir, port)
+        let orders = entry.to_orders()
+        let tid = entry.id
+        st.torrents.push(entry)
+        st.alive_engines += 1
+        pending_launches.push((want, setup, orders, tid))
+        next_id += 1
+    }
+
+    // 2. Load positional CLI torrents (deduplicated by info_hash).
+    for src in cfg.torrents {
+        let built = load_source(next_id, src, cfg.out_dir)
+        match move built {
+            .Err(problem) => {
+                if st.status_notice.is_empty() {
+                    st.status_notice = sanitize_display(problem)
+                }
+            }
+            .Ok((want, entry)) => {
+                if !has_info_hash(st.torrents.view_of(), entry.info_hash_hex) {
+                    let port = if pending_launches.is_empty() { cfg.first_port } else { 0u16 }
+                    let setup = make_setup(cfg, entry.out_dir, port)
+                    let orders = entry.to_orders()
+                    let tid = entry.id
+                    st.torrents.push(entry)
+                    st.alive_engines += 1
+                    pending_launches.push((want, setup, orders, tid))
+                    next_id += 1
+                }
+            }
+        }
+    }
+
+    // Each engine keeps up to this many threads blocked. Beyond the pool's limit some would wait
+    // for others to end, so say so rather than stall in silence.
+    let carrier_cap = std.tasks.Tasks.carrier_limit()
+    let needed_carriers = st.torrents.len() * TASKS_PER_TORRENT + 2
+    if needed_carriers > carrier_cap && st.status_notice.is_empty() {
+        st.status_notice = "warning: ${st.torrents.len()} torrents need ~${needed_carriers} pool threads (limit ${carrier_cap})"
+    }
+
+    let ui_ch: std.sync.Channel<EngineEvent> = std.sync.Channel.new(512)
+    defer std.sync.Channel.release(move ui_ch)
+    let base_tx = ui_ch.sink()
+    defer std.sync.Sink.release(move base_tx)
+    let launch_ch: std.sync.Channel<EngineLaunch> = std.sync.Channel.unbounded<EngineLaunch>()
+    defer std.sync.Channel.close_drain(move launch_ch, { move item =>
+        let EngineLaunch { orders, .. } = move item
+        std.sync.Shared.release_mutex(move orders)
+    })
+    let launch_rx = launch_ch.with_receiver() { r => r.share() }
+    defer std.sync.Receiver.release(move launch_rx)
+    let waker = wch.waker()
+
+    let exit_code: u8 = 0
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(64)
+
+    scope {
+        let handles: Vec<EngineHandle> = Vec.new_linear()
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+
+        for launch in move pending_launches {
+            let (want, setup, orders, tid) = move launch
+            let shared_orders = std.sync.Shared.new_mutex(orders)
+            let handle = EngineHandle { id: tid, orders: shared_orders.share() }
+            handles.push_linear(move handle)
+            send_launch(launch_ch, EngineLaunch { id: tid, want: move want, setup, orders: move shared_orders })
+            let t = fork { spawn_engine_task(launch_rx.share(), base_tx.share(), waker) }
+            tasks.push_linear(move t)
+        }
+
+        let next_tick = h.now() + TICK_NS
+        let quit_loop = false
+
+        while !quit_loop && h.is_tty() {
+            // 1. Drain engine reports and finished notices without blocking UI.
+            let drained: u64 = 0
+            while drained < MAX_ENGINE_BATCH {
+                let got = ui_ch.try_recv()
+                match move got {
+                    .Err(_) => break,
+                    .Ok(ev) => {
+                        let msg = match move ev {
+                            .Reported { id, report } => AppMsg.EngineReported { id, report },
+                            .Finished { id, error } => AppMsg.EngineFinished { id, error },
+                        }
+                        let fx = update(mut st, move msg)
+                        rt.mark_dirty()
+                        if fx.quit_now { quit_loop = true; break }
+                        drained += 1
+                    }
+                }
+            }
+            if quit_loop { break }
+
+            // 2. Apply 1-second rate history & proportional limit allocation tick.
+            let now_tick = h.now()
+            if now_tick >= next_tick {
+                next_tick = now_tick + TICK_NS
+                let fx = update(mut st, AppMsg.Tick1s)
+                if !fx.push_orders.is_empty() {
+                    push_orders_to_handles(st, handles.view_linear(), fx.push_orders.view_of())
+                }
+                rt.mark_dirty()
+            }
+
+            if rt.modes.want != 0 {
+                if !h.apply(mut rt.modes) { exit_code = 1; break }
+            }
+
+            // 3. Render & flush if dirty.
+            if rt.is_dirty() {
+                let now_r = h.now()
+                let _ = rt.render_with_canvas(now_r, |mut v| {
+                    draw(st, mut v)
+                }, |d, l, mut g| {
+                    paint_rate_graph(st, rt.theme, d, l, mut g)
+                })
+                if !rt.flush(mut h) { exit_code = 1; break }
+            }
+
+            // 4. Wait for terminal input, resize, wake pipe, signal fd, or next 1s tick.
+            let dl = min_dl(next_tick, rt.keys.wait_deadline(0u64))
+            rt.compact_rx()
+            let wait_ns = if drained == MAX_ENGINE_BATCH { 0i64 } else { left_wait_ns(dl, h.now()) }
+            let ready = wch.wait_host(mut h, sig_fd, wait_ns)
+            if ready < 0 { exit_code = 1; break }
+
+            if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+                let cur_ws = h.size()
+                if cur_ws.ws_col > 0 && cur_ws.ws_row > 0 {
+                    rt.resize(cur_ws.ws_col, cur_ws.ws_row)
+                    rt.note_host_size(cur_ws)
+                }
+            }
+
+            if (ready & terminal.WAIT_EXTRA) != 0 {
+                // Drain signalfd and trigger clean shutdown.
+                while (try std.sys.Signals.try_recv(signals)).is_ok() {
+                    let s = try std.sys.Signals.try_recv(signals)
+                    if !(s is .Ok(.Some(_))) { break }
+                }
+                let fx = update(mut st, AppMsg.RequestQuit)
+                if fx.stop_all { stop_all_handles(handles.view_linear()) }
+                if fx.save_list { save_if_enabled(cfg, mut st) }
+                rt.mark_dirty()
+                if fx.quit_now { quit_loop = true }
+            }
+
+            if quit_loop { break }
+
+            let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+            let ev_now = h.now()
+            let key_due = rt.keys.deadline != 0 && ev_now >= rt.keys.deadline
+            if input_ready || key_due {
+                events.clear()
+                if (ready & terminal.WAIT_INPUT) != 0 {
+                    let got_bytes = h.read(if ev_now == 0 { 1u64 } else { ev_now }, mut scratch)
+                    if got_bytes < 0 && got_bytes != terminal.HOST_READ_SHORT_BUF {
+                        exit_code = 1
+                        break
+                    }
+                    let slice = if got_bytes > 0 { scratch[0..got_bytes.to_u64()] } else { b"" }
+                    rt.step_host_bytes(slice, h.last_read_was_report(), ev_now, mut events)
+                } else {
+                    rt.step_host_bytes(b"", false, ev_now, mut events)
+                }
+                h.sync_input_deadline(rt.keys.deadline)
+
+                for ev in events.view_of() {
+                    let routed = rt.route_event(ev)
+                    let app_msg: Option<AppMsg> = match routed {
+                        .Some(ix) => match rt.msg_at(ix) {
+                            .Some(.SelectTorrent { idx }) => {
+                                st.selected = idx
+                                st.file_selected = 0
+                                .None
+                            }
+                            .Some(.SelectFile { idx }) => {
+                                st.file_selected = idx
+                                .None
+                            }
+                            .Some(.AddSubmit) => .Some(AppMsg.SubmitAdd),
+                            .Some(.RemoveConfirm) => .Some(AppMsg.ConfirmRemove),
+                            .Some(.LimitsSubmit) => .Some(AppMsg.SubmitLimits),
+                            .Some(.ModalCancel) => .Some(AppMsg.CloseModal),
+                            .None => .None,
+                        },
+                        .None => handle_terminal_event(st, ev, rt.rx.view_of()),
+                    }
+                    if app_msg is .Some(m) {
+                        let fx = update(mut st, move m)
+                        rt.mark_dirty()
+                        if fx.add_source is .Some(raw_src) {
+                            let tid = next_id
+                            match load_source(tid, raw_src, cfg.out_dir) {
+                                .Err(problem) => {
+                                    let _ = update(mut st, AppMsg.AddFailed { detail: problem })
+                                }
+                                .Ok((want, entry)) => {
+                                    if has_info_hash(st.torrents.view_of(), entry.info_hash_hex) {
+                                        let _ = update(mut st, AppMsg.AddFailed { detail: "torrent is already in the list" })
+                                    } else {
+                                        let port = if handles.is_empty_linear() { cfg.first_port } else { 0u16 }
+                                        let setup = make_setup(cfg, entry.out_dir, port)
+                                        let orders = entry.to_orders()
+                                        let fx2 = update(mut st, AppMsg.TorrentAdded { entry })
+                                        next_id += 1
+                                        let shared_orders = std.sync.Shared.new_mutex(orders)
+                                        let handle = EngineHandle { id: tid, orders: shared_orders.share() }
+                                        handles.push_linear(move handle)
+                                        send_launch(launch_ch, EngineLaunch { id: tid, want: move want, setup, orders: move shared_orders })
+                                        let t = fork { spawn_engine_task(launch_rx.share(), base_tx.share(), waker) }
+                                        tasks.push_linear(move t)
+                                        if !fx2.push_orders.is_empty() {
+                                            push_orders_to_handles(st, handles.view_linear(), fx2.push_orders.view_of())
+                                        }
+                                        if fx2.save_list { save_if_enabled(cfg, mut st) }
+                                    }
+                                }
+                            }
+                        }
+                        if fx.stop_torrent is .Some(stop_id) {
+                            stop_handle_by_id(handles.view_linear(), stop_id)
+                        }
+                        if fx.stop_all {
+                            stop_all_handles(handles.view_linear())
+                        }
+                        if !fx.push_orders.is_empty() {
+                            push_orders_to_handles(st, handles.view_linear(), fx.push_orders.view_of())
+                        }
+                        if fx.save_list {
+                            save_if_enabled(cfg, mut st)
+                        }
+                        if fx.quit_now {
+                            quit_loop = true
+                            break
+                        }
+                    } else if routed.is_none() {
+                        if ev is terminal.Event.Resize { .. } || ev is terminal.Event.Focus { .. } {
+                            rt.mark_dirty()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ensure every engine stops before leaving scope and joining tasks.
+        stop_all_handles(handles.view_linear())
+        handles.drain_with() { move eh => EngineHandle.release(move eh) }
+        tasks.drain_with() { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    save_if_enabled(cfg, mut st)
+    let hc = terminal.Host.close(move h)
+    if hc != 0 && exit_code == 0 { exit_code = 1 }
+    exit_code
+}

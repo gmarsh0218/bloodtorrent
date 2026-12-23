@@ -1,0 +1,120 @@
+/// Atomic persistence for the remembered torrent list stored next to the resume database.
+namespace bt.tui
+
+pub const PERSIST_VERSION: u32 = 1
+
+/// Maximum persisted file size read on startup (16 MiB) to guard against corrupt huge files.
+const MAX_LIST_FILE_BYTES: u64 = 16777216
+
+/// One remembered torrent entry.
+@derive(std.Json, Eq, Show)
+pub struct PersistedTorrent {
+    pub is_magnet: bool = false,
+    pub magnet_uri: str = "",
+    pub torrent_hex: str = "",
+    pub out_dir: str = ".",
+    pub paused: bool = false,
+    pub priority: u8 = 1,
+    pub file_priorities: Vec<u8> = [],
+}
+
+/// Top-level persisted torrent list and global limit preferences.
+@derive(std.Json, Eq, Show)
+pub struct PersistedList {
+    pub version: u32 = PERSIST_VERSION,
+    pub max_down: u64 = 0,
+    pub max_up: u64 = 0,
+    pub torrents: Vec<PersistedTorrent> = [],
+}
+
+/// Path to the torrent-list file stored beside `state_path`, or `""` when persistence is disabled.
+pub fn list_path_for_state(state_path: str) -> str {
+    if state_path.is_empty() { "" } else { "${state_path}.torrents" }
+}
+
+/// Hex-encodes raw `.torrent` bytes for storage.
+pub fn encode_torrent_hex(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    for byte in raw { b.push_hex(byte.to_u64(), 2, std.enc.Case.Lower) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Decodes hex-encoded `.torrent` bytes, failing `std.Malformed` on odd length or invalid hex.
+pub fn decode_torrent_hex(hex: str) -> Vec<u8> fails { std.Malformed } {
+    if hex.len() % 2 != 0 { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.zeroed(hex.len() / 2).into_vec()
+    let n = std.enc.hex_decode(hex, mut out)?
+    if n != out.len() { fail std.Malformed { at: n } }
+    out
+}
+
+/// Atomically writes `list` to `path`, creating parent directories when needed.
+pub fn save_list(path: str, list: PersistedList) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let encoded = std.json.encode(list)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+}
+
+/// Loads `PersistedList` from `path`. Missing or corrupt files are tolerated and return an empty
+/// list plus an optional warning note; individually corrupt torrent entries are skipped.
+pub fn load_list(path: str) -> (PersistedList, Option<str>) needs { std.sys.Fs } {
+    if path.is_empty() { return (PersistedList {}, .None) }
+    let raw = std.sys.Fs.read(path) catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound { return (PersistedList {}, .None) }
+            return (PersistedList {}, .Some("cannot read saved torrent list: ${e.kind.message()}"))
+        }
+    }
+    if raw.len() > MAX_LIST_FILE_BYTES {
+        return (PersistedList {}, .Some("saved torrent list too large; starting empty"))
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => return (PersistedList {}, .Some("corrupt saved torrent list (invalid UTF-8); starting empty"))
+    }
+    let decoded = std.json.decode<PersistedList>(text) catch {
+        std.json.Bad { .. } => return (PersistedList {}, .Some("corrupt saved torrent list (invalid JSON); starting empty"))
+    }
+    if decoded.version != PERSIST_VERSION {
+        return (PersistedList {}, .Some("unsupported saved torrent list version; starting empty"))
+    }
+
+    let valid: Vec<PersistedTorrent> = []
+    let skipped: u64 = 0
+    for item in move decoded.torrents {
+        if validate_entry(item) {
+            valid.push(move item)
+        } else {
+            skipped += 1
+        }
+    }
+    let note: Option<str> = if skipped > 0 {
+        .Some("ignored $skipped corrupt entry(s) in saved torrent list")
+    } else {
+        .None
+    }
+    (PersistedList {
+        version: PERSIST_VERSION,
+        max_down: decoded.max_down,
+        max_up: decoded.max_up,
+        torrents: valid,
+    }, note)
+}
+
+priv fn validate_entry(item: PersistedTorrent) -> bool {
+    if item.out_dir.is_empty() { return false }
+    if item.is_magnet {
+        let parsed = try bt.metainfo.parse_magnet(item.magnet_uri)
+        match parsed {
+            .Ok(link) => link.has_v1,
+            .Err(_) => false,
+        }
+    } else {
+        if item.torrent_hex.is_empty() { return false }
+        let raw = decode_torrent_hex(item.torrent_hex) catch { std.Malformed { .. } => return false }
+        (try bt.metainfo.parse(raw)).is_ok()
+    }
+}

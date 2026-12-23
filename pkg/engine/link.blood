@@ -1,0 +1,348 @@
+/// How bytes reach a peer: over TCP or uTP (BEP 29), in the clear or obfuscated (MSE/PE), and no
+/// faster than allowed. The rest of the engine only sees each connection's `rx` and `tx` buffers.
+namespace bt.engine
+
+/// Marks a connection carried by uTP, which has no descriptor of its own.
+const NO_FD: i32 = -1
+/// How long a peer has to answer over uTP before we try TCP.
+const UTP_TIMEOUT: u64 = 3 * SECOND
+/// How often traffic held back by a limit is let through.
+const PACE_NS: u64 = 25000000
+
+/// Whether connections are obfuscated. It hides the protocol from casual filters, nothing more.
+@derive(Copy, Eq, Show)
+pub enum Encryption {
+    Off,
+    /// Use it when the peer insists.
+    Accept,
+    /// Try it first.
+    Prefer,
+    Require,
+}
+
+@derive(Copy, Eq)
+enum Veil { Undecided, Shaking, Settled }
+
+struct UtpLink {
+    /// The connection this carries, or 0 once that is gone and only the goodbye remains.
+    id: u64,
+    to: std.sys.SocketAddr,
+    conn: bt.utp.Conn,
+}
+
+/// A byte allowance that grows with time; `rate` 0 means no limit.
+@derive(Copy)
+struct Pace {
+    rate: u64 = 0,
+    tokens: u64 = 0,
+    /// Bytes that came unasked beyond the allowance, to be made up for first.
+    debt: u64 = 0,
+    at_ns: u64 = 0,
+}
+
+fn Pace.set(mut p: Pace, rate: u64) {
+    if p.rate == rate { return }
+    p.rate = rate
+    p.tokens = std.num.min(p.tokens, rate)
+    p.debt = 0
+}
+
+fn Pace.refill(mut p: Pace, now: u64) {
+    let elapsed = std.num.min(now - p.at_ns, SECOND)
+    if p.rate == 0 {
+        p.at_ns = now
+        return
+    }
+    // Slow limits must still add up, so time that earned nothing yet is kept.
+    let rate = std.num.min(p.rate, 1 << 34)
+    let earned = rate / 1000 * (elapsed / 1000) / 1000 + rate % 1000 * (elapsed / 1000) / 1000000
+    if earned == 0 && elapsed < SECOND { return }
+    p.at_ns = now
+    let repaid = std.num.min(earned, p.debt)
+    p.debt -= repaid
+    earned -= repaid
+    // At least one block, or a slow limit could never pass one.
+    p.tokens = std.num.min(p.tokens + earned, std.num.max(rate / 5, bt.wire.BLOCK_LEN + 64))
+}
+
+fn Pace.allowance(p: Pace) -> u64 { if p.rate == 0 { std.u64.MAX } else { p.tokens } }
+
+fn Pace.spend(mut p: Pace, bytes: u64) {
+    if p.rate == 0 { return }
+    if bytes > p.tokens { p.debt += bytes - p.tokens }
+    p.tokens -= std.num.min(p.tokens, bytes)
+}
+
+/// 32 unpredictable bytes. Sockets are too many and too brief to ask the system for each.
+fn Engine.draw(mut e: Engine) -> [u8; 32] {
+    e.draws += 1
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(e.secret)
+    input.push_u64_be(e.draws)
+    std.crypto.sha256(input)
+}
+
+priv fn Engine.draw_u16(mut e: Engine) -> u16 {
+    let d = e.draw()
+    d[0].to_u16() << 8 | d[1].to_u16()
+}
+
+priv fn Engine.draw_exponent(mut e: Engine) -> [u8; 20] {
+    let d = e.draw()
+    let out = [0u8; 20]
+    for i in 0..20 { out[i] = d[i] }
+    out
+}
+
+/// Up to 127 random bytes, so the handshake has no fixed length to recognise.
+priv fn Engine.draw_pad(mut e: Engine) -> Vec<u8> {
+    let pad: Vec<u8> = []
+    let want = (e.draw()[0] & 127).to_u64()
+    while pad.len() < want { pad.push_bytes(e.draw()) }
+    pad.truncate(want)
+    pad
+}
+
+/// Queues our half of the greeting to a peer we dialed.
+fn Engine.speak_first(mut e: Engine, i: u64, veiled: bool) {
+    let hello = std.bytes.Bytes.new()
+    e.push_greeting(mut hello)
+    if !veiled {
+        e.conns[i].tx.push_bytes(hello)
+        e.conns[i].veil = Veil.Settled
+        return
+    }
+    let offer: u8 = if e.options.encryption is .Require { 2 } else { 3 }
+    let (exponent, pad_a, pad_c) = (e.draw_exponent(), e.draw_pad(), e.draw_pad())
+    // Only a zero exponent can fail, which chance will not produce; the peer then hears nothing.
+    if (try bt.mse.Handshake.initiate(e.info_hash, exponent, pad_a, pad_c, offer, hello)) is .Ok(h) { e.start_shaking(i, h) }
+}
+
+priv fn Engine.start_shaking(mut e: Engine, i: u64, move h: bt.mse.Handshake) {
+    e.conns[i].tx.push_bytes(h.take_send())
+    e.conns[i].sealed = e.conns[i].tx.len()
+    e.conns[i].veil = Veil.Shaking
+    e.conns[i].shake = .Some(move h)
+}
+
+/// Makes sense of the bytes that arrived at `from` in the peer's buffer. False if they make none.
+fn Engine.unveil(mut e: Engine, i: u64, from: u64) -> bool {
+    if e.conns[i].veil is .Settled {
+        let end = e.conns[i].rx.len()
+        return (try e.conns[i].receive.apply(mut e.conns[i].rx, from, end)).is_ok()
+    }
+    if e.conns[i].veil is .Undecided {
+        let .Some(plain) = bt.mse.looks_like_plain(e.conns[i].rx) else { return true }
+        if plain {
+            e.conns[i].veil = Veil.Settled
+            return !(e.options.encryption is .Require)
+        }
+        if e.options.encryption is .Off { return false }
+        let policy = match e.options.encryption {
+            .Off | .Accept => bt.mse.Policy.PreferPlaintext,
+            .Prefer => bt.mse.Policy.PreferRc4,
+            .Require => bt.mse.Policy.RequireRc4,
+        }
+        let (exponent, pad_b, pad_d) = (e.draw_exponent(), e.draw_pad(), e.draw_pad())
+        let .Ok(h) = (try bt.mse.Handshake.respond(exponent, pad_b, pad_d, [e.info_hash], policy)) else { return false }
+        e.start_shaking(i, h)
+    }
+    let shake = std.mem.replace(mut e.conns[i].shake, .None)
+    let .Some(h) = move shake else { return false }
+    let rx = std.mem.take(mut e.conns[i].rx)
+    let fed = try h.feed(rx)
+    e.conns[i].tx.push_bytes(h.take_send())
+    e.conns[i].sealed = e.conns[i].tx.len()
+    match move fed {
+        .Err(_) => false,
+        .Ok(.None) => {
+            e.conns[i].shake = .Some(move h)
+            true
+        }
+        .Ok(.Some(outcome)) => {
+            let bt.mse.Outcome { send, receive, initial_payload, leftover, .. } = move outcome
+            initial_payload.push_bytes(leftover)
+            e.conns[i].rx = initial_payload
+            e.conns[i].send = send
+            e.conns[i].receive = receive
+            e.conns[i].veil = Veil.Settled
+            true
+        }
+    }
+}
+
+fn Engine.utp_index(e: Engine, id: u64) -> Option<u64> {
+    for k in 0..e.utps.len() { if e.utps[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// Moves up to `max` bytes from the peer's transport to its buffer.
+fn Engine.pull(mut e: Engine, i: u64, max: u64) -> Moved needs { std.sys.Net } {
+    if e.conns[i].fd != NO_FD { return fd_recv(e.conns[i].fd, mut e.conns[i].rx, max) }
+    let .Some(k) = e.utp_index(e.conns[i].id) else { return Moved.Closed }
+    let bytes = e.utps[k].conn.read(mut e.conns[i].rx, max)
+    if bytes > 0 { return Moved.Moved { bytes } }
+    if e.utps[k].conn.state() is .Connecting | .Accepting | .Connected { Moved.Blocked } else { Moved.Closed }
+}
+
+/// Hands up to `max` unsent bytes to the peer's transport.
+fn Engine.push(mut e: Engine, i: u64, max: u64) -> Moved needs { std.sys.Net } {
+    let from = e.conns[i].sent
+    let to = from + std.num.min(max, e.conns[i].tx.len() - from)
+    if e.conns[i].fd != NO_FD {
+        if to == e.conns[i].tx.len() { return fd_send(e.conns[i].fd, e.conns[i].tx, from) }
+        return fd_send_some(e.conns[i].fd, e.conns[i].tx.view_range(from, to))
+    }
+    let .Some(k) = e.utp_index(e.conns[i].id) else { return Moved.Closed }
+    let bytes = e.utps[k].conn.write(e.conns[i].tx.view_range(from, to))
+    if bytes > 0 { return Moved.Moved { bytes } }
+    if e.utps[k].conn.state() is .Connecting | .Accepting | .Connected { Moved.Blocked } else { Moved.Closed }
+}
+
+/// Watches the peer's socket for just what we can act on.
+fn Engine.watch(mut e: Engine, i: u64, readable: bool, writable: bool) -> bool needs { std.sys.Poll } {
+    if e.conns[i].fd == NO_FD || (readable == e.conns[i].read_armed && writable == e.conns[i].write_armed) { return true }
+    let was_armed = e.conns[i].read_armed || e.conns[i].write_armed
+    e.conns[i].read_armed = readable
+    e.conns[i].write_armed = writable
+    let fd = e.conns[i].fd
+    if !readable && !writable { return (try std.sys.Poll.deregister(mut e.poller, fd)).is_ok() }
+    let interest = std.sys.Interest.of(if readable { .Readable } else { .Writable })
+    if readable && writable { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: e.conns[i].id }
+    if was_armed { (try std.sys.Poll.modify(mut e.poller, fd, token, interest)).is_ok() } else { (try std.sys.Poll.register(mut e.poller, fd, token, interest)).is_ok() }
+}
+
+/// Opens the UDP socket the DHT and uTP share. Doing without it is better than not running.
+fn Engine.open_udp(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
+    let opened = try {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        // A listener on every IPv6 address is on every IPv4 one too.
+        let host = if e.options.listen.is_v4() { e.options.listen } else { std.sys.SocketAddr.unspecified(0) }
+        std.sys.Net.bind(fd, host.with_port(e.port))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut e.poller, fd.borrow(), UDP, std.sys.Interest.of(.Readable))?
+        std.os.into_raw(move fd)
+    }
+    match opened {
+        .Ok(raw) => e.udp = raw,
+        .Err(err) => e.net_note = "no DHT or uTP, since UDP port ${e.port} cannot be used: ${err.kind.message()}",
+    }
+}
+
+/// Starts a uTP connection to `addr`.
+fn Engine.dial_utp(mut e: Engine, addr: std.sys.SocketAddr, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let recv_id = e.draw_u16()
+    while e.utp_id_taken(addr, recv_id) { recv_id = e.draw_u16() }
+    let seq = e.draw_u16()
+    let id = e.next_id
+    e.utps.push(UtpLink { id, to: addr, conn: bt.utp.Conn.connect(recv_id, now, seq) })
+    let _ = e.add_conn(NO_FD, .Some(addr), Phase.Connecting, now)
+}
+
+/// Whether either id of a new connection would be mistaken for one in use with that address.
+@overflow(wrap)
+priv fn Engine.utp_id_taken(e: Engine, addr: std.sys.SocketAddr, recv_id: u16) -> bool {
+    for u in e.utps {
+        if u.to != addr { continue }
+        let ids = u.conn.ids()
+        if ids.recv_id == recv_id || ids.send_id == recv_id || ids.recv_id == recv_id + 1 || ids.send_id == recv_id + 1 { return true }
+    }
+    false
+}
+
+/// Handles one datagram that is not for the DHT. Answers the connection it concerns.
+@overflow(wrap)
+fn Engine.on_utp(mut e: Engine, from: std.sys.SocketAddr, packet: [u8], now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(h) = bt.utp.parse_header(packet) else { return .None }
+    let is_syn = h.kind == bt.utp.SYN
+    for k in 0..e.utps.len() {
+        if e.utps[k].to != from { continue }
+        let ids = e.utps[k].conn.ids()
+        let ours = if is_syn { ids.recv_id == h.connection_id + 1 } else { ids.recv_id == h.connection_id || (h.kind == bt.utp.RESET && ids.send_id == h.connection_id) }
+        if ours {
+            e.utps[k].conn.receive(now, packet)
+            return .Some(e.utps[k].id)
+        }
+    }
+    if is_syn && e.options.utp && !e.orders.paused && e.conns.len() < e.options.max_peers && e.utps.len() < e.options.max_peers * 2 {
+        let seq = e.draw_u16()
+        if bt.utp.Conn.accept(packet, seq, now) is .Some(conn) {
+            let id = e.next_id
+            e.utps.push(UtpLink { id, to: from, conn })
+            let _ = e.add_conn(NO_FD, .None, Phase.Greeting, now)
+            return .Some(id)
+        }
+    }
+    let reply = std.bytes.Bytes.new()
+    if bt.utp.write_reset(h, e.draw_u16(), now, mut reply) { fd_send_to(e.udp, from, reply) }
+    .None
+}
+
+/// Lets a uTP connection that just heard something act on it.
+fn Engine.pump_utp(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = e.find(id) else { return }
+    if e.conns[i].phase is .Connecting {
+        let .Some(k) = e.utp_index(id) else { return }
+        let state = e.utps[k].conn.state()
+        if state is .Connecting { return }
+        if !(state is .Connected) { return e.drop_conn(id, false) }
+        e.conns[i].phase = Phase.Greeting
+        e.conns[i].since_ns = std.sys.Clock.now()
+    }
+    e.read_from(q, id)
+}
+
+/// Sends every datagram that is due and buries connections that have ended.
+fn Engine.drive_utp(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if e.utps.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let packet = std.mem.take(mut e.packet)
+    let dead: Vec<u64> = []
+    let k: u64 = 0
+    while k < e.utps.len() {
+        while e.utps[k].conn.poll(now, mut packet) { fd_send_to(e.udp, e.utps[k].to, packet) }
+        let state = e.utps[k].conn.state()
+        let id = e.utps[k].id
+        // The peer has our FIN by TimeWait; a repeat of its own then gets a reset, which is as good.
+        if id == 0 && state is .TimeWait | .Closed | .Reset | .TimedOut {
+            let last = e.utps.len() - 1
+            e.utps.swap(k, last)
+            e.utps.truncate(last)
+            continue
+        }
+        if id != 0 && state is .Closed | .Reset | .TimedOut { dead.push(id) }
+        k += 1
+    }
+    e.packet = packet
+    for id in dead { e.drop_conn(id, false) }
+    e.report_left(q)
+}
+
+/// The longest the reactor may sleep before uTP or a rate limit needs it.
+fn Engine.longest_wait(e: Engine, now: u64, max: u64) -> u64 {
+    let wait = max
+    for u in e.utps {
+        if u.conn.next_wake_ns() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 0 }) }
+    }
+    for c in e.conns {
+        if c.starved { wait = std.num.min(wait, if e.down.allowance() > 0 { 0 } else { PACE_NS }) }
+        if e.up.rate > 0 && c.sent < c.tx.len() && !c.write_armed { wait = std.num.min(wait, PACE_NS) }
+    }
+    wait
+}
+
+/// Reads on from peers that a limit, or the wish to be fair, had cut short.
+fn Engine.feed_starved(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if e.down.allowance() == 0 { return }
+    let ids = [c.id for c in e.conns if c.starved]
+    for id in ids {
+        if e.find(id) is .Some(i) {
+            e.conns[i].starved = false
+            let writable = e.conns[i].write_armed
+            if e.watch(i, true, writable) { e.read_from(q, id) } else { e.drop_conn(id, false) }
+        }
+    }
+    e.report_left(q)
+}
