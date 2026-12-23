@@ -72,12 +72,14 @@ priv fn loss(mut c: Control, now: u64) {
 
 /// The send ring retains even selectively acknowledged bytes until the gap closes.
 priv struct Ring {
-    priv buf: std.bytes.Bytes,
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv head: u64 = 0,
     priv len: u64 = 0,
 }
 
-priv fn new_ring() -> Ring { Ring { buf: std.bytes.Bytes.zeroed(CAP) } }
+priv fn reserve_ring(mut r: Ring) {
+    if r.buf.is_empty() { r.buf = std.bytes.Bytes.zeroed(CAP) }
+}
 
 priv fn append(mut r: Ring, data: [u8]) -> u64 {
     let n = std.num.min(data.len(), CAP - r.len)

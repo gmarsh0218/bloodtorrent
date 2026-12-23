@@ -195,7 +195,9 @@ test "write_piece refuses unverified data, check_piece handles missing/short fil
         // Corrupt piece data is refused and never written to disk.
         let bad = payload[0..4].to_vec()
         bad[2] = bad[2] ^ 1u8
-        assert !write_piece(l, mut cache, 0, bad)?
+        let ranges: Vec<(u64, u64)> = []
+        assert !write_piece_with(l, mut cache, 0, bad, { _, at, n => ranges.push((at, n)) })?
+        assert ranges.is_empty()
         assert std.sys.Fs.read("/t/a.bin")? == [0u8, 0, 0, 0, 0]
 
         // Wrong length is refused.
@@ -203,7 +205,8 @@ test "write_piece refuses unverified data, check_piece handles missing/short fil
 
         // Valid write succeeds and check_piece verifies it.
         assert write_piece(l, mut cache, 0, payload[0..4])?
-        assert write_piece(l, mut cache, 1, payload[4..8])?
+        assert write_piece_with(l, mut cache, 1, payload[4..8], { _, at, n => ranges.push((at, n)) })?
+        assert ranges == [(4u64, 1u64), (0u64, 3u64)]
         assert write_piece(l, mut cache, 2, payload[8..10])?
         sync_written(mut cache)?
 

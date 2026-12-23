@@ -13,5 +13,5 @@ Package {
     test_deps: [
         Dep { name: "verify", source: .Blood }
     ]
-    ffi: Ffi { symbols: ["bt_tls_open", "bt_tls_read", "bt_tls_close"] }
+    ffi: Ffi { symbols: ["bt_tls_open", "bt_tls_read", "bt_tls_close", "sync_file_range"] }
 }

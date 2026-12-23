@@ -65,7 +65,7 @@ pub fn spawn_engine_task(
     waker: terminal.Waker,
 ) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs,
-    std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native, terminal.TermWakeSys,
+    std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native, bt.engine.Writeback, terminal.TermWakeSys,
 } {
     defer std.sync.Sink.release(move ui_tx)
     let got = try launch_rx.recv()

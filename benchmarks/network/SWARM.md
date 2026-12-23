@@ -29,7 +29,9 @@ backlog column counts those losses across the whole host.
 ```sh
 # Twenty pairs with every trial saved, then paired ratios and intervals
 benchmarks/network/swarm.sh --rate 2gbit --clients bloodtorrent rqbit --rounds 20 --trials target/bench/trials.csv
-python3 benchmarks/network/compare.py target/bench/trials.csv bloodtorrent rqbit
+for metric in complete_s exit_s durable_s; do
+    python3 benchmarks/network/compare.py target/bench/trials.csv bloodtorrent rqbit --metric "$metric"
+done
 # Another build, unreachable addresses, several sources per piece
 benchmarks/network/swarm.sh --only 40 0 --build old=path/to/bt --clients old bloodtorrent --peers 32 --dead 40
 benchmarks/network/swarm.sh --only 40 0.5 --sources 4
@@ -44,6 +46,18 @@ as the loopback suite. Each download uses 32 MiB split into 128 pieces
 of 256 KiB, with two exclusive pieces per peer. This deliberately makes
 completion sensitive to slow peers and connection ramp-up. Every peer has
 to contribute. The driver checks every byte after the client exits.
+
+Use a fresh CSV for the three timings. All start at launch. `complete_s`
+ends when the driver reads Bloodtorrent’s seeding report or rqbit’s
+completion message on stderr. This includes the time to report verification.
+The two libtorrent workers leave this field blank. `exit_s` (also
+`elapsed_s`) ends at process exit. Bloodtorrent syncs before it exits,
+while the rqbit worker does not. Use `durable_s` for the comparison at
+equal durability. The driver calls `fsync` on the downloaded file after
+either worker exits, before checking the contents. With `--metric`,
+`compare.py` shows median seconds per client and the median paired speed
+ratio (rival time divided by client time). It defaults to `durable_s`,
+falling back to `elapsed_s` for older CSVs.
 
 Linux netem applies half the specified added round-trip time (RTT) in
 each direction, including handshakes, requests and acknowledgements.

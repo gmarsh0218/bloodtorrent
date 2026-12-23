@@ -142,6 +142,20 @@ test "reused datagrams and receive storage require no allocations during transfe
     assert p.a.mtu == 1400
 }
 
+test "a pending dial needs no stream buffers and preserves a write queued before the reply" {
+    let a = Conn.connect(11, 0, 2)
+    let buf = std.bytes.Bytes.new()
+    assert a.poll(0, mut buf)
+    assert a.tx.buf.is_empty() && a.rx.buf.is_empty() && a.saved.is_empty()
+    assert a.write("hello") == 5
+    let .Some(b) = Conn.accept(buf, 4, 0) else { fail std.NotFound {} }
+    assert b.poll(0, mut buf)
+    a.receive(0, buf)
+    while a.poll(0, mut buf) { b.receive(0, buf) }
+    buf.clear()
+    assert b.read(mut buf, 5) == 5 && buf.view_of() == b"hello"
+}
+
 test "lost SYN, lost STATE, duplicate SYN and RESET with the send id" {
     let a = Conn.connect(65535, 0, 65535)
     let buf = std.bytes.Bytes.new()

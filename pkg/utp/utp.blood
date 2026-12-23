@@ -60,7 +60,7 @@ pub fn Conn.connect(recv_id: u16, now_ns: u64, seq_seed: u16) -> Conn {
     Conn {
         pair: Ids { recv_id, send_id: plus(recv_id, 1) },
         phase: State.Connecting, next: seq_seed, ack: 0, syn: seq_seed, incoming: false,
-        cc: Control {}, tx: new_ring(), rx: new_ring(), saved: std.bytes.Bytes.zeroed(64 * MAX_BODY),
+        cc: Control {}, tx: Ring {}, rx: Ring {}, saved: std.bytes.Bytes.new(),
         slots: [Sent {}; 64], idle_at: after(now_ns, 29 * SECOND), deadline: now_ns,
     }
 }
@@ -87,6 +87,8 @@ priv fn Conn.terminal(c: Conn) -> bool { c.phase is .Closed | .Reset | .TimedOut
 
 pub fn Conn.write(mut c: Conn, data: [u8]) -> u64 {
     if c.closing || c.terminal() { return 0 }
+    // A caller can queue data even before the handshake completes.
+    reserve_ring(mut c.tx)
     append(mut c.tx, data)
 }
 
@@ -237,6 +239,10 @@ pub fn Conn.receive(mut c: Conn, now_ns: u64, packet: [u8]) {
     }
     if c.phase is .Connecting | .Accepting {
         if c.attempts == 0 || plus(h.ack, 1) != c.next { return }
+        // TCP often wins the race. Only reserve the stream buffers once uTP answers.
+        reserve_ring(mut c.tx)
+        reserve_ring(mut c.rx)
+        c.saved = std.bytes.Bytes.zeroed(64 * MAX_BODY)
         c.phase = if c.closing { State.Closing } else { State.Connected }
         c.attempts = 0
         c.cc.rto = SECOND

@@ -589,6 +589,11 @@ priv fn write_fd_exact(fd: std.os.Fd, path: str, offset: u64, chunk: [u8]) needs
 /// Writes `piece` to disk across its file slices, looping over short writes. Answers `false` and
 /// writes nothing if `data` fails [[bt.storage.verify]], so unverified data never reaches disk.
 pub fn write_piece(l: Layout, mut c: FileCache, piece: u64, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_piece_with(l, mut c, piece, data, { _, _, _ => () })?
+}
+
+/// As write_piece, with a write-back hint for each cached range successfully written.
+pub fn write_piece_with(l: Layout, mut c: FileCache, piece: u64, data: [u8], write_back: (std.os.Fd, u64, u64) -> () from { write_back }) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if !verify(l, piece, data) { return false }
 
     let slices: Vec<FileSlice> = []
@@ -616,6 +621,7 @@ pub fn write_piece(l: Layout, mut c: FileCache, piece: u64, data: [u8]) -> bool 
             // Mark dirty before writing so even a partial write prior to EIO stays tracked for sync.
             c.entries[slot].dirty = true
             write_fd_exact(c.entries[slot].fd, path, s.file_offset, chunk)?
+            write_back(c.entries[slot].fd, s.file_offset, s.len)
         }
     }
     true
