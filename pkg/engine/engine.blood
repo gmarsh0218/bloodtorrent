@@ -33,7 +33,8 @@ const GREETING_READ: u64 = 4096
 const SPARE_BYTES: u64 = 8388608
 /// A peer's unsent bytes above which no more of its blocks are read from disk.
 const TX_HIGH: u64 = 262144
-const MAX_QUEUED_UPLOADS: u64 = 1000
+/// Queue request descriptors only. TX_HIGH still bounds read-ahead and unsent payload.
+const MAX_QUEUED_UPLOADS: u64 = 2048
 /// Longest message accepted while the number of pieces is unknown: a bitfield for 8 million of them.
 const MAX_EARLY_EVENTS: u64 = 4096
 const MAX_EARLY_FRAME: u64 = 1048576
@@ -291,8 +292,10 @@ pub fn Engine.begin(mut e: Engine, q: Queues, meta: bt.metainfo.TorrentMeta, hav
     for id in waiting {
         let .Some(i) = e.find(id) else { continue }
         let fast = e.conns[i].ext.fast
+        let reqq = e.conns[i].ext.theirs.reqq
         let early = std.mem.take(mut e.conns[i].early)
         e.apply(q, bt.core.Event.Joined { peer: id, fast }, [])
+        if reqq != 0 { e.apply(q, bt.core.Event.RequestLimit { peer: id, reqq }, []) }
         for ev in move early { if e.find(id).is_some() { e.apply(q, move ev, []) } }
     }
 }

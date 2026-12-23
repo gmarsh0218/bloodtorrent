@@ -15,7 +15,7 @@ pub fn bench_download_10000(mut b: std.perf.Bencher) -> u64 {
         while !t.is_complete() {
             for i in 0..t.peers.len() {
                 if t.peers[i].in_flight.is_empty() { continue }
-                let req = t.peers[i].in_flight[0].req
+                let req = t.peers[i].in_flight.keys_view()[0]
                 out.clear()
                 t.step(0, Event.Block { peer: i, req }, mut out)
                 t.step(0, Event.Verified { piece: req.piece.to_u64(), ok: true }, mut out)

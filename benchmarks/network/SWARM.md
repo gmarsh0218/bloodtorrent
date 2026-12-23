@@ -132,3 +132,30 @@ or fewer required peers reduces the effect of this fixed cost.
 
 See the [optimization report](OPTIMIZATION.md) for the follow-up scheduling,
 request depth and memory experiments against rqbit.
+
+## Long, fast TCP paths
+
+For a large transfer from the native Rust sender, build the Rust workers and
+the release client in `target/bench`. With the baseline binary saved as
+`bt-pace`, run a rotating comparison using this command.
+
+```sh
+benchmarks/network/swarm.sh --rate 1gbit --large --wide-tcp --only 100 0 \
+  --peers 1 2 4 --layouts 256 --out /dev/shm --rounds 5 --reqq 2048 \
+  --build pace=target/bench/bt-pace --clients pace bloodtorrent rqbit \
+  --trials target/bench/long.csv
+```
+
+- Omit `--reqq` for the original sender with no extension support. With
+  `--reqq N`, a peer that negotiates BEP 10 gets an empty extension map
+  and a request queue advertisement before the unchoke. The sender does
+  not enforce this limit. Zero exercises the client's unknown-limit case.
+- Omit `--wide-tcp` to use the system's usual TCP autotuning ceilings. This
+  switch raises both ceilings to 128 MiB **only inside the network namespace**.
+  A 2 Gbit/s path at 100 ms needs about 24 MiB of data in flight even before
+  accounting for kernel bookkeeping. Small socket buffers can hide a change
+  in the request window.
+- The first speed column divides the layout size in MiB by the time from
+  launch through verified completion. The driver also records exit time,
+  durability, CPU seconds, client peak RSS and repeated payload. It checks
+  every byte after each trial. The rate applies to the whole emulated path.

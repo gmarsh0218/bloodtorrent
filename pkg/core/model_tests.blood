@@ -28,7 +28,7 @@ priv fn observe(t: Torrent, out: [Action]) -> bool {
         }
     }
     for p in t.peers {
-        for r in p.in_flight { if t.has_piece(r.req.piece.to_u64()) { return false } }
+        for r in p.in_flight.values_view() { if t.has_piece(r.req.piece.to_u64()) { return false } }
     }
     for a in t.picker.active {
         for n in a.asked {
@@ -47,9 +47,7 @@ priv fn replay(m: Swarm, move turns: Vec<Turn>) -> History {
     let s = History { turns: [] }
     for peer in 1u64..3 {
         t.step(T0, Event.Joined { peer, fast: peer == 2 && m.fast }, mut out)
-        t.peers[peer - 1].pipeline = 1
-        // With slow answers below, this keeps the pipeline from growing.
-        t.peers[peer - 1].quickest_ns = 0
+        t.step(T0, Event.RequestLimit { peer, reqq: 1 }, mut out)
         t.step(T0, Event.Interested { peer }, mut out)
         t.step(T0, Event.Bitfield { peer, bits: [224u8] }, mut out)
         t.step(T0, Event.Unchoked { peer }, mut out)
@@ -62,7 +60,7 @@ priv fn replay(m: Swarm, move turns: Vec<Turn>) -> History {
         match turn {
             .Honest | .Other => {
                 let peer = if turn == Turn.Honest { 1u64 } else { 2u64 }
-                let req = t.peers[peer - 1].in_flight[0].req
+                let req = t.peers[peer - 1].in_flight.keys_view()[0]
                 now += PROMPT
                 t.step(now, Event.Block { peer, req }, mut out)
                 if !observe(t, out) { s.broken = true }
@@ -73,7 +71,7 @@ priv fn replay(m: Swarm, move turns: Vec<Turn>) -> History {
             }
             .Leave | .Choke | .Reject => {
                 s.failed = true
-                let req = t.peers[1].in_flight[0].req
+                let req = t.peers[1].in_flight.keys_view()[0]
                 if turn == Turn.Leave {
                     t.step(now, Event.Left { peer: 2 }, mut out)
                 } else if turn == Turn.Reject {

@@ -15,7 +15,9 @@ const MIN_PIPELINE: u64 = 16
 /// The pipeline of a peer that has answered a request within `PROMPT`.
 const EARLY_PIPELINE: u64 = 32
 const PROMPT: u64 = SECOND
-const MAX_PIPELINE: u64 = 250
+const DEFAULT_PIPELINE: u64 = 250
+/// 32 MiB at 16 KiB per request, enough for 2 Gbit/s at 100 ms with room to spare.
+const MAX_PIPELINE: u64 = 2048
 /// Blocks that the queues of all peers may add up to, beyond what their paths hold: 64 MiB.
 const QUEUED: u64 = 4096
 /// Duplicates asked of a peer at once. Each block it delivers brings a chance to ask for more.
@@ -28,6 +30,8 @@ const MAX_STRIKES: u32 = 3
 pub enum Event {
     /// A peer finished its handshake; `fast` says both sides speak the Fast Extension (BEP 6).
     Joined { peer: u64, fast: bool },
+    /// BEP 10 request queue. Zero means the peer gave no usable limit.
+    RequestLimit { peer: u64, reqq: u32 },
     Left { peer: u64 },
     Choked { peer: u64 },
     Unchoked { peer: u64 },
@@ -101,7 +105,8 @@ priv struct Peer {
     unchoked_ns: u64 = 0,
     slot_since: u64 = 0,
     last_block_ns: u64 = 0,
-    in_flight: Vec<InFlight>,
+    in_flight: Map<bt.wire.BlockReq, InFlight>,
+    limit: u64 = DEFAULT_PIPELINE,
     /// Requests to keep outstanding.
     pipeline: u64,
     /// Blocks delivered since it joined.
@@ -196,6 +201,16 @@ pub fn Torrent.bitfield(t: Torrent) -> Vec<u8> {
 pub fn Torrent.step(mut t: Torrent, now_ns: u64, move ev: Event, mut out: Vec<Action>) {
     match move ev {
         .Joined { peer, fast } => t.join(peer, fast, now_ns, mut out),
+        .RequestLimit { peer, reqq } => {
+            if reqq == 0 { return }
+            if t.live(peer) is .Some(i) {
+                // Let old requests drain if the peer lowers its limit mid-transfer.
+                let limit = std.num.min(reqq.to_u64(), MAX_PIPELINE)
+                t.peers[i].limit = limit
+                t.peers[i].useful = std.num.min(limit, t.peers[i].useful)
+                t.peers[i].pipeline = std.num.min(limit, std.num.max(MIN_PIPELINE, t.peers[i].pipeline))
+            }
+        }
         .Verified { piece, ok } => t.verified(piece, ok, now_ns, mut out),
         .Prioritize { levels } => t.prioritize(move levels, now_ns, mut out),
         .Tick => t.tick(now_ns, mut out),
@@ -256,11 +271,11 @@ priv fn Torrent.prioritize(mut t: Torrent, move levels: Vec<u8>, now_ns: u64, mu
     for i in 0..t.peers.len() {
         let at: u64 = 0
         while at < t.peers[i].in_flight.len() {
-            let req = t.peers[i].in_flight[at].req
+            let req = t.peers[i].in_flight.keys_view()[at]
             if t.picker.levels[req.piece.to_u64()] > 0 {
                 at += 1
             } else {
-                drop_at(mut t.peers[i].in_flight, at)
+                let _ = t.peers[i].in_flight.remove(req)
                 t.picker.release(req)
                 out.push(Action.SendCancel { peer: t.peers[i].id, req })
             }
@@ -322,7 +337,8 @@ priv fn Torrent.join(mut t: Torrent, peer: u64, fast: bool, now_ns: u64, mut out
         has_count: 0,
         wanted: 0,
         sent_pieces: false,
-        in_flight: Vec.with_capacity(MAX_PIPELINE),
+        // Grow with actual demand, never with an untrusted advertisement.
+        in_flight: Map.with_capacity(64),
         pipeline: MIN_PIPELINE,
     })
     if fast || t.picker.have > 0 { out.push(Action.SendBitfield { peer }) }
@@ -376,8 +392,7 @@ priv fn Torrent.take_all_or_none(mut t: Torrent, i: u64, all: bool, now_ns: u64,
 priv fn Torrent.rejected(mut t: Torrent, i: u64, req: bt.wire.BlockReq, mut out: Vec<Action>) {
     if !t.peers[i].fast { return t.kick(i, false, mut out) }
     // It may answer a request that was cancelled or timed out meanwhile.
-    let .Some(at) = find_request(t.peers[i].in_flight, req) else { return }
-    drop_at(mut t.peers[i].in_flight, at)
+    if t.peers[i].in_flight.remove(req).is_none() { return }
     t.picker.release(req)
 }
 
@@ -400,7 +415,10 @@ priv fn Torrent.update_interest(mut t: Torrent, i: u64, mut out: Vec<Action>) {
 priv fn Torrent.fill(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
     if t.peers[i].choking_us || !t.peers[i].am_interested { return }
     // Each verified piece brings everyone back here, so a backlog may stop requests altogether.
-    let depth = if t.picker.is_swamped() { 0 } else if t.peers[i].stalled || t.peers[i].snubbed { 1 } else if t.picker.is_backed_up() { MIN_PIPELINE } else { t.peers[i].pipeline }
+    if t.picker.is_swamped() { return }
+    let depth = if t.peers[i].stalled || t.peers[i].snubbed { 1 } else if t.picker.is_backed_up() {
+        std.num.min(MIN_PIPELINE, t.peers[i].pipeline)
+    } else { t.peers[i].pipeline }
     let duplicates: u64 = 0
     while t.peers[i].in_flight.len() < depth {
         let pick = t.picker.pick(t.peers[i].has, mut t.rng, mut t.dropped)
@@ -414,7 +432,7 @@ priv fn Torrent.fill(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) 
         let .Some(req) = pick else { return }
         t.peers[i].issued += 1
         if t.peers[i].in_flight.is_empty() { t.peers[i].asked_ns = now_ns }
-        t.peers[i].in_flight.push(InFlight { req, at_ns: now_ns, delivered: t.peers[i].delivered, seq: t.peers[i].issued })
+        t.peers[i].in_flight.insert(req, InFlight { req, at_ns: now_ns, delivered: t.peers[i].delivered, seq: t.peers[i].issued })
         out.push(Action.SendRequest { peer: t.peers[i].id, req })
     }
 }
@@ -439,16 +457,16 @@ priv fn Torrent.pick_late(mut t: Torrent, i: u64, now_ns: u64) -> Option<bt.wire
     for k in 0..t.peers.len() {
         if k == i || t.peers[k].expected(t.peers[k].in_flight.len(), now_ns) <= worst { continue }
         let newest: Option<InFlight> = .None
-        for r in t.peers[k].in_flight {
+        for r in t.peers[k].in_flight.values_view() {
             if newest is .Some(n) { if r.seq < n.seq { continue } }
             if !t.peers[i].has[r.req.piece.to_u64()] { continue }
             // A second copy at once, more only as the wait grows.
             if t.picker.asked_of(r.req).to_u64() > 1 + (now_ns - r.at_ns) / (2 * SECOND) { continue }
-            if find_request(t.peers[i].in_flight, r.req).is_none() { newest = .Some(r) }
+            if !t.peers[i].in_flight.contains(r.req) { newest = .Some(r) }
         }
         let .Some(n) = newest else { continue }
         let ahead: u64 = 0
-        for r in t.peers[k].in_flight { if r.seq <= n.seq { ahead += 1 } }
+        for r in t.peers[k].in_flight.values_view() { if r.seq <= n.seq { ahead += 1 } }
         let when = t.peers[k].expected(ahead, now_ns)
         if when > worst {
             worst = when
@@ -476,23 +494,22 @@ priv fn Peer.widen(mut p: Peer, asked: InFlight, now_ns: u64) {
     p.quickest_ns = std.num.min(p.quickest_ns, took)
     p.pace_ns = took / (p.delivered - asked.delivered)
     let held = (p.delivered - asked.delivered) * p.quickest_ns / took
-    p.useful = std.num.max(p.useful, std.num.min(2 * held, MAX_PIPELINE))
+    p.useful = std.num.max(p.useful, std.num.min(2 * held, p.limit))
     p.pipeline = std.num.max(p.pipeline, p.useful)
     // A new path is still speeding up, so the estimate lags what it could use a round trip from now.
-    if took < PROMPT { p.pipeline = std.num.max(p.pipeline, EARLY_PIPELINE) }
+    if took < PROMPT { p.pipeline = std.num.max(p.pipeline, std.num.min(EARLY_PIPELINE, p.limit)) }
 }
 
 priv fn Torrent.release_all(mut t: Torrent, i: u64) {
-    for r in t.peers[i].in_flight { t.picker.release(r.req) }
+    for req in t.peers[i].in_flight.keys_view() { t.picker.release(req) }
     t.peers[i].in_flight.clear()
 }
 
 priv fn Torrent.block(mut t: Torrent, i: u64, req: bt.wire.BlockReq, now_ns: u64, mut out: Vec<Action>) {
     let peer = t.peers[i].id
-    let mine = find_request(t.peers[i].in_flight, req)
-    if mine is .Some(at) {
-        t.peers[i].widen(t.peers[i].in_flight[at], now_ns)
-        drop_at(mut t.peers[i].in_flight, at)
+    let mine = t.peers[i].in_flight.remove(req)
+    if mine is .Some(asked) {
+        t.peers[i].widen(asked, now_ns)
         t.peers[i].stalled = false
         t.peers[i].snubbed = false
         t.peers[i].last_block_ns = now_ns
@@ -514,12 +531,11 @@ priv fn Torrent.block(mut t: Torrent, i: u64, req: bt.wire.BlockReq, now_ns: u64
 }
 
 priv fn Torrent.cancel_elsewhere(mut t: Torrent, req: bt.wire.BlockReq, mut out: Vec<Action>) {
-    for i in 0..t.peers.len() {
-        if find_request(t.peers[i].in_flight, req) is .Some(at) {
-            drop_at(mut t.peers[i].in_flight, at)
+    for p in mut t.peers {
+        if p.in_flight.remove(req).is_some() {
             t.picker.release(req)
             t.cancelled_bytes += req.len.to_u64()
-            out.push(Action.SendCancel { peer: t.peers[i].id, req })
+            out.push(Action.SendCancel { peer: p.id, req })
         }
     }
 }
@@ -579,7 +595,7 @@ priv fn Torrent.tick(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
         // A piece stays in memory for as long as the longest queue it waits in, so everyone's is equally
         // long, and shorter the faster the whole torrent moves.
         let queue = std.num.min(2 * t.peers[i].blocks_this_tick, QUEUED * t.peers[i].blocks_this_tick / std.num.max(pace, 1))
-        t.peers[i].pipeline = std.num.clamp(std.num.max(MIN_PIPELINE + queue, t.peers[i].useful), MIN_PIPELINE, MAX_PIPELINE)
+        t.peers[i].pipeline = std.num.min(std.num.max(MIN_PIPELINE + queue, t.peers[i].useful), t.peers[i].limit)
         t.peers[i].useful = 0
         t.peers[i].blocks_this_tick = 0
         let last = std.num.max(t.peers[i].unchoked_ns, t.peers[i].last_block_ns)
@@ -598,11 +614,11 @@ priv fn Torrent.tick(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
 priv fn Torrent.expire(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
     let at: u64 = 0
     while at < t.peers[i].in_flight.len() {
-        let r = t.peers[i].in_flight[at]
+        let r = t.peers[i].in_flight.values_view()[at]
         if now_ns - std.num.max(r.at_ns, t.peers[i].last_block_ns) < REQUEST_TIMEOUT {
             at += 1
         } else {
-            drop_at(mut t.peers[i].in_flight, at)
+            let _ = t.peers[i].in_flight.remove(r.req)
             t.picker.release(r.req)
             t.peers[i].stalled = true
             t.cancelled_bytes += r.req.len.to_u64()
