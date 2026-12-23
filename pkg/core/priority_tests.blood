@@ -30,7 +30,7 @@ test "priority precedes rarity and skipped pieces do not delay endgame" {
     let r = requests(out, 1)
     assert [req.piece for req in r] == [3u32, 3, 1, 1, 2, 2, 0, 0]
     join_seed(mut t, 2, 5, mut out)
-    assert requests(out, 2).len() == 8
+    assert requests(out, 2).len() == DUPLICATES
     assert t.wanted_left() == 131072 && t.bytes_left() == 163840
 }
 
