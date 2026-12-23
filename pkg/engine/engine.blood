@@ -79,6 +79,8 @@ enum Phase { Connecting, Greeting, Open }
 
 struct Conn {
     id: u64,
+    /// The TCP socket, or `NO_FD` when uTP carries the peer. Until the peer has greeted us there may be a
+    /// uTP link as well, racing the socket or standing by for it.
     fd: i32,
     /// Where we dialed; `None` for a peer that called us.
     dialed: Option<std.sys.SocketAddr>,
@@ -122,8 +124,6 @@ struct Candidate {
     next_try_ns: u64 = 0,
     connected: bool = false,
     banned: bool = false,
-    /// Not yet known to be out of reach over uTP.
-    utp: bool = true,
     /// Whether to open with an encrypted handshake, and whether the other way was tried too.
     veiled: bool = false,
     flipped: bool = false,
@@ -631,7 +631,7 @@ priv fn Engine.tick(mut e: Engine, q: Queues, now: u64) needs { std.sys.Net, std
             expired.push(e.conns[i].id)
         }
     }
-    for id in expired { e.drop_conn(id, false) }
+    for id in expired { e.give_up(id, now) }
     if e.fetch.is_none() { e.apply(q, bt.core.Event.Tick, []) }
     for i in 0..e.conns.len() {
         if !(e.conns[i].phase is .Open) { continue }
@@ -686,16 +686,27 @@ priv fn Engine.dial_more(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.P
         e.candidates[i].tries += 1
         // Doubles from 30 seconds to 32 minutes.
         e.candidates[i].next_try_ns = now + (30 * SECOND << std.num.min(c.tries, 6).to_u32())
-        if c.utp && e.options.utp && e.udp != NO_FD && c.addr is .V4 { .. } {
-            e.dial_utp(c.addr, now)
-            dialing += 1
-            continue
-        }
+        // Both transports are tried at once, as one connection.
+        let over_utp = e.options.utp && e.udp != NO_FD && c.addr is .V4 { .. }
         let started = try std.sys.Net.connect_start(c.addr)
         match move started {
-            .Err(_) => failed += 1,
+            .Err(_) => {
+                if over_utp && e.add_conn(NO_FD, .Some(c.addr), Phase.Connecting, now) {
+                    e.dial_utp(e.conns.len() - 1, c.addr, now)
+                    dialing += 1
+                } else {
+                    failed += 1
+                }
+            }
             .Ok(std.os.TcpConnectStart.Connected { fd }) => { if !e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Greeting, now) { failed += 1 } }
-            .Ok(std.os.TcpConnectStart.InProgress { fd }) => { if e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Connecting, now) { dialing += 1 } else { failed += 1 } }
+            .Ok(std.os.TcpConnectStart.InProgress { fd }) => {
+                if e.add_conn(std.os.into_raw(move fd), .Some(c.addr), Phase.Connecting, now) {
+                    if over_utp { e.dial_utp(e.conns.len() - 1, c.addr, now) }
+                    dialing += 1
+                } else {
+                    failed += 1
+                }
+            }
         }
     }
 }
@@ -710,7 +721,7 @@ priv fn Engine.accept_all(mut e: Engine) needs { std.sys.Net, std.sys.Poll, std.
     }
 }
 
-/// Takes ownership of `fd`, or of the uTP link just made if that is `NO_FD`. Answers false, with it closed, if it could not be watched.
+/// Takes ownership of `fd`, or expects a uTP link with the same id if that is `NO_FD`. Answers false, with it closed, if it could not be watched.
 fn Engine.add_conn(mut e: Engine, fd: i32, dialed: Option<std.sys.SocketAddr>, phase: Phase, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
     let id = e.next_id
     e.next_id += 1
@@ -732,8 +743,7 @@ fn Engine.add_conn(mut e: Engine, fd: i32, dialed: Option<std.sys.SocketAddr>, p
     e.conns.push(conn)
     if dialed is .Some(addr) {
         // The caller speaks first; a called peer answers once it knows the torrent.
-        let veiled = for c in e.candidates { if c.addr == addr { break c.veiled } } else { false }
-        e.speak_first(e.conns.len() - 1, veiled)
+        e.speak_first(e.conns.len() - 1, addr)
         e.mark_candidate(addr, true, false)
     }
     true
@@ -762,32 +772,24 @@ fn Engine.drop_conn(mut e: Engine, id: u64, ban: bool) needs { std.sys.Net, std.
     let fd = e.conns[last].fd
     if e.conns[last].dialed is .Some(addr) {
         e.mark_candidate(addr, false, ban)
-        if !e.conns[last].greeted { e.try_differently(addr, e.conns[last].phase is .Connecting, fd == NO_FD) }
+        if !e.conns[last].greeted && !(e.conns[last].phase is .Connecting) { e.try_differently(addr) }
     }
     if ban && e.banned_ids.len() < MAX_CANDIDATES { e.banned_ids.push(e.conns[last].peer_id) }
     if e.conns[last].phase is .Open { e.left.push(id) }
     e.conns.truncate(last)
     e.dial_due = true
-    if fd == NO_FD {
-        if e.utp_index(id) is .Some(k) {
-            e.utps[k].conn.close()
-            e.utps[k].id = 0
-        }
-        return
-    }
+    e.drop_utp(id)
+    if fd == NO_FD { return }
     let _ = std.sys.Poll.deregister(mut e.poller, fd) ?? ()
     fd_close(fd)
 }
 
-/// After a peer hung up without a word, decides whether another way in deserves an attempt now.
-priv fn Engine.try_differently(mut e: Engine, addr: std.sys.SocketAddr, connecting: bool, over_utp: bool) {
+/// After a peer hung up without a word, decides whether the other kind of handshake deserves an attempt now.
+priv fn Engine.try_differently(mut e: Engine, addr: std.sys.SocketAddr) {
     let may_flip = e.options.encryption is .Accept | .Prefer
     for c in mut e.candidates {
         if c.addr != addr { continue }
-        if connecting && over_utp {
-            c.utp = false
-            c.next_try_ns = 0
-        } else if !connecting && may_flip && !c.flipped {
+        if may_flip && !c.flipped {
             c.flipped = true
             c.veiled = !c.veiled
             c.next_try_ns = 0
@@ -799,7 +801,12 @@ priv fn Engine.on_ready(mut e: Engine, q: Queues, ev: std.sys.PollEvent) needs {
     let id = ev.token.raw
     let .Some(i) = e.find(id) else { return }
     if e.conns[i].phase is .Connecting {
-        if !fd_connected(e.conns[i].fd) { return e.drop_conn(id, false) }
+        if e.conns[i].fd == NO_FD { return }
+        if !fd_connected(e.conns[i].fd) {
+            // uTP may still get through.
+            if e.utp_index(id).is_some() { return e.drop_tcp(i) }
+            return e.drop_conn(id, false)
+        }
         e.conns[i].phase = Phase.Greeting
         e.conns[i].since_ns = std.sys.Clock.now()
         e.dial_due = true
@@ -834,7 +841,7 @@ fn Engine.read_from(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.
         let before = e.conns[i].rx.len()
         match (if shared { e.pull_shared(i, helping) } else { e.pull(i, helping) }) {
             .Blocked => { return }
-            .Closed => { return e.drop_conn(id, false) }
+            .Closed => { return e.give_up(id, std.sys.Clock.now()) }
             .Moved { bytes } => {
                 budget -= std.num.min(bytes, budget)
                 if e.down.rate > 0 { budget = 0 }
@@ -873,6 +880,7 @@ priv fn Engine.greet(mut e: Engine, q: Queues, i: u64) -> bool needs { std.sys.N
     }
     let .Some(h) = parsed else { return false }
     e.conns[i].greeted = true
+    if e.conns[i].fd != NO_FD { e.drop_utp(id) }
     // A connection to ourselves is never worth retrying.
     let is_self = h.peer_id == e.peer_id
     let is_known = e.banned_ids.contains(h.peer_id) || for c in e.conns { if c.phase is .Open && c.peer_id == h.peer_id { break true } } else { false }
@@ -1222,7 +1230,7 @@ priv fn Engine.flush_all(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.
         if !run.is_empty() { let _ = q.jobs.send(Job.Read { peer: e.conns[i].id, reqs: run }) }
         if !e.flush(i) { broken.push(e.conns[i].id) }
     }
-    for id in broken { e.drop_conn(id, false) }
+    for id in broken { e.give_up(id, std.sys.Clock.now()) }
     e.report_left(q)
 }
 

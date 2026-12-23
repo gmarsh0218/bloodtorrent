@@ -40,11 +40,48 @@ One-peer loopback is 1.10 (1.05–1.15) times master over 30 pairs. Peak
 memory is no longer within 10% of rqbit. The lossy profiles were not
 repeated.
 
-**With uTP on, the default, TCP-only peers still start about 3 s late**, and
-the 40 ms test runs at 9.07 MiB/s. The engine tries uTP first and waits
-3 s before falling back to TCP. Trying both at once is the next thing to do.
+With uTP on, the default, TCP-only peers still started about 3 s late at
+this point. The next section removes that.
 
-### Against rqbit
+### TCP and uTP at once
+
+The engine used to try uTP first and wait 3 s before falling back to TCP.
+Now it dials both as one connection, which takes one slot, and greets over
+whichever connects first. Over five pairs at 40 ms with uTP on, the median
+went from 8.95 to 62.98 MiB/s and peak RSS from 42.83 to 30.32 MiB.
+
+Transmission allows one pending handshake per IP address. It hears our uTP
+first and then hangs up on the TCP connection that beat it here. So a uTP
+link that has connected stays until the peer greets us over TCP, and takes
+over if TCP is closed. `interop.sh race` covers this at 40 ms RTT.
+
+These runs leave uTP on. Peers speak only TCP and the link rate is 2 Gbit/s.
+The first five rows and the departing ones are 32 MiB. The four impaired
+profiles ran at the same time, as did the two departing ones. The ratio is
+above 1 when Bloodtorrent is faster.
+
+| Profile | Pairs | MiB/s | rqbit MiB/s | Speed ratio (95% CI) | RSS | rqbit RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Control | 20 | 150.22 | 198.01 | 0.76 (0.68–0.79) | 29.61 | 22.90 |
+| 40 ms | 20 | 60.87 | 56.05 | 1.05 (0.99–1.14) | 30.22 | 23.79 |
+| 40 ms, 0.5% | 20 | 18.37 | 20.97 | 0.94 (0.80–0.98) | 30.13 | 24.07 |
+| 100 ms, 0.5% | 20 | 9.51 | 9.20 | 1.00 (0.93–1.07) | 29.90 | 24.13 |
+| Mixed | 20 | 11.08 | 9.90 | 1.15 (0.96–1.41) | 27.04 | 22.40 |
+| Departing, 40 ms | 10 | 48.48 | 47.66 | 1.00 (0.90–1.03) | 30.29 | 23.94 |
+| Departing, 40 ms, 0.5% | 10 | 18.71 | 19.51 | 0.97 (0.81–1.35) | 30.34 | 23.84 |
+| 1 GiB, 40 ms | 10 | 95.74 | 101.39 | 0.95 (0.87–1.00) | 35.10 | 27.51 |
+
+No download failed. **The 10% target is still not met**, and at 40 ms with
+0.5% loss this build was slower than rqbit. Nothing points to the race: two
+more batches of 20 there put uTP on against off at 0.96 (0.77–1.42) and
+1.03 (0.92–1.19), though such wide intervals could hide a small cost. Peak memory is 21–32% above rqbit in the 20-pair profiles.
+
+In the departing runs every fourth peer leaves halfway through its share and
+each piece has two sources. The 1 GiB runs lost packets to the kernel's
+receive backlog even with a link rate, a median of 10,733 per download for
+Bloodtorrent and 6,413 for rqbit, so they say less about the clients.
+
+### Against rqbit, before Phase 2
 
 Twenty interleaved pairs per profile, 64 peers, 32 MiB and a 2 Gbit/s link
 rate. No download failed. The ratio is the median of paired elapsed times,
@@ -84,10 +121,11 @@ there from about 2,000 to 80.
 
 ### Not covered
 
-There are no runs with departing peers, matched loss schedules or 1 GiB over
-the emulated WAN. Handshake and verified-piece times are not recorded; the
+There are no runs with matched loss schedules: the installed iproute2 6.1
+cannot seed netem. Handshake and verified-piece times are not recorded; the
 driver logs accept, first whole piece sent and 90% sent instead.
-[All trials](trials.csv) from this section's paired runs are saved.
+[All trials](trials.csv) from the paired runs here are saved, the newer ones
+in the batches that start with `race`.
 
 ## Decision
 

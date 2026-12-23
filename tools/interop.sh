@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 bt_bin=target/bt
 if [ "${1:-}" = -b ]; then bt_bin=$2; shift 2; fi
 bt_bin=$(realpath "$bt_bin")
-cases=(torrent udp_magnet magnet_seed dht_seed dht_leech utp encrypted limited lan v2 v2_magnet hybrid webseed https tui tui_many)
+cases=(torrent udp_magnet magnet_seed dht_seed dht_leech utp race encrypted limited lan v2 v2_magnet hybrid webseed https tui tui_many)
 
 if [ $# -ne 1 ]; then
     [ $# -gt 0 ] && cases=("$@")
@@ -223,6 +223,20 @@ utp) # Transmission speaks nothing but uTP, both ways. It never dials strangers 
     bt --no-dht "$work/t.torrent" 2> "$work/bt.log" &
     pids+=($!)
     wait_for_transmission
+    ;;
+race) # Transmission takes both TCP and uTP, but one handshake at a time from an address: with 40 ms between
+    # them it hears our uTP first and hangs up on TCP. A peer lost to that is not tried again for 30 seconds.
+    tc qdisc add dev lo root netem delay 20ms limit 50000
+    head -c 5000000 /dev/urandom > "$work/seed/data/big.bin"
+    start_tracker
+    start_transmission false true true
+    make_torrent "http://$ip:$tracker_port/announce"
+    remote -a "$work/t.torrent" -w "$work/seed" > /dev/null
+    wait_announced "$tm_port" 0
+    # Transmission can take 10 seconds to unchoke, but a second attempt would come after 30.
+    patience=25
+    bt_leech --no-dht "$work/t.torrent"
+    diff -r "$work/seed/data" "$work/bt/data"
     ;;
 encrypted) # Transmission insists on encryption, both ways, whoever calls.
     start_tracker
