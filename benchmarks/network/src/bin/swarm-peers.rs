@@ -223,10 +223,6 @@ impl Peer {
                 parts.push(IoSlice::new(h));
                 let (mut at, mut len) = (r[0] as u64 * self.piece + r[1] as u64, r[2] as u64);
                 bytes += len;
-                let mark = &self.seen[(at / BLOCK) as usize];
-                if mark.swap(1, Relaxed) == 1 {
-                    self.repeat.fetch_add(len, Relaxed);
-                }
                 while len > 0 {
                     let part = self.payload.part(at, len);
                     parts.push(IoSlice::new(part));
@@ -245,6 +241,12 @@ impl Peer {
                     n => IoSlice::advance_slices(&mut left, n),
                 }
             }
+            for r in &batch {
+                let block = r[0] as u64 * self.piece.div_ceil(BLOCK) + r[1] as u64 / BLOCK;
+                if self.seen[block as usize].swap(1, Relaxed) == 1 {
+                    self.repeat.fetch_add(r[2] as u64, Relaxed);
+                }
+            }
             self.sent.fetch_add(bytes, Relaxed);
             self.last.store(now_us(), Relaxed);
         }
@@ -254,7 +256,7 @@ impl Peer {
 fn serve(payload: Payload, piece: u64, torrent: &Path, peers: u64, sources: u64, rate: f64) {
     let payload = Arc::new(payload);
     let digest = fs::read(torrent.with_extension("hash")).unwrap();
-    let seen: Arc<Vec<AtomicU8>> = Arc::new((0..payload.total.div_ceil(BLOCK)).map(|_| AtomicU8::new(0)).collect());
+    let seen: Arc<Vec<AtomicU8>> = Arc::new((0..payload.total.div_ceil(piece) * piece.div_ceil(BLOCK)).map(|_| AtomicU8::new(0)).collect());
     let mut all = Vec::new();
     let mut names = Vec::new();
     for index in 0..peers {

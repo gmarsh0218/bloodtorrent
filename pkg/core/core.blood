@@ -114,6 +114,8 @@ priv struct Peer {
     pace_ns: u64 = 0,
     /// Requests sent since it joined.
     issued: u64 = 0,
+    /// When it was last asked for something while owing nothing.
+    asked_ns: u64 = 0,
     blocks_this_tick: u64 = 0,
     down_bytes: u64 = 0,
     up_bytes: u64 = 0,
@@ -411,6 +413,7 @@ priv fn Torrent.fill(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) 
         }
         let .Some(req) = pick else { return }
         t.peers[i].issued += 1
+        if t.peers[i].in_flight.is_empty() { t.peers[i].asked_ns = now_ns }
         t.peers[i].in_flight.push(InFlight { req, at_ns: now_ns, delivered: t.peers[i].delivered, seq: t.peers[i].issued })
         out.push(Action.SendRequest { peer: t.peers[i].id, req })
     }
@@ -418,7 +421,8 @@ priv fn Torrent.fill(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) 
 
 /// When the block `ahead` requests down its queue should arrive, in nanoseconds from now.
 priv fn Peer.expected(p: Peer, ahead: u64, now_ns: u64) -> u64 {
-    let silent = now_ns - std.num.max(p.unchoked_ns, p.last_block_ns)
+    // Not since it unchoked us: one that chokes and unchokes without sending anything is as silent as any.
+    let silent = now_ns - std.num.max(p.asked_ns, p.last_block_ns)
     if p.delivered == 0 { return 2 * UNPROVEN + silent }
     let due = std.num.max(p.quickest_ns, p.pace_ns * ahead)
     // One that has gone quiet may stay quiet about as long again.
@@ -455,10 +459,11 @@ priv fn Torrent.pick_late(mut t: Torrent, i: u64, now_ns: u64) -> Option<bt.wire
     found
 }
 
-/// Offers freed blocks to everyone, the responsive peers first.
+/// Offers freed blocks to everyone, the responsive peers first. One that let its requests time out must not
+/// be the first to get them back.
 priv fn Torrent.fill_all(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
-    for i in 0..t.peers.len() { if !t.peers[i].snubbed { t.fill(i, now_ns, mut out) } }
-    for i in 0..t.peers.len() { if t.peers[i].snubbed { t.fill(i, now_ns, mut out) } }
+    for i in 0..t.peers.len() { if !t.peers[i].snubbed && !t.peers[i].stalled { t.fill(i, now_ns, mut out) } }
+    for i in 0..t.peers.len() { if t.peers[i].snubbed || t.peers[i].stalled { t.fill(i, now_ns, mut out) } }
 }
 
 /// Learns from a request that has just been answered how deep a pipeline the path can use: twice the

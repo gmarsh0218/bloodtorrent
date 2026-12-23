@@ -112,6 +112,56 @@ test "endgame leaves blocks with a peer about to deliver them, and takes the new
     }
 }
 
+test "a silent peer that keeps choking and unchoking does not hold on to the last block" {
+    let t = Torrent.new(Config { piece_length: 16384, total_length: 2 * 16384, seed: 1 }, flags(2, false))
+    let out: Vec<Action> = []
+    for peer in 1u64..3 {
+        t.step(T0, Event.Joined { peer, fast: true }, mut out)
+        t.peers[peer - 1].pipeline = 1
+        t.step(T0, Event.HaveAll { peer }, mut out)
+        t.step(T0, Event.Unchoked { peer }, mut out)
+    }
+    // Peer 2 is slow, but it answers. Peer 1 never does.
+    let first = requests(out, 2)[0]
+    out.clear()
+    t.step(T0 + 8 * SECOND, Event.Block { peer: 2, req: first }, mut out)
+    t.step(T0 + 8 * SECOND, Event.Verified { piece: first.piece.to_u64(), ok: true }, mut out)
+    for s in 9u64..60 {
+        let now = T0 + s * SECOND
+        if s % 10 == 0 {
+            t.step(now, Event.Choked { peer: 1 }, mut out)
+            t.step(now, Event.Unchoked { peer: 1 }, mut out)
+        }
+        t.step(now, Event.Tick, mut out)
+    }
+    assert requests(out, 2).len() > 0
+}
+
+test "blocks that time out go to a peer that answers, not back to the one that did not" {
+    let t = small(1)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    join_seed(mut t, 2, 1, mut out)
+    // As if peer 2 were too slow for the endgame to try it.
+    for r in t.peers[1].in_flight { t.picker.release(r.req) }
+    t.peers[1].in_flight.clear()
+    t.peers[1].delivered = 1
+    t.peers[1].quickest_ns = SECOND
+    t.peers[1].pace_ns = 100 * SECOND
+    t.peers[1].last_block_ns = T0
+    out.clear()
+    t.step(T0 + REQUEST_TIMEOUT, Event.Tick, mut out)
+    assert requests(out, 2).len() == 2
+}
+
+test "an absurd piece length does not overflow the backlog" {
+    let t = Torrent.new(Config { piece_length: 1 << 62, total_length: 1, seed: 1 }, [false])
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    t.step(T0, Event.Block { peer: 1, req: requests(out, 1)[0] }, mut out)
+    assert out.contains(Action.VerifyPiece { piece: 0 })
+}
+
 test "requests stop while the disk is far behind and resume with the next piece written" {
     let t = Torrent.new(Config { piece_length: 32768, total_length: 400 * 32768, seed: 1, max_buffered: 40 * 32768 }, flags(400, false))
     let out: Vec<Action> = []
@@ -328,6 +378,14 @@ priv fn consistent(t: Torrent) -> bool {
     }
     if left != t.bytes_left() || wanted_left != t.wanted_left() { return false }
     if missing != t.picker.missing || have != t.picker.have || missing + have + t.picker.active.len() != t.picker.state.len() { return false }
+    let open: u64 = 0
+    for piece in 0..t.picker.slots.len() {
+        if t.picker.find_active(piece) is .Some(i) {
+            if t.picker.active[i].piece != piece { return false }
+            open += 1
+        }
+    }
+    if open != t.picker.active.len() { return false }
     let buffered: u64 = 0
     let verifying: u64 = 0
     for a in t.picker.active {
