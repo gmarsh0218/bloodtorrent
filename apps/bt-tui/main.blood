@@ -310,7 +310,7 @@ pub fn main() -> u8 {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live,
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
-        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, bt.tls_ffi.Native,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, bt.tls_ffi.Native, bt.engine.Writeback,
     } {
         let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
         let cfg = match validate_args(args, default_state()) {
@@ -326,7 +326,7 @@ pub fn main() -> u8 {
 
 priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Poll,
-    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, bt.tls_ffi.Native,
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, bt.tls_ffi.Native, bt.engine.Writeback,
     std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     std.os.Libc, std.os.ExitCleanup,
 } {

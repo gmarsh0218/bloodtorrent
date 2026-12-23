@@ -7,6 +7,7 @@ import asyncio
 import csv
 import hashlib
 import json
+import os
 import random
 import statistics
 import struct
@@ -30,8 +31,11 @@ CLIENTS = {
 }
 # Addresses here never answer; swarm.sh drops their packets.
 DEAD = "127.1.0."
-FIELDS = ["profile", "round", "client", "peers", "ok", "elapsed_s", "send_mib_s", "total_mib_s", "peak_mib",
-          "overlap", "last_accept_s", "first_piece_s", "p90_s", "repeat_mib", "drops", "retrans", "backlog"]
+MEASURES = ["send_mib_s", "total_mib_s", "peak_mib", "overlap"]
+MILESTONES = ["last_accept_s", "first_piece_s", "p90_s", "repeat_mib"]
+COUNTERS = ["drops", "retrans", "backlog"]
+FIELDS = ["profile", "round", "client", "peers", "ok", "elapsed_s", *MEASURES, *MILESTONES, *COUNTERS,
+          "complete_s", "exit_s", "durable_s"]
 HEADER = b"\x13BitTorrent protocol"
 
 
@@ -119,6 +123,16 @@ def command(name, torrent, dest, endpoints):
     return [*CLIENTS[name], torrent, dest, *endpoints]
 
 
+async def watch(pipe, log, start):
+    """Time the first completion report, if the worker provides one."""
+    complete = None
+    async for line in pipe:
+        if complete is None and line.startswith((b"seeding ", b"complete\n")):
+            complete = time.monotonic() - start
+        log.write(line)
+    return complete
+
+
 async def monitor(proc):
     peak = 0
     status = Path(f"/proc/{proc.pid}/status")
@@ -167,15 +181,21 @@ async def trial(name, count, sources, dead, depart, payload, torrent, digest, ti
         log = stack.enter_context(tempfile.TemporaryFile())
         start = time.monotonic()
         proc = await asyncio.create_subprocess_exec(*command(name, torrent, dest, endpoints),
-                                                    stdout=log, stderr=log)
+                                                    stdout=log, stderr=asyncio.subprocess.PIPE)
+        report = asyncio.create_task(watch(proc.stderr, log, start))
         memory = asyncio.create_task(monitor(proc))
         try:
             await asyncio.wait_for(proc.wait(), timeout)
             elapsed = time.monotonic() - start
+            if not proc.returncode:
+                with (dest / "bench.bin").open("rb") as file:
+                    os.fsync(file.fileno())
+                durable = time.monotonic() - start
         finally:
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
+            complete = await report
             peak = await memory
             if proc.returncode:
                 log.seek(0)
@@ -187,12 +207,16 @@ async def trial(name, count, sources, dead, depart, payload, torrent, digest, ti
                 raise RuntimeError(f"{name} did not use peer {peer.index}")
         if proc.returncode or not peak or (dest / "bench.bin").read_bytes() != payload:
             raise RuntimeError(f"{name} failed download or memory check")
+        if complete is None and (name in BLOOD or name == "rqbit"):
+            raise RuntimeError(f"{name} did not report completion")
         used = [p for p in peers if p.last]
         overlap = max(sum(p.first <= t <= p.last for p in used) for t in
                       (p.first for p in used))
         active = max(p.last for p in used) - min(p.first for p in used)
         mib = len(payload) / MIB
-        return (mib / active, mib / elapsed, peak, overlap), (elapsed, *milestones(peers, len(payload), start))
+        times = dict(zip(MILESTONES, milestones(peers, len(payload), start)))
+        times.update(elapsed_s=elapsed, complete_s=complete, exit_s=elapsed, durable_s=durable)
+        return (mib / active, mib / elapsed, peak, overlap), times
 
 
 def counters():
@@ -222,9 +246,10 @@ async def main(args):
         torrent = Path(tmp) / "bench.torrent"
         digest = fixture(payload, torrent)
         extra = "    drops  retrans  backlog" if args.netem_stats else ""
-        print("client         peers  send MiB/s  total MiB/s   peak MiB   overlap" + extra, flush=True)
+        print("client         peers  send MiB/s   exit MiB/s   peak MiB   overlap  complete_s  exit_s  durable_s" + extra, flush=True)
         for n in args.peers:
             results = {name: [] for name in args.clients}
+            timings = {name: [] for name in args.clients}
             for i in range(args.rounds):
                 offset = i % len(args.clients)
                 for name in args.clients[offset:] + args.clients[:offset]:
@@ -244,15 +269,18 @@ async def main(args):
                     if args.netem_stats:
                         result += tuple(end - start for start, end in zip(before, counters()))
                     results[name].append(result)
+                    timings[name].append(times)
                     if args.trials:
-                        keys = FIELDS[6:10] + (FIELDS[14:] if args.netem_stats else [])
-                        record(args.trials, row | {"ok": 1} | dict(zip(keys, result))
-                               | dict(zip([FIELDS[5], *FIELDS[10:14]], times)))
+                        record(args.trials, row | {"ok": 1} | dict(zip(MEASURES + COUNTERS, result)) | times)
             for name, samples in results.items():
                 if not samples:
                     continue
                 send, rate, rss, overlap, *stats = map(statistics.median, zip(*samples))
-                extra = "".join(f"{stat:9g}" for stat in stats)
+                reports = [t["complete_s"] for t in timings[name] if t["complete_s"] is not None]
+                complete = f"{statistics.median(reports):.3f}" if reports else "-"
+                elapsed = statistics.median(t["exit_s"] for t in timings[name])
+                durable = statistics.median(t["durable_s"] for t in timings[name])
+                extra = f"{complete:>12} {elapsed:7.3f} {durable:10.3f}" + "".join(f"{stat:9g}" for stat in stats)
                 print(f"{name:14} {n:5} {send:11.2f} {rate:12.2f} {rss:10.2f} {overlap:9g}{extra}", flush=True)
 
 
@@ -273,6 +301,10 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
+    if args.trials and args.trials.exists():
+        with args.trials.open(newline="") as file:
+            if next(csv.reader(file), None) != FIELDS:
+                parser.error("incompatible trials header, use a fresh CSV path")
     UTP = args.utp
     if args.depart and args.sources < 2:
         parser.error("--depart needs --sources 2 or more")

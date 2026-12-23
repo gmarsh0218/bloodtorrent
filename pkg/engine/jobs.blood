@@ -88,28 +88,43 @@ pub fn Queues.release(move q: Queues) {
 /// Runs every queued disk job on this thread.
 pub fn run_disk_jobs(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, q: Queues) needs { std.sys.Fs } {
     while q.jobs.try_recv() is .Ok(job) {
-        let _ = q.done.send(run_job(layout, mut cache, move job))
+        let _ = q.done.send(run_job(layout, mut cache, move job, { _, _, _ => () }))
+    }
+}
+
+/// Linux write-back scheduling for the host disk workers.
+pub shareable extern service Writeback {
+    priv fn start(fd: i32, offset: i64, len: i64, flags: u32) -> i32 = "sync_file_range"
+}
+
+const SYNC_FILE_RANGE_WRITE: u32 = 2
+
+/// Start writing verified bytes while more arrive. This is only a hint, so unsupported
+/// filesystems fall back to the same final stable sync on the still-dirty descriptor.
+priv fn write_back(fd: std.os.Fd, offset: u64, len: u64) needs { std.sys.Fs, Writeback } {
+    if std.os.target_os() == 0u8 && std.sys.Fs.native_fd(fd).is_some() {
+        let _ = Writeback.start(fd.borrow().raw_fd(), offset.to_i64(), len.to_i64(), SYNC_FILE_RANGE_WRITE)
     }
 }
 
 /// Runs disk jobs until the queues close, waking the reactor after each, then syncs what it wrote.
-pub fn disk_worker(layout: bt.storage.Layout, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Fs } {
+pub fn disk_worker(layout: bt.storage.Layout, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Fs, Writeback } {
     let cache = bt.storage.FileCache.new(OPEN_FILES)
     loop {
         let next: Option<Job> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
         let .Some(job) = move next else { break }
-        let _ = done.send(run_job(layout, mut cache, move job))
+        let _ = done.send(run_job(layout, mut cache, move job, { fd, offset, len => write_back(fd, offset, len) }))
         waker.wake()
     }
     try { bt.storage.sync_written(mut cache)? } catch { e => { let _ = done.send(Done.DiskFailed { detail: io_text(e) }) } }
     cache.close()
 }
 
-priv fn run_job(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, move job: Job) -> Done needs { std.sys.Fs } {
+priv fn run_job(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, move job: Job, hint: (std.os.Fd, u64, u64) -> () from { hint }) -> Done needs { std.sys.Fs } {
     try {
         match move job {
             .Commit { piece, data } => {
-                let ok = bt.storage.write_piece(layout, mut cache, piece, data)?
+                let ok = bt.storage.write_piece_with(layout, mut cache, piece, data, hint)?
                 Done.Committed { piece, ok, data }
             }
             .Read { peer, reqs } => {

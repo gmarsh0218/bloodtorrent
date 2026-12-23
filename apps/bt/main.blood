@@ -48,7 +48,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live,
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.os.Libc, bt.tls_ffi.Native,
+        std.tasks.PoolTasks, std.os.Libc, bt.tls_ffi.Native, bt.engine.Writeback,
     } {
         let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
         match start(args) {
@@ -62,7 +62,7 @@ pub fn main() -> u8 {
 }
 
 /// Runs to the end and answers what went wrong, if anything.
-priv fn start(args: Args) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native } {
+priv fn start(args: Args) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native, bt.engine.Writeback } {
     if args.port > 65535 { return .Some("--port must be at most 65535") }
     if args.slots == 0 { return .Some("--slots must be at least 1") }
     if args.max_down > 1 << 30 || args.max_up > 1 << 30 { return .Some("limits must be at most ${1u64 << 30} KiB/s") }

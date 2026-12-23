@@ -35,9 +35,11 @@ the same engine and settings as the C++ client.
 - **Send MiB/s** divides useful payload size by the interval from the first
   request to the final block handed to the sender's TCP transport. Socket
   buffering can put this ahead of receipt. This includes gaps between peers.
-- **Total MiB/s** uses wall time from process launch to exit, including
+- **Exit MiB/s** (formerly **Total MiB/s**) uses wall time from process launch to exit, including
   session setup, connections, piece verification, file writes and shutdown.
   It excludes the driver's final comparison. The OS may cache writes.
+  For equal durability, compare **durable_s**. See the [swarm timing
+  definitions](SWARM.md#what-changes) for all three times.
 - **Peak MiB** is the largest Linux client VmHWM observed by polling
   /proc/PID/status every 5 ms. This includes shared mappings and runtime
   memory, excludes the peer driver and can miss a peak just before exit.

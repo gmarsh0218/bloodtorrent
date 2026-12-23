@@ -26,7 +26,7 @@ test "an engine reports its magnet link and obeys pause and stop" {
     provide {
         std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live,
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, std.os.Libc, bt.tls_ffi.Native,
+        std.tasks.PoolTasks, std.os.Libc, bt.tls_ffi.Native, bt.engine.Writeback,
     } {
         let count: u64 = 0
         let first_fetching = false

@@ -145,7 +145,7 @@ pub fn run(
     setup: Setup,
     stop: Option<std.os.BorrowedFd>,
     on_report: (move Report) -> Orders from { on_report },
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native } fails { RunError } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native, Writeback } fails { RunError } {
     let shelf = Shelf.new(setup.state) catch { e => fail RunError.Network { detail: io_text(e) } }
     let remembered = shelf.dht()
     let dht_id: Option<[u8; 20]> = if remembered is .Some(d) { .Some(d.id) } else { .None }
@@ -261,7 +261,7 @@ priv fn Engine.step(mut e: Engine, q: Queues, name: str, on_report: (move Report
 }
 
 /// Moves data until told to stop, then waits for the disk and writes down where things stand.
-priv fn Engine.transfer(mut e: Engine, q: Queues, plan: Plan, shelf: Shelf, waker: std.sys.Waker, on_report: (move Report) -> Orders from { on_report }) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { RunError } {
+priv fn Engine.transfer(mut e: Engine, q: Queues, plan: Plan, shelf: Shelf, waker: std.sys.Waker, on_report: (move Report) -> Orders from { on_report }) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Writeback } fails { RunError } {
     let jobs = q.jobs
     let done = q.done
     let layout = plan.layout
