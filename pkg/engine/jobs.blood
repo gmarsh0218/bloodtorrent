@@ -18,7 +18,8 @@ pub struct AnnounceJob { pub url: str, pub req: bt.tracker.AnnounceRequest }
 pub struct ResolveJob { pub host: str, pub port: u16 }
 
 pub enum Done {
-    Committed { piece: u64, ok: bool },
+    /// `data` comes back so its buffer can be used again.
+    Committed { piece: u64, ok: bool, data: Vec<u8> },
     Read { peer: u64, reqs: Vec<bt.wire.BlockReq>, data: Vec<u8> },
     /// The disk refused an operation; the torrent cannot go on.
     DiskFailed { detail: str },
@@ -109,7 +110,7 @@ priv fn run_job(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, move
         match move job {
             .Commit { piece, data } => {
                 let ok = bt.storage.write_piece(layout, mut cache, piece, data)?
-                Done.Committed { piece, ok }
+                Done.Committed { piece, ok, data }
             }
             .Read { peer, reqs } => {
                 let len: u64 = 0

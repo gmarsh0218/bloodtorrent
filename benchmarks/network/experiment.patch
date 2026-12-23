@@ -1,0 +1,39 @@
+--- a/pkg/core/core.blood
++++ b/pkg/core/core.blood
+@@ -11,7 +11,7 @@
+ const OPTIMISTIC_INTERVAL: u64 = 30 * SECOND
+ /// How long a peer counts as new, and so is favoured for the optimistic slot.
+ const NEW_PEER_NS: u64 = 60 * SECOND
+-const MIN_PIPELINE: u64 = 16
++const MIN_PIPELINE: u64 = 32
+ const MAX_PIPELINE: u64 = 250
+ /// Bad pieces a peer may share the blame for before it is banned.
+ const MAX_STRIKES: u32 = 3
+--- a/pkg/engine/engine.blood
++++ b/pkg/engine/engine.blood
+@@ -17,7 +17,7 @@
+ /// Transmission 4.0 leaves bytes that arrive together with our handshake unread until more come,
+ /// so a bitfield can sit there unseen. One early keep-alive, sent in its own packet, gets it read.
+ const NUDGE_AFTER: u64 = SECOND / 2
+-const MAX_DIALING: u64 = 20
++const MAX_DIALING: u64 = 64
+ const MAX_CANDIDATES: u64 = 2000
+ /// Bytes read from one peer before the others get a turn.
+ const READ_BUDGET: u64 = 262144
+@@ -257,6 +257,7 @@
+         }
+     }
+     e.ready = ready
++    e.dial_more(std.sys.Clock.now())
+     e.take_done(q)
+     e.flush_all(q)
+ }
+@@ -391,7 +392,7 @@
+     let budget = READ_BUDGET
+     while budget > 0 {
+         let .Some(i) = e.find(id) else { return }
+-        match fd_recv(e.conns[i].fd, mut e.conns[i].rx, budget) {
++        match fd_recv(e.conns[i].fd, mut e.conns[i].rx, std.num.min(budget, 32768)) {
+             .Blocked => { return }
+             .Closed => { return e.drop_conn(id, false) }
+             .Moved { bytes } => {

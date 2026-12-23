@@ -185,6 +185,21 @@ fn Engine.pull(mut e: Engine, i: u64, max: u64) -> Moved needs { std.sys.Net } {
     if e.utps[k].conn.state() is .Connecting | .Accepting | .Connected { Moved.Blocked } else { Moved.Closed }
 }
 
+/// Like [[bt.engine.Engine.pull]], into the buffer all peers share.
+fn Engine.pull_shared(mut e: Engine, i: u64, max: u64) -> Moved needs { std.sys.Net } {
+    if e.conns[i].fd != NO_FD { return fd_recv(e.conns[i].fd, mut e.scratch, max) }
+    let .Some(k) = e.utp_index(e.conns[i].id) else { return Moved.Closed }
+    let bytes = e.utps[k].conn.read(mut e.scratch, max)
+    if bytes > 0 { return Moved.Moved { bytes } }
+    if e.utps[k].conn.state() is .Connecting | .Accepting | .Connected { Moved.Blocked } else { Moved.Closed }
+}
+
+/// Decrypts what the peer just sent to the shared buffer.
+fn Engine.unveil_shared(mut e: Engine, i: u64) -> bool {
+    let end = e.scratch.len()
+    (try e.conns[i].receive.apply(mut e.scratch, 0, end)).is_ok()
+}
+
 /// Hands up to `max` unsent bytes to the peer's transport.
 fn Engine.push(mut e: Engine, i: u64, max: u64) -> Moved needs { std.sys.Net } {
     let from = e.conns[i].sent
@@ -288,6 +303,7 @@ fn Engine.pump_utp(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.s
         let state = e.utps[k].conn.state()
         if state is .Connecting { return }
         if !(state is .Connected) { return e.drop_conn(id, false) }
+        e.dial_due = true
         e.conns[i].phase = Phase.Greeting
         e.conns[i].since_ns = std.sys.Clock.now()
     }

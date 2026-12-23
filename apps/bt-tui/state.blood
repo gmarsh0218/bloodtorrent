@@ -441,6 +441,19 @@ priv fn recompute_allocations(mut s: AppState, mut fx: UpdateEffect) {
     }
 }
 
+/// Shares the limits out before any engine starts. Until then every share is 0, which an engine takes
+/// as no limit, and a fast peer can deliver a whole torrent before the first tick.
+pub fn AppState.share_limits(mut s: AppState) {
+    let fx = UpdateEffect {}
+    recompute_allocations(mut s, mut fx)
+}
+
+/// What the engine of torrent `id` should do now; nothing special if there is no such torrent.
+pub fn AppState.orders_for(s: AppState, id: u64) -> bt.engine.Orders {
+    for t in s.torrents { if t.id == id { return t.to_orders() } }
+    bt.engine.Orders {}
+}
+
 /// Pure state transition function: updates `s` from `msg` and returns declarative `UpdateEffect`.
 pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
     let fx = UpdateEffect {}

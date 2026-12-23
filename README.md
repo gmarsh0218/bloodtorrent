@@ -36,3 +36,16 @@ blood check && blood lint && blood test
 tools/interop.sh   # transfers to and from Transmission and libtorrent; its first lines say what it needs
 bash tools/bench.sh   # speed and CPU use over loopback
 ```
+
+## Benchmarks
+
+[Run the benchmarks and see results](benchmarks/README.md) for bencode, v1 metadata
+parsing and piece hashing against libtorrent-rasterbar (C++ and Python), rqbit
+(Rust) and BencodePy (Python).
+
+[Loopback download benchmarks](benchmarks/network/README.md) compare TCP
+throughput, peak memory and concurrent peer handling across four clients.
+[WAN emulation](benchmarks/network/SWARM.md) adds 64 peers, latency and TCP packet loss.
+
+[Optimizing Bloodtorrent against rqbit](benchmarks/network/OPTIMIZATION.md)
+covers the measured bottlenecks, what was changed and the results.

@@ -31,6 +31,8 @@ struct Picker {
     best: Option<(u8, u32)>,
     spare: Vec<Partial>,
     buffered: u64,
+    /// The part of `buffered` waiting to be hashed and written.
+    verifying: u64 = 0,
     limit: u64,
     availability: Vec<u32>,
     active: Vec<Partial>,
@@ -99,6 +101,9 @@ fn Picker.block(p: Picker, piece: u64, block: u64) -> bt.wire.BlockReq {
     let len = std.num.min(bt.wire.BLOCK_LEN, p.piece_size(piece) - begin)
     bt.wire.BlockReq { piece: piece.to_u32(), begin: begin.to_u32(), len: len.to_u32() }
 }
+
+/// Whether pieces waiting to be hashed and written take up half the memory bound.
+fn Picker.is_backed_up(p: Picker) -> bool { p.verifying > 0 && p.verifying >= p.limit / 2 }
 
 fn Picker.find_active(p: Picker, piece: u64) -> Option<u64> {
     for i in 0..p.active.len() {
@@ -273,7 +278,10 @@ fn Picker.arrive(mut p: Picker, req: bt.wire.BlockReq, peer: u64, was_asked: boo
     p.active[i].from[b] = peer
     p.active[i].received += 1
     let piece_done = p.active[i].received == p.active[i].from.len()
-    if piece_done { p.state[piece] = PieceState.Verifying }
+    if piece_done {
+        p.state[piece] = PieceState.Verifying
+        p.verifying += p.piece_size(piece)
+    }
     Arrival.Kept { others, piece_done }
 }
 
@@ -281,6 +289,7 @@ fn Picker.arrive(mut p: Picker, req: bt.wire.BlockReq, peer: u64, was_asked: boo
 fn Picker.finish(mut p: Picker, piece: u64, ok: bool) -> Vec<u64> {
     let sources: Vec<u64> = []
     if p.state[piece] != PieceState.Verifying { return sources }
+    p.verifying -= p.piece_size(piece)
     let at = p.find_active(piece) ?? p.active.len()
     if (try p.active.swap_remove(at)) is .Ok(done) {
         for peer in done.from {
@@ -304,7 +313,12 @@ fn Picker.finish(mut p: Picker, piece: u64, ok: bool) -> Vec<u64> {
 }
 
 @derive(Copy)
-struct InFlight { req: bt.wire.BlockReq, at_ns: u64 }
+struct InFlight {
+    req: bt.wire.BlockReq,
+    at_ns: u64,
+    /// Blocks the peer had delivered when this was asked for.
+    delivered: u64,
+}
 
 /// Removes element `i`; the last element takes its place.
 priv fn drop_at<T>(mut v: Vec<T>, i: u64) {

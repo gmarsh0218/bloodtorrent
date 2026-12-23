@@ -164,7 +164,9 @@ priv fn status_line(before: bt.engine.Status, now: bt.engine.Status, elapsed_ns:
     let tail = if note.is_empty() { "" } else { "  $note" }
     if now.fetching { return "fetching metadata  ${now.peers} peers$tail" }
     let state = if now.bytes_left == 0 { "seeding" } else { "${now.have * 100 / now.pieces}%" }
-    "$state  ${now.have}/${now.pieces} pieces  ${now.peers} peers  down $down KiB/s  up $up KiB/s$tail"
+    // Blocks that arrived twice, mostly from the endgame.
+    let wasted = if now.duplicate == 0 { "" } else { "  wasted ${now.duplicate / 1024} KiB" }
+    "$state  ${now.have}/${now.pieces} pieces  ${now.peers} peers  down $down KiB/s  up $up KiB/s$wasted$tail"
 }
 
 test "the status line shows progress, rates and tracker trouble" {
@@ -173,4 +175,5 @@ test "the status line shows progress, rates and tracker trouble" {
     assert status_line(a, b, 2 * SECOND, "") == "25%  2/8 pieces  2 peers  down 2048 KiB/s  up 512 KiB/s"
     assert status_line(b, bt.engine.Status { bytes_left: 0, ..b }, 0, "tracker: timed out").ends_with("seeding  2/8 pieces  2 peers  down 0 KiB/s  up 0 KiB/s  tracker: timed out")
     assert status_line(a, bt.engine.Status { fetching: true, ..a }, SECOND, "") == "fetching metadata  2 peers"
+    assert status_line(b, bt.engine.Status { duplicate: 32768, ..b }, 0, "").ends_with("up 0 KiB/s  wasted 32 KiB")
 }

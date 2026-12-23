@@ -7,10 +7,10 @@ priv fn warm_step(mut t: Torrent, move ev: Event, mut out: Vec<Action>) {
 }
 
 test "warm Have, Block with pipeline refill, Requested and Uploaded allocate nothing" {
-    let have: Vec<bool> = [i == 0 for i in 0u64..20]
-    let t = Torrent.new(Config { piece_length: 16384, total_length: 20 * 16384, seed: 1 }, have)
+    let have: Vec<bool> = [i == 0 for i in 0u64..100]
+    let t = Torrent.new(Config { piece_length: 16384, total_length: 100 * 16384, seed: 1 }, have)
     let out: Vec<Action> = Vec.with_capacity(64)
-    join_seed(mut t, 1, 20, mut out)
+    join_seed(mut t, 1, 100, mut out)
     t.step(T0, Event.Joined { peer: 2, fast: false }, mut out)
     t.step(T0, Event.Interested { peer: 2 }, mut out)
     warm_step(mut t, Event.Have { peer: 2, piece: 1 }, mut out)

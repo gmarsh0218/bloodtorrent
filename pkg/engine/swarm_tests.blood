@@ -183,3 +183,103 @@ test "garbage, a wrong torrent and a silent peer are all disconnected" {
         }
     }
 }
+
+/// Listeners that never say anything, for the engine to dial.
+priv fn listeners(n: u64) -> Vec<i32> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fds: Vec<i32> = []
+    for _ in 0..n { fds.push(std.os.into_raw(std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?)) }
+    fds
+}
+
+priv fn close_all(fds: [i32]) needs { std.sys.Net } { for fd in fds { fd_close(fd) } }
+
+priv fn port_of(raw: i32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn dialing(e: Engine) -> u64 {
+    let n: u64 = 0
+    for c in e.conns { if c.phase is .Connecting { n += 1 } }
+    n
+}
+
+test "every slot is dialed without waiting for the next tick, within the limits" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(5)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20000000, ..std.sim.NetFaults.none() })
+        let tracker: Vec<std.sys.SocketAddr> = []
+        let n = node("/n", meta(payload()), .None, false, false, Encryption.Accept)?
+        defer Node.close(move n)
+        let fds = listeners(100)?
+        defer close_all(fds)
+        for fd in fds {
+            n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fd)?), Source.User)
+            // The same address twice is one candidate.
+            n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fd)?), Source.User)
+        }
+        assert n.engine.candidates.len() == 100
+        let start = std.sys.Clock.now()
+        while n.engine.conns.len() < 80 || dialing(n.engine) > 0 {
+            n.turn(mut tracker)?
+            assert dialing(n.engine) <= MAX_DIALING && n.engine.conns.len() <= 80
+            assert std.sys.Clock.now() - start < SECOND
+        }
+    }
+}
+
+test "a list of dead addresses is worked through in bounded steps to reach a live one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(6)
+        let tracker: Vec<std.sys.SocketAddr> = []
+        let n = node("/n", meta(payload()), .None, false, false, Encryption.Accept)?
+        defer Node.close(move n)
+        let fds = listeners(1)?
+        defer close_all(fds)
+        for port in 1u16..=200 { n.engine.add_peer(std.sys.SocketAddr.localhost(port), Source.User) }
+        n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fds[0])?), Source.User)
+        let start = std.sys.Clock.now()
+        let tried: u64 = 0
+        while !n.engine.candidates[200].connected {
+            n.turn(mut tracker)?
+            let now_tried: u64 = 0
+            for c in n.engine.candidates { if c.tries > 0 { now_tried += 1 } }
+            assert now_tried - tried <= MAX_DIALING + MAX_FAILED_DIALS
+            tried = now_tried
+            assert std.sys.Clock.now() - start < SECOND
+        }
+        // Refused addresses wait for their retry time.
+        for _ in 0..20 { n.turn(mut tracker)? }
+        for c in n.engine.candidates { assert c.tries == 1 }
+    }
+}
+
+test "nothing is dialed once the engine is stopping" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(7)
+        let tracker: Vec<std.sys.SocketAddr> = []
+        let n = node("/n", meta(payload()), .None, false, false, Encryption.Accept)?
+        defer Node.close(move n)
+        let fds = listeners(1)?
+        defer close_all(fds)
+        n.engine.stopping = true
+        n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fds[0])?), Source.User)
+        for _ in 0..100 { n.turn(mut tracker)? }
+        assert n.engine.conns.is_empty()
+    }
+}
+
+test "piece buffers are reused only up to the byte limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        let n = node("/n", meta(payload()), .None, false, false, Encryption.Accept)?
+        defer Node.close(move n)
+        for _ in 0..SPARE_BYTES / PIECE + 10 { n.engine.recycle([1u8 for _ in 0..PIECE]) }
+        // The short last piece's buffer fits no other piece.
+        n.engine.recycle([1u8 for _ in 0..5000])
+        assert n.engine.spare.len() == SPARE_BYTES / PIECE
+        for s in n.engine.spare { assert s.len() == PIECE }
+        n.engine.keep_block(bt.wire.BlockReq { piece: 0, begin: 0, len: 1 }, [2u8])
+        assert n.engine.spare.len() == SPARE_BYTES / PIECE - 1 && n.engine.buffers[0].data[0] == 2
+    }
+}

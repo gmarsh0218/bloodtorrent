@@ -85,6 +85,7 @@ test "endgame asks a second peer for the same blocks and cancels the loser" {
     // The cancel crossed the block on the wire: the late copy is not kept.
     t.step(T0, Event.Block { peer: 1, req: reqs[0] }, mut out)
     assert !out.contains(Action.KeepBlock { req: reqs[0] })
+    assert t.cancelled_bytes() == 16384 && t.duplicate_bytes() == 16384
 }
 
 test "outside endgame no block is asked of two peers" {
@@ -175,6 +176,64 @@ test "malformed piece claims and impossible requests disconnect" {
     }
 }
 
+/// Answers `peer`'s oldest requests, `n` of them, all at `now`.
+priv fn answer(mut t: Torrent, peer: u64, n: u64, now: u64, mut out: Vec<Action>) {
+    let i = find_peer(t, peer) ?? 0
+    for _ in 0..n {
+        let oldest = t.peers[i].in_flight[0]
+        for r in t.peers[i].in_flight { if r.at_ns < oldest.at_ns { oldest = r } }
+        t.step(now, Event.Block { peer, req: oldest.req }, mut out)
+    }
+}
+
+test "a prompt first answer deepens the pipeline before any tick, a slow one does not" {
+    for (took, depth) in [(SECOND / 10, EARLY_PIPELINE), (2 * SECOND, MIN_PIPELINE)] {
+        let t = small(400)
+        let out: Vec<Action> = []
+        join_seed(mut t, 1, 400, mut out)
+        assert t.peers[0].in_flight.len() == MIN_PIPELINE
+        answer(mut t, 1, 1, T0 + took, mut out)
+        assert t.peers[0].in_flight.len() == depth
+    }
+}
+
+test "the pipeline follows what the path holds, not the queue in front of it" {
+    // Whole windows arrive one round trip apart: the pipeline is the limit, so it doubles up to the cap.
+    let t = small(2000)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 2000, mut out)
+    let now = T0
+    for _ in 0..5 {
+        now += SECOND / 10
+        answer(mut t, 1, t.peers[0].in_flight.len(), now, mut out)
+    }
+    assert t.peers[0].pipeline == MAX_PIPELINE
+    // One block every 10 ms: the path holds ten at most, so the rest of the pipeline is queue.
+    let u = small(2000)
+    join_seed(mut u, 1, 2000, mut out)
+    now = T0 + SECOND / 10
+    for _ in 0..90 {
+        answer(mut u, 1, 1, now, mut out)
+        now += SECOND / 100
+    }
+    assert u.peers[0].pipeline == EARLY_PIPELINE
+}
+
+test "a disk that falls behind shrinks the pipeline until it catches up" {
+    let t = Torrent.new(Config { piece_length: 32768, total_length: 400 * 32768, seed: 1, max_buffered: 40 * 32768 }, flags(400, false))
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 400, mut out)
+    let now = T0
+    while t.picker.verifying < 20 * 32768 {
+        now += SECOND / 100
+        answer(mut t, 1, 1, now, mut out)
+    }
+    while t.peers[0].in_flight.len() >= MIN_PIPELINE && t.picker.active.len() < 40 { answer(mut t, 1, 1, now, mut out) }
+    assert t.peers[0].in_flight.len() <= MIN_PIPELINE && t.peers[0].pipeline >= EARLY_PIPELINE
+    for a in out.clone() { if a is .VerifyPiece { piece } { t.step(now, Event.Verified { piece, ok: true }, mut out) } }
+    assert t.peers[0].in_flight.len() == t.peers[0].pipeline
+}
+
 priv fn unchoked(t: Torrent) -> u64 {
     let n: u64 = 0
     for p in t.peers { if !p.am_choking { n += 1 } }
@@ -232,8 +291,13 @@ priv fn consistent(t: Torrent) -> bool {
     if left != t.bytes_left() || wanted_left != t.wanted_left() { return false }
     if missing != t.picker.missing || have != t.picker.have || missing + have + t.picker.active.len() != t.picker.state.len() { return false }
     let buffered: u64 = 0
-    for a in t.picker.active { buffered += t.picker.piece_size(a.piece) }
+    let verifying: u64 = 0
+    for a in t.picker.active {
+        buffered += t.picker.piece_size(a.piece)
+        if t.picker.state[a.piece] == PieceState.Verifying { verifying += t.picker.piece_size(a.piece) }
+    }
     if buffered != t.picker.buffered || (t.picker.active.len() > 1 && buffered > t.picker.limit) { return false }
+    if verifying != t.picker.verifying { return false }
     for a in t.picker.active {
         let idle: u64 = 0
         let received: u64 = 0

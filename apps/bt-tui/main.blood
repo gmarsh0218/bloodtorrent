@@ -380,7 +380,7 @@ priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
     }
 
     let next_id: u64 = 1
-    let pending_launches: Vec<(bt.engine.Want, bt.engine.Setup, bt.engine.Orders, u64)> = []
+    let pending_launches: Vec<(bt.engine.Want, bt.engine.Setup, u64)> = []
 
     // 1. Load remembered torrents first.
     for item in saved_list.torrents {
@@ -395,11 +395,10 @@ priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
         if has_info_hash(st.torrents.view_of(), entry.info_hash_hex) { continue }
         let port = if pending_launches.is_empty() { cfg.first_port } else { 0u16 }
         let setup = make_setup(cfg, entry.out_dir, port)
-        let orders = entry.to_orders()
         let tid = entry.id
         st.torrents.push(entry)
         st.alive_engines += 1
-        pending_launches.push((want, setup, orders, tid))
+        pending_launches.push((want, setup, tid))
         next_id += 1
     }
 
@@ -416,11 +415,10 @@ priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
                 if !has_info_hash(st.torrents.view_of(), entry.info_hash_hex) {
                     let port = if pending_launches.is_empty() { cfg.first_port } else { 0u16 }
                     let setup = make_setup(cfg, entry.out_dir, port)
-                    let orders = entry.to_orders()
                     let tid = entry.id
                     st.torrents.push(entry)
                     st.alive_engines += 1
-                    pending_launches.push((want, setup, orders, tid))
+                    pending_launches.push((want, setup, tid))
                     next_id += 1
                 }
             }
@@ -456,9 +454,10 @@ priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
         let handles: Vec<EngineHandle> = Vec.new_linear()
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
 
+        st.share_limits()
         for launch in move pending_launches {
-            let (want, setup, orders, tid) = move launch
-            let shared_orders = std.sync.Shared.new_mutex(orders)
+            let (want, setup, tid) = move launch
+            let shared_orders = std.sync.Shared.new_mutex(st.orders_for(tid))
             let handle = EngineHandle { id: tid, orders: shared_orders.share() }
             handles.push_linear(move handle)
             send_launch(launch_ch, EngineLaunch { id: tid, want: move want, setup, orders: move shared_orders })
@@ -600,10 +599,9 @@ priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
                                     } else {
                                         let port = if handles.is_empty_linear() { cfg.first_port } else { 0u16 }
                                         let setup = make_setup(cfg, entry.out_dir, port)
-                                        let orders = entry.to_orders()
                                         let fx2 = update(mut st, AppMsg.TorrentAdded { entry })
                                         next_id += 1
-                                        let shared_orders = std.sync.Shared.new_mutex(orders)
+                                        let shared_orders = std.sync.Shared.new_mutex(st.orders_for(tid))
                                         let handle = EngineHandle { id: tid, orders: shared_orders.share() }
                                         handles.push_linear(move handle)
                                         send_launch(launch_ch, EngineLaunch { id: tid, want: move want, setup, orders: move shared_orders })
