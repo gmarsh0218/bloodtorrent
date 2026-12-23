@@ -1,0 +1,400 @@
+/// BitTorrent v1 metainfo (`.torrent`, BEP 3, 12, 27) parser and path sanitizer.
+namespace bt.metainfo
+
+/// Maximum allowed piece length: 256 MiB.
+priv const MAX_PIECE_LENGTH: u64 = 268435456
+
+/// Maximum allowed total payload size (`i64.MAX`).
+priv const MAX_TOTAL_LENGTH: u64 = 9223372036854775807
+
+/// Maximum bencode items allowed when decoding a `.torrent` file.
+priv const MAX_BENCODE_ITEMS: u64 = 4000000
+
+/// Maximum bencode nesting depth allowed when decoding a `.torrent` file.
+priv const MAX_BENCODE_DEPTH: u64 = 64
+
+/// A single file within a torrent, with path components relative to the download root.
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: Vec<str>,
+    pub length: u64,
+    pub offset: u64,
+}
+
+/// Validated metadata extracted from a BitTorrent v1 `.torrent` file.
+@derive(Eq, Show)
+pub struct TorrentMeta {
+    pub info_hash: [u8; 20],
+    pub name: str,
+    pub piece_length: u64,
+    pub total_length: u64,
+    pub pieces: Vec<u8>,
+    pub files: Vec<FileEntry>,
+    pub announce_tiers: Vec<Vec<str>>,
+    pub is_private: bool,
+    pub raw_info: Vec<u8>,
+}
+
+/// Typed errors produced while parsing and validating a `.torrent` file.
+@derive(Copy, Eq, Show)
+pub enum MetaError {
+    BadBencode { err: bt.bencode.DecodeError },
+    MissingField,
+    InvalidFieldType,
+    ConflictingFields,
+    UnsupportedV2Only,
+    BadPieceLength,
+    BadPieceCount,
+    BadLength,
+    LengthOverflow,
+    NoFiles,
+    InvalidUtf8,
+    UnsafePath,
+    DuplicatePath,
+    PathConflict,
+}
+
+/// Parses and validates a BitTorrent v1 `.torrent` file from raw bencoded bytes.
+pub fn parse(src: [u8]) -> TorrentMeta fails { MetaError } {
+    let limits = bt.bencode.DecodeLimits {
+        max_depth: MAX_BENCODE_DEPTH,
+        max_items: MAX_BENCODE_ITEMS,
+        strict_order: false,
+    }
+    let doc = try {
+        bt.bencode.decode(src, limits)?
+    } catch {
+        err => fail MetaError.BadBencode { err }
+    }
+
+    if !(doc.node(0).kind is .Dict) { fail MetaError.InvalidFieldType }
+
+    let .Some(info_idx) = doc.get(src, 0, "info") else { fail MetaError.MissingField }
+    if !(doc.node(info_idx).kind is .Dict) { fail MetaError.InvalidFieldType }
+
+    // Hash the exact raw bytes of `info` as received, never a re-encoding.
+    let raw_info_slice = doc.raw(src, info_idx)
+    let info_hash = std.crypto.sha1(raw_info_slice)
+    let raw_info: Vec<u8> = Vec.with_capacity_u8(raw_info_slice.len())
+    raw_info.push_bytes(raw_info_slice)
+
+    let pieces_slice = extract_pieces(doc, src, info_idx)?
+    let piece_length = parse_piece_length(doc, src, info_idx)?
+    let name = parse_preferred_component(doc, src, info_idx, "name.utf-8", "name")?
+
+    let is_private = if doc.get(src, info_idx, "private") is .Some(priv_idx) {
+        doc.int(priv_idx) is .Some(1)
+    } else {
+        false
+    }
+
+    let len_opt = doc.get(src, info_idx, "length")
+    let files_opt = doc.get(src, info_idx, "files")
+    if len_opt.is_some() && files_opt.is_some() { fail MetaError.ConflictingFields }
+
+    let (total_length, files) = if len_opt is .Some(len_idx) {
+        parse_single_file(doc, len_idx, move name.clone())?
+    } else if files_opt is .Some(files_idx) {
+        parse_multi_file(doc, src, files_idx, name)?
+    } else {
+        fail MetaError.MissingField
+    }
+
+    // total_length > 0 and piece_length > 0 are already enforced above.
+    let expected_pieces = (total_length - 1) / piece_length + 1
+    if pieces_slice.len() % 20 != 0 || pieces_slice.len() / 20 != expected_pieces {
+        fail MetaError.BadPieceCount
+    }
+
+    let pieces: Vec<u8> = Vec.with_capacity_u8(pieces_slice.len())
+    pieces.push_bytes(pieces_slice)
+
+    let announce_tiers = parse_announce_tiers(doc, src)
+
+    TorrentMeta {
+        info_hash,
+        name,
+        piece_length,
+        total_length,
+        pieces,
+        files,
+        announce_tiers,
+        is_private,
+        raw_info,
+    }
+}
+
+/// Number of pieces in the torrent.
+pub fn TorrentMeta.piece_count(m: TorrentMeta) -> u64 {
+    if m.piece_length == 0 { return 0 }
+    let q = m.total_length / m.piece_length
+    let r = m.total_length % m.piece_length
+    if r > 0 { q + 1 } else { q }
+}
+
+/// Size in bytes of piece `index` (the last piece may be shorter than `piece_length`).
+pub fn TorrentMeta.piece_size(m: TorrentMeta, index: u64) -> u64 {
+    let count = m.piece_count()
+    if index >= count { return 0 }
+    if index + 1 < count { return m.piece_length }
+    let rem = m.total_length % m.piece_length
+    if rem == 0 { m.piece_length } else { rem }
+}
+
+/// 20-byte SHA-1 digest view for piece `index`.
+pub fn TorrentMeta.piece_hash(m: TorrentMeta, index: u64) -> [u8] {
+    let count = m.piece_count()
+    if index >= count || index > (std.u64.MAX - 20) / 20 {
+        return m.pieces.view_range(m.pieces.len(), m.pieces.len() + 1)
+    }
+    let start = index * 20
+    m.pieces.view_range(start, start + 20)
+}
+
+priv fn extract_pieces(doc: bt.bencode.Doc, src: [u8], info_idx: u64) -> [u8] from { src } fails { MetaError } {
+    let .Some(pieces_idx) = doc.get(src, info_idx, "pieces") else {
+        if doc.get(src, info_idx, "meta version") is .Some(mv_idx) {
+            if doc.int(mv_idx) is .Some(2) { fail MetaError.UnsupportedV2Only }
+        }
+        if doc.get(src, info_idx, "file tree").is_some() {
+            fail MetaError.UnsupportedV2Only
+        }
+        fail MetaError.MissingField
+    }
+    let .Some(pieces_slice) = doc.bytes(src, pieces_idx) else { fail MetaError.InvalidFieldType }
+    pieces_slice
+}
+
+priv fn parse_piece_length(doc: bt.bencode.Doc, src: [u8], info_idx: u64) -> u64 fails { MetaError } {
+    let .Some(pl_idx) = doc.get(src, info_idx, "piece length") else { fail MetaError.MissingField }
+    let .Some(pl_val) = doc.int(pl_idx) else { fail MetaError.InvalidFieldType }
+    if pl_val <= 0 || pl_val.to_u64() > MAX_PIECE_LENGTH { fail MetaError.BadPieceLength }
+    pl_val.to_u64()
+}
+
+priv fn parse_preferred_component(
+    doc: bt.bencode.Doc,
+    src: [u8],
+    dict_idx: u64,
+    utf8_key: [u8],
+    plain_key: [u8],
+) -> str fails { MetaError } {
+    let idx = if doc.get(src, dict_idx, utf8_key) is .Some(u) {
+        u
+    } else if doc.get(src, dict_idx, plain_key) is .Some(p) {
+        p
+    } else {
+        fail MetaError.MissingField
+    }
+    let .Some(raw) = doc.bytes(src, idx) else { fail MetaError.InvalidFieldType }
+    validate_path_component(raw)?
+}
+
+priv fn parse_single_file(doc: bt.bencode.Doc, len_idx: u64, move name: str) -> (u64, Vec<FileEntry>) fails { MetaError } {
+    let .Some(len_val) = doc.int(len_idx) else { fail MetaError.InvalidFieldType }
+    if len_val <= 0 { fail MetaError.BadLength }
+    let total_length = len_val.to_u64()
+    let files: Vec<FileEntry> = [FileEntry { path: [name], length: total_length, offset: 0 }]
+    (total_length, files)
+}
+
+priv fn parse_multi_file(
+    doc: bt.bencode.Doc,
+    src: [u8],
+    files_idx: u64,
+    root_name: str,
+) -> (u64, Vec<FileEntry>) fails { MetaError } {
+    let .Some(file_items) = doc.items(files_idx) else { fail MetaError.InvalidFieldType }
+    if file_items.len() == 0 { fail MetaError.NoFiles }
+
+    let files: Vec<FileEntry> = Vec.with_capacity(file_items.len())
+    let total: u64 = 0
+
+    for f_idx in file_items {
+        if !(doc.node(f_idx).kind is .Dict) { fail MetaError.InvalidFieldType }
+
+        let .Some(len_idx) = doc.get(src, f_idx, "length") else { fail MetaError.MissingField }
+        let .Some(len_val) = doc.int(len_idx) else { fail MetaError.InvalidFieldType }
+        if len_val < 0 { fail MetaError.BadLength }
+        let len = len_val.to_u64()
+        if len > MAX_TOTAL_LENGTH - total { fail MetaError.LengthOverflow }
+
+        let path_idx = if doc.get(src, f_idx, "path.utf-8") is .Some(pu) {
+            pu
+        } else if doc.get(src, f_idx, "path") is .Some(p) {
+            p
+        } else {
+            fail MetaError.MissingField
+        }
+        let .Some(path_items) = doc.items(path_idx) else { fail MetaError.InvalidFieldType }
+        if path_items.len() == 0 { fail MetaError.UnsafePath }
+
+        let entry_path: Vec<str> = Vec.with_capacity(path_items.len() + 1)
+        entry_path.push(root_name.clone())
+        for comp_idx in path_items {
+            let .Some(comp_bytes) = doc.bytes(src, comp_idx) else { fail MetaError.InvalidFieldType }
+            entry_path.push(validate_path_component(comp_bytes)?)
+        }
+
+        files.push(FileEntry { path: entry_path, length: len, offset: total })
+        total = total + len
+    }
+
+    if total == 0 { fail MetaError.BadLength }
+    check_unique_paths(files)?
+    (total, files)
+}
+
+/// Validates a single path component: UTF-8, length 1..=255, no `.`/`..`, no NUL/control/separators,
+/// no trailing dot/space, and no Windows reserved device names (including `name.ext`).
+priv fn validate_path_component(bytes: [u8]) -> str fails { MetaError } {
+    if bytes.len() == 0 || bytes.len() > 255 { fail MetaError.UnsafePath }
+
+    let s = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail MetaError.InvalidUtf8
+    }
+
+    if bytes.len() == 1 && bytes[0] == '.' { fail MetaError.UnsafePath }
+    if bytes.len() == 2 && bytes[0] == '.' && bytes[1] == '.' { fail MetaError.UnsafePath }
+
+    let last = bytes[bytes.len() - 1]
+    if last == '.' || last == ' ' { fail MetaError.UnsafePath }
+
+    let first_dot = bytes.len()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7F || b == '/' || b == '\\' || b == ':' {
+            fail MetaError.UnsafePath
+        }
+        if b == '.' && first_dot == bytes.len() {
+            first_dot = i
+        }
+    }
+
+    if is_windows_reserved_stem(bytes[0..first_dot]) { fail MetaError.UnsafePath }
+    s
+}
+
+priv fn is_windows_reserved_stem(stem: [u8]) -> bool {
+    if stem.len() == 3 {
+        return std.bytes.eq_ignore_ascii_case(stem, 0, 3, "con")
+            || std.bytes.eq_ignore_ascii_case(stem, 0, 3, "prn")
+            || std.bytes.eq_ignore_ascii_case(stem, 0, 3, "aux")
+            || std.bytes.eq_ignore_ascii_case(stem, 0, 3, "nul")
+    }
+    if stem.len() == 4 {
+        let is_port_prefix = std.bytes.eq_ignore_ascii_case(stem, 0, 3, "com")
+            || std.bytes.eq_ignore_ascii_case(stem, 0, 3, "lpt")
+        return is_port_prefix && stem[3] >= '1' && stem[3] <= '9'
+    }
+    false
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> std.Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let n = if alen < blen { alen } else { blen }
+    for i in 0..n {
+        let ca = ascii_lower(a.byte(i))
+        let cb = ascii_lower(b.byte(i))
+        if ca < cb { return std.Ordering.Less }
+        if ca > cb { return std.Ordering.Greater }
+    }
+    if alen < blen { std.Ordering.Less }
+    else if alen > blen { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+/// Component-by-component ASCII-case-insensitive order keeps any directory prefix directly
+/// adjacent to its descendants (unlike sorting slash-joined strings, where `a-b` sorts between `a` and `a/c`).
+priv fn cmp_paths_ci(a: Vec<str>, b: Vec<str>) -> std.Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    let n = if alen < blen { alen } else { blen }
+    for i in 0..n {
+        let ord = cmp_str_ci(a[i], b[i])
+        if !(ord is .Equal) { return ord }
+    }
+    if alen < blen { std.Ordering.Less }
+    else if alen > blen { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn check_unique_paths(files: Vec<FileEntry>) fails { MetaError } {
+    if files.len() < 2 { return }
+    let indices: Vec<u64> = Vec.with_capacity(files.len())
+    for i in 0..files.len() { indices.push(i) }
+
+    indices.sort_unstable_by { (ia: u64, ib: u64) -> std.Ordering =>
+        cmp_paths_ci(files[ia].path, files[ib].path)
+    }
+
+    for k in 0..(indices.len() - 1) {
+        let pa = files[indices[k]].path
+        let pb = files[indices[k + 1]].path
+        if pa.len() <= pb.len() {
+            let prefix_eq = for i in 0..pa.len() {
+                if !(cmp_str_ci(pa[i], pb[i]) is .Equal) { break false }
+            } else {
+                true
+            }
+            if prefix_eq {
+                if pa.len() == pb.len() { fail MetaError.DuplicatePath }
+                fail MetaError.PathConflict
+            }
+        }
+    }
+}
+
+priv fn parse_announce_tiers(doc: bt.bencode.Doc, src: [u8]) -> Vec<Vec<str>> {
+    let tiers: Vec<Vec<str>> = []
+    if doc.get(src, 0, "announce-list") is .Some(al_idx) {
+        if doc.items(al_idx) is .Some(raw_tiers) {
+            for tier_idx in raw_tiers {
+                if doc.items(tier_idx) is .Some(raw_urls) {
+                    let tier: Vec<str> = []
+                    for url_idx in raw_urls {
+                        if doc.bytes(src, url_idx) is .Some(url_bytes) {
+                            if try_usable_url(url_bytes) is .Some(u) {
+                                tier.push(u)
+                            }
+                        }
+                    }
+                    if tier.len() > 0 { tiers.push(tier) }
+                }
+            }
+        }
+    }
+    if tiers.len() > 0 { return tiers }
+
+    if doc.get(src, 0, "announce") is .Some(ann_idx) {
+        if doc.bytes(src, ann_idx) is .Some(ann_bytes) {
+            if try_usable_url(ann_bytes) is .Some(u) {
+                return [[u]]
+            }
+        }
+    }
+    []
+}
+
+priv fn try_usable_url(bytes: [u8]) -> Option<str> {
+    if bytes.len() == 0 { return .None }
+    let has_non_space = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7F { return .None }
+        if b != ' ' { has_non_space = true }
+    }
+    if !has_non_space { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}

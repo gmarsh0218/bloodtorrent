@@ -1,0 +1,255 @@
+/// Which block to ask which peer for: rarest-first pieces, partial pieces first, then endgame.
+namespace bt.core
+
+/// A piece's life: `Active` pieces have blocks requested or received, `Verifying` ones are being
+/// hashed and written.
+@derive(Copy, Eq, Show)
+enum PieceState { Missing, Active, Verifying, Have }
+
+const NO_PEER: u64 = std.u64.MAX
+
+/// A piece being downloaded or verified. `from[b]` is the peer whose data was kept for block `b`, or `NO_PEER`;
+/// `asked[b]` counts the peers with an open request for it.
+struct Partial {
+    piece: u64,
+    from: Vec<u64>,
+    asked: Vec<u32>,
+    received: u64,
+    /// Blocks neither received nor asked for.
+    idle: u64,
+}
+
+struct Picker {
+    piece_length: u64,
+    total_length: u64,
+    state: Vec<PieceState>,
+    availability: Vec<u32>,
+    active: Vec<Partial>,
+    missing: u64,
+    have: u64,
+    /// How many pieces may be active or verifying at once, which bounds the bytes held in memory.
+    max_open: u64,
+}
+
+fn Picker.new(piece_length: u64, total_length: u64, have: [bool], max_buffered: u64) -> Picker {
+    let state: Vec<PieceState> = []
+    let count: u64 = 0
+    for h in have {
+        state.push(if h { PieceState.Have } else { PieceState.Missing })
+        if h { count += 1 }
+    }
+    Picker {
+        piece_length,
+        total_length,
+        availability: [0u32 for _ in 0..have.len()],
+        missing: have.len() - count,
+        have: count,
+        state,
+        active: [],
+        max_open: std.num.max(1, max_buffered / piece_length),
+    }
+}
+
+fn Picker.piece_size(p: Picker, piece: u64) -> u64 {
+    std.num.min(p.piece_length, p.total_length - piece * p.piece_length)
+}
+
+fn Picker.block(p: Picker, piece: u64, block: u64) -> bt.wire.BlockReq {
+    let begin = block * bt.wire.BLOCK_LEN
+    let len = std.num.min(bt.wire.BLOCK_LEN, p.piece_size(piece) - begin)
+    bt.wire.BlockReq { piece: piece.to_u32(), begin: begin.to_u32(), len: len.to_u32() }
+}
+
+fn Picker.find_active(p: Picker, piece: u64) -> Option<u64> {
+    for i in 0..p.active.len() {
+        if p.active[i].piece == piece { return .Some(i) }
+    }
+    .None
+}
+
+/// Chooses a block to request from a peer that has the pieces in `has` and already has `mine`
+/// outstanding, and counts it as asked for. `rng` breaks ties.
+fn Picker.pick(mut p: Picker, has: [bool], mine: [InFlight], mut rng: Rng, mut dropped: Vec<u64>) -> Option<bt.wire.BlockReq> {
+    for i in 0..p.active.len() {
+        if p.active[i].idle > 0 && has[p.active[i].piece] { return p.take_idle(i) }
+    }
+    if p.missing > 0 {
+        if p.active.len() >= p.max_open { p.drop_orphan(mut dropped) }
+        if p.active.len() >= p.max_open { return .None }
+        let .Some(piece) = p.choose_piece(has, mut rng) else { return .None }
+        p.open(piece)
+        return p.take_idle(p.active.len() - 1)
+    }
+    p.pick_duplicate(has, mine)
+}
+
+/// Endgame: every missing block is already asked for, so ask this peer for the least-asked one too.
+fn Picker.pick_duplicate(mut p: Picker, has: [bool], mine: [InFlight]) -> Option<bt.wire.BlockReq> {
+    let best: Option<(u64, u64)> = .None
+    let best_asked: u32 = std.u32.MAX
+    for i in 0..p.active.len() {
+        let piece = p.active[i].piece
+        if !has[piece] { continue }
+        for b in 0..p.active[i].from.len() {
+            let asked = p.active[i].asked[b]
+            if p.active[i].from[b] != NO_PEER || asked >= best_asked { continue }
+            if find_request(mine, p.block(piece, b)).is_none() {
+                best = .Some((i, b))
+                best_asked = asked
+            }
+        }
+    }
+    let .Some((i, b)) = best else { return .None }
+    p.active[i].asked[b] += 1
+    .Some(p.block(p.active[i].piece, b))
+}
+
+fn Picker.take_idle(mut p: Picker, i: u64) -> Option<bt.wire.BlockReq> {
+    for b in 0..p.active[i].from.len() {
+        if p.active[i].from[b] == NO_PEER && p.active[i].asked[b] == 0 {
+            p.active[i].asked[b] = 1
+            p.active[i].idle -= 1
+            return .Some(p.block(p.active[i].piece, b))
+        }
+    }
+    .None
+}
+
+/// The rarest missing piece the peer has, ties broken at random. The first few pieces are chosen
+/// at random instead, since a rare piece is slow to finish and there is nothing to upload yet.
+/// This scans every piece, but only runs once per piece opened.
+fn Picker.choose_piece(p: Picker, has: [bool], mut rng: Rng) -> Option<u64> {
+    let random_first = p.have < 4
+    let best: Option<u64> = .None
+    let best_count: u32 = 0
+    let ties: u64 = 0
+    for i in 0..p.state.len() {
+        if p.state[i] != PieceState.Missing || !has[i] { continue }
+        let count: u32 = if random_first { 0 } else { p.availability[i] }
+        if best.is_none() || count < best_count {
+            best = .Some(i)
+            best_count = count
+            ties = 1
+        } else if count == best_count {
+            ties += 1
+            if rng.below(ties) == 0 { best = .Some(i) }
+        }
+    }
+    best
+}
+
+fn Picker.open(mut p: Picker, piece: u64) {
+    let blocks = (p.piece_size(piece) + bt.wire.BLOCK_LEN - 1) / bt.wire.BLOCK_LEN
+    p.active.push(Partial {
+        piece,
+        from: [NO_PEER for _ in 0..blocks],
+        asked: [0u32 for _ in 0..blocks],
+        received: 0,
+        idle: blocks,
+    })
+    p.state[piece] = PieceState.Active
+    p.missing -= 1
+}
+
+/// Frees a slot held by a partial piece that no connected peer has, so it cannot block others.
+fn Picker.drop_orphan(mut p: Picker, mut dropped: Vec<u64>) {
+    for i in 0..p.active.len() {
+        let piece = p.active[i].piece
+        if p.availability[piece] == 0 && p.state[piece] == PieceState.Active {
+            p.reopen(i)
+            dropped.push(piece)
+            return
+        }
+    }
+}
+
+/// Turns active entry `i` back into a missing piece.
+fn Picker.reopen(mut p: Picker, i: u64) {
+    p.state[p.active[i].piece] = PieceState.Missing
+    p.missing += 1
+    drop_at(mut p.active, i)
+}
+
+/// Gives up one open request, so the block can be asked for again.
+fn Picker.release(mut p: Picker, req: bt.wire.BlockReq) {
+    let .Some(i) = p.find_active(req.piece.to_u64()) else { return }
+    let b = req.begin.to_u64() / bt.wire.BLOCK_LEN
+    if p.active[i].asked[b] == 0 { return }
+    p.active[i].asked[b] -= 1
+    if p.active[i].asked[b] == 0 && p.active[i].from[b] == NO_PEER { p.active[i].idle += 1 }
+}
+
+/// What to do with a block that arrived. `others` says more peers still have it on request.
+@derive(Copy, Eq, Show)
+enum Arrival { Unwanted, Kept { others: bool, piece_done: bool } }
+
+/// Records a block from `peer`. `was_asked` says the peer had it on request.
+fn Picker.arrive(mut p: Picker, req: bt.wire.BlockReq, peer: u64, was_asked: bool) -> Arrival {
+    let piece = req.piece.to_u64()
+    let .Some(i) = p.find_active(piece) else { return Arrival.Unwanted }
+    let begin = req.begin.to_u64()
+    if begin % bt.wire.BLOCK_LEN != 0 || begin >= p.piece_size(piece) { return Arrival.Unwanted }
+    let b = begin / bt.wire.BLOCK_LEN
+    if p.active[i].from[b] != NO_PEER || p.block(piece, b).len != req.len { return Arrival.Unwanted }
+    if p.active[i].asked[b] == 0 { p.active[i].idle -= 1 }
+    if was_asked { p.active[i].asked[b] -= 1 }
+    let others = p.active[i].asked[b] > 0
+    p.active[i].from[b] = peer
+    p.active[i].received += 1
+    let piece_done = p.active[i].received == p.active[i].from.len()
+    if piece_done { p.state[piece] = PieceState.Verifying }
+    Arrival.Kept { others, piece_done }
+}
+
+/// Closes a verified or failed piece and answers the peers that supplied it, each once.
+fn Picker.finish(mut p: Picker, piece: u64, ok: bool) -> Vec<u64> {
+    let sources: Vec<u64> = []
+    if p.state[piece] != PieceState.Verifying { return sources }
+    let at = p.find_active(piece) ?? p.active.len()
+    if (try p.active.swap_remove(at)) is .Ok(done) {
+        for peer in done.from {
+            if !sources.contains(peer) { sources.push(peer) }
+        }
+    }
+    if ok {
+        p.state[piece] = PieceState.Have
+        p.have += 1
+    } else {
+        p.state[piece] = PieceState.Missing
+        p.missing += 1
+    }
+    sources
+}
+
+@derive(Copy)
+struct InFlight { req: bt.wire.BlockReq, at_ns: u64 }
+
+/// Removes element `i`; the last element takes its place.
+priv fn drop_at<T>(mut v: Vec<T>, i: u64) {
+    let last = v.len() - 1
+    v.swap(i, last)
+    v.truncate(last)
+}
+
+priv fn find_request(list: [InFlight], req: bt.wire.BlockReq) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].req == req { return .Some(i) }
+    }
+    .None
+}
+
+/// SplitMix64: cheap, seeded, and good enough for tie-breaking. Not for secrets.
+@derive(Copy)
+struct Rng { state: u64 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// A number in `0..n`.
+fn Rng.below(mut r: Rng, n: u64) -> u64 requires n > 0 { r.next() % n }

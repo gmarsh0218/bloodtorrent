@@ -1,0 +1,16 @@
+Package {
+    name: "bt.engine"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "bt.core", source: .Path { path: "../core" } }
+        Dep { name: "bt.metainfo", source: .Path { path: "../metainfo" } }
+        Dep { name: "bt.tracker", source: .Path { path: "../tracker" } }
+        Dep { name: "bt.wire", source: .Path { path: "../wire" } }
+        Dep { name: "bt.storage", source: .Path { path: "../storage" }, caps: [.Clock, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "bt.tracker_http", source: .Path { path: "../tracker_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

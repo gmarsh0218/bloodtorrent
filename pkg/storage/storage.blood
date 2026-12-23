@@ -1,0 +1,600 @@
+/// Multi-file positional disk I/O and SHA-1 piece verification for BitTorrent v1.
+///
+/// A [[bt.storage.Layout]] maps `(piece, begin, len)` byte ranges onto sanitized multi-file
+/// paths using cumulative byte offsets and binary search, skipping zero-length files. It is
+/// immutable and `Shareable` so multiple `fork`ed disk workers can borrow one layout concurrently.
+///
+/// Each worker owns a linear [[bt.storage.FileCache]] holding a bounded LRU of open descriptors
+/// and tracking which files have been written since the last [[bt.storage.sync_written]].
+/// Unverified pieces are rejected before reaching disk, and all opens refuse symlinks below
+/// `root` (`ReadWriteCreateNoFollow` / `ReadWriteNoFollow` / `ReadNonBlockNoFollow` plus
+/// `Fs.lstat` checks on every intermediate directory).
+namespace bt.storage
+
+/// One file in a torrent relative to the layout root, with pre-sanitized path components.
+pub struct FileSpec {
+    pub path: Vec<str>,
+    pub length: u64,
+}
+
+/// One contiguous byte range within a single file produced by [[bt.storage.Layout.slices]].
+@derive(Copy, Eq, Show)
+pub struct FileSlice {
+    pub file: u64,
+    pub file_offset: u64,
+    pub buf_offset: u64,
+    pub len: u64,
+}
+
+priv struct FileEntry {
+    path: Vec<str>,
+    full_path: str,
+    length: u64,
+    valid: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv struct NonEmptyFile {
+    file_idx: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Immutable, `Shareable` piece-to-file mapping and SHA-1 piece digest table.
+pub struct Layout {
+    priv root: str,
+    priv files: Vec<FileEntry>,
+    priv non_empty: Vec<NonEmptyFile>,
+    priv piece_length: u64,
+    priv total_length: u64,
+    priv piece_count: u64,
+    priv pieces: Vec<u8>,
+    priv valid: bool,
+}
+
+priv linear struct CacheEntry {
+    file: u64,
+    fd: std.os.Fd,
+    writable: bool,
+    dirty: bool,
+}
+
+/// Per-worker bounded LRU cache of open file descriptors and dirty-write flags.
+pub linear struct FileCache {
+    priv max_open: u64,
+    priv entries: Vec<CacheEntry>,
+}
+
+priv fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len(), 0u8) < s.len()
+}
+
+priv fn component_valid(comp: str) -> bool {
+    if comp.len() == 0 || comp == "." || comp == ".." || has_nul(comp) {
+        return false
+    }
+    for i in 0..comp.len() {
+        let b = comp.byte(i)
+        if b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Builds an immutable `Layout` from `root`, `files`, `piece_length`, and concatenated 20-byte
+/// SHA-1 `pieces`. Invalid paths or overflowing sizes mark the layout invalid without trapping.
+pub fn Layout.new(root: str, move files: Vec<FileSpec>, piece_length: u64, move pieces: Vec<u8>) -> Layout {
+    let flavor = std.path.host_flavor()
+    let valid = root.len() > 0 && !has_nul(root)
+    let entries: Vec<FileEntry> = Vec.with_capacity<FileEntry>(files.len())
+    let non_empty: Vec<NonEmptyFile> = []
+    let total: u64 = 0
+    let idx: u64 = 0
+
+    for spec in move files {
+        let FileSpec { path, length } = spec
+        let file_valid = path.len() > 0 && length <= std.sys.MAX_FILE_LEN
+        let full = root.clone()
+        for comp in path {
+            if !component_valid(comp) {
+                file_valid = false
+            } else if file_valid {
+                full = std.path.join_in(flavor, full, comp)
+            }
+        }
+        if !file_valid { valid = false }
+        if length > std.u64.MAX - total {
+            valid = false
+        } else {
+            let start = total
+            total += length
+            if length > 0 {
+                non_empty.push(NonEmptyFile { file_idx: idx, start, end: total })
+            }
+        }
+        entries.push(FileEntry { path, full_path: full, length, valid: file_valid })
+        idx += 1
+    }
+
+    let piece_count: u64 = if valid && total > 0 {
+        if piece_length == 0 {
+            valid = false
+            0
+        } else {
+            (total - 1) / piece_length + 1
+        }
+    } else {
+        0
+    }
+
+    Layout {
+        root: root.clone(),
+        files: entries,
+        non_empty,
+        piece_length,
+        total_length: total,
+        piece_count,
+        pieces,
+        valid,
+    }
+}
+
+/// Number of pieces in `l`.
+pub fn Layout.piece_count(l: Layout) -> u64 { l.piece_count }
+
+/// Total byte length across all files in `l`.
+pub fn Layout.total_length(l: Layout) -> u64 { l.total_length }
+
+/// Byte size of piece `index` (`0` if `index` is out of range or `l` is invalid).
+pub fn Layout.piece_size(l: Layout, index: u64) -> u64 {
+    if !l.valid || l.piece_length == 0 || l.total_length == 0 || index >= l.piece_count {
+        return 0
+    }
+    if index + 1 < l.piece_count {
+        return l.piece_length
+    }
+    let rem = l.total_length % l.piece_length
+    if rem == 0 { l.piece_length } else { rem }
+}
+
+/// Resolves `(piece, begin, len)` into file slices via binary search over cumulative offsets,
+/// clearing `out` first and skipping zero-length files.
+pub fn Layout.slices(l: Layout, piece: u64, begin: u64, len: u64, mut out: Vec<FileSlice>) {
+    out.clear()
+    if !l.valid || piece >= l.piece_count { return }
+    let psize = l.piece_size(piece)
+    if begin > psize || len > psize - begin || len == 0 { return }
+
+    let pos = piece * l.piece_length + begin
+    let lo: u64 = 0
+    let hi: u64 = l.non_empty.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.non_empty[mid].end <= pos {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+
+    let rem = len
+    let buf_off: u64 = 0
+    let i = lo
+    while rem > 0 && i < l.non_empty.len() {
+        let entry = l.non_empty[i]
+        let file_off = pos - entry.start
+        let avail = entry.end - pos
+        let take = if rem < avail { rem } else { avail }
+        out.push(FileSlice {
+            file: entry.file_idx,
+            file_offset: file_off,
+            buf_offset: buf_off,
+            len: take,
+        })
+        pos += take
+        buf_off += take
+        rem -= take
+        i += 1
+    }
+}
+
+/// Creates a per-worker `FileCache` keeping at most `max_open` open file descriptors.
+pub fn FileCache.new(max_open: u64) -> FileCache {
+    FileCache {
+        max_open,
+        entries: Vec.new_linear<CacheEntry>(),
+    }
+}
+
+/// Closes all cached file descriptors in `c`. Call [[bt.storage.sync_written]] beforehand if
+/// written files must be durable.
+pub fn FileCache.close(move c: FileCache) needs { std.sys.Fs } {
+    let FileCache { max_open: _, entries } = c
+    for entry in move entries {
+        let CacheEntry { file: _, fd, writable: _, dirty: _ } = entry
+        std.sys.close_quiet(move fd)
+    }
+}
+
+/// Ensures every intermediate directory between `l.root` and the file leaf is a real directory
+/// (never a symlink). `l.root` itself may be a symlink.
+priv fn check_intermediate_dirs(l: Layout, file_idx: u64, create: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !l.valid || file_idx >= l.files.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, l.root)
+    }
+    let entry = l.files[file_idx]
+    if !entry.valid {
+        fail std.sys.io(std.sys.IoKind.Invalid, entry.full_path)
+    }
+    let flavor = std.path.host_flavor()
+    let cur = l.root.clone()
+    let dir_count = if entry.path.len() > 0 { entry.path.len() - 1 } else { 0 }
+    for i in 0..dir_count {
+        cur = std.path.join_in(flavor, cur, entry.path[i])
+        let probed = try {
+            std.Result<std.sys.Stat, std.sys.IoError>.Ok { value: std.sys.Fs.lstat(cur)? }
+        } catch {
+            e => std.Result<std.sys.Stat, std.sys.IoError>.Err { error: e },
+        }
+        match probed {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    fail std.sys.io_of(std.os.ELOOP, cur)
+                }
+                if !(st.kind is std.sys.FileKind.Dir) {
+                    fail std.sys.io(std.sys.IoKind.NotDir, cur)
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.NotFound) || !create {
+                    fail e
+                }
+                let mk = try {
+                    std.sys.Fs.create_dir(cur)?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    ce => Option<std.sys.IoError>.Some { value: ce },
+                }
+                if mk is .Some(ce) {
+                    if !(ce.kind is std.sys.IoKind.Exists) {
+                        fail ce
+                    }
+                    let st2 = std.sys.Fs.lstat(cur)?
+                    if st2.kind is std.sys.FileKind.Symlink {
+                        fail std.sys.io_of(std.os.ELOOP, cur)
+                    }
+                    if !(st2.kind is std.sys.FileKind.Dir) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, cur)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn open_checked(l: Layout, file_idx: u64, how: std.sys.OpenHow, create_dirs: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_intermediate_dirs(l, file_idx, create_dirs)?
+    let path = l.files[file_idx].full_path
+    let fd = std.sys.Fs.open(path, how)?
+    let st_res = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok { value: std.sys.Fs.stat_fd(fd)? }
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err { error: e },
+    }
+    let st = match st_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.close_quiet(move fd)
+            fail e
+        }
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        std.sys.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        std.sys.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    move fd
+}
+
+priv fn remove_cache_entry(mut entries: Vec<CacheEntry>, idx: u64) -> CacheEntry fails { std.sys.IoError } {
+    try {
+        entries.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+priv fn evict_entry(mut c: FileCache, idx: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let victim = remove_cache_entry(mut c.entries, idx)?
+    if victim.dirty {
+        let sync_err = try {
+            std.sys.Fs.sync(victim.fd, std.os.SyncMode.Stable)?
+            Option<std.sys.IoError>.None
+        } catch {
+            e => Option<std.sys.IoError>.Some { value: e },
+        }
+        if sync_err is .Some(e) {
+            c.entries.push(move victim)
+            fail e
+        }
+    }
+    let CacheEntry { file: _, fd, writable: _, dirty: _ } = victim
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn cache_drop_file(mut c: FileCache, file_idx: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..c.entries.len() {
+        if c.entries[i].file == file_idx {
+            evict_entry(mut c, i)?
+            return
+        }
+    }
+}
+
+/// Inserts `fd` into `c` at the MRU position (requires `c.max_open >= 1` and `file_idx` not
+/// already present in `c`).
+priv fn cache_insert(mut c: FileCache, file_idx: u64, move fd: std.os.Fd, writable: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.entries.len() >= c.max_open {
+        let evict_res = try {
+            evict_entry(mut c, 0)?
+            Option<std.sys.IoError>.None
+        } catch {
+            e => Option<std.sys.IoError>.Some { value: e },
+        }
+        if evict_res is .Some(e) {
+            std.sys.close_quiet(move fd)
+            fail e
+        }
+    }
+    c.entries.push(CacheEntry { file: file_idx, fd: move fd, writable, dirty: false })
+    c.entries.len() - 1
+}
+
+/// Ensures `file_idx` is cached in `c` at the MRU position with at least `need_write` capability,
+/// returning its slot index in `c.entries` (requires `c.max_open >= 1`).
+priv fn cache_acquire(l: Layout, mut c: FileCache, file_idx: u64, need_write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..c.entries.len() {
+        if c.entries[i].file == file_idx {
+            if need_write && !c.entries[i].writable {
+                evict_entry(mut c, i)?
+                break
+            }
+            if i + 1 < c.entries.len() {
+                let entry = remove_cache_entry(mut c.entries, i)?
+                c.entries.push(move entry)
+            }
+            return c.entries.len() - 1
+        }
+    }
+
+    if c.entries.len() >= c.max_open {
+        evict_entry(mut c, 0)?
+    }
+    let how = if need_write { std.sys.OpenHow.ReadWriteNoFollow } else { std.sys.OpenHow.ReadNonBlockNoFollow }
+    let fd = open_checked(l, file_idx, how, false)?
+    c.entries.push(CacheEntry { file: file_idx, fd: move fd, writable: need_write, dirty: false })
+    c.entries.len() - 1
+}
+
+/// Creates `root` (which may itself be a symlink to a directory), all intermediate parent
+/// directories, and every file in `l` at its exact final length using sparse truncation.
+/// Existing files already at the right length are not modified; files of a different length
+/// are resized. Refuses any symlink below `root`.
+pub fn prepare(l: Layout, mut c: FileCache) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !l.valid {
+        fail std.sys.io(std.sys.IoKind.Invalid, l.root)
+    }
+    for i in 0..l.files.len() {
+        if !l.files[i].valid {
+            fail std.sys.io(std.sys.IoKind.Invalid, l.files[i].full_path)
+        }
+    }
+
+    let root_os = std.path.OsPath.from_str(l.root)
+    let root_stat = try {
+        std.Result<std.sys.Stat, std.sys.IoError>.Ok { value: std.sys.Fs.stat_follow_os(root_os)? }
+    } catch {
+        e => std.Result<std.sys.Stat, std.sys.IoError>.Err { error: e },
+    }
+    match root_stat {
+        .Ok(st) => {
+            if !(st.kind is std.sys.FileKind.Dir) {
+                fail std.sys.io(std.sys.IoKind.NotDir, l.root)
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is std.sys.IoKind.NotFound) {
+                fail e
+            }
+            std.sys.Fs.make_dir_all(l.root)?
+            let st2 = std.sys.Fs.stat_follow_os(root_os)?
+            if !(st2.kind is std.sys.FileKind.Dir) {
+                fail std.sys.io(std.sys.IoKind.NotDir, l.root)
+            }
+        }
+    }
+
+    for i in 0..l.files.len() {
+        cache_drop_file(mut c, i)?
+        let fd = open_checked(l, i, std.sys.OpenHow.ReadWriteCreateNoFollow, true)?
+        let prep_err = try {
+            let st = std.sys.Fs.stat_fd(fd)?
+            let target_len = l.files[i].length
+            if st.len != target_len {
+                std.sys.Fs.truncate(fd, target_len)?
+            }
+            Option<std.sys.IoError>.None
+        } catch {
+            e => Option<std.sys.IoError>.Some { value: e },
+        }
+        if prep_err is .Some(e) {
+            std.sys.close_quiet(move fd)
+            fail e
+        }
+        if c.max_open >= 1 {
+            let _ = cache_insert(mut c, i, move fd, true)?
+        } else {
+            std.sys.Fs.close(move fd)?
+        }
+    }
+}
+
+priv fn read_fd_exact(fd: std.os.Fd, path: str, offset: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let read_so_far: u64 = 0
+    while read_so_far < len {
+        let want = len - read_so_far
+        let got = std.sys.Fs.read_at(fd, offset + read_so_far, want, mut out)?
+        if got == 0 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, path)
+        }
+        if got > want {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        read_so_far += got
+    }
+}
+
+/// Appends exactly `len` bytes from `(piece, begin)` onto `out`, looping over short reads and
+/// failing with `IoKind.UnexpectedEof` if a file ends early.
+pub fn read_block(l: Layout, mut c: FileCache, piece: u64, begin: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !l.valid || piece >= l.piece_count {
+        fail std.sys.io(std.sys.IoKind.Invalid, l.root)
+    }
+    let psize = l.piece_size(piece)
+    if begin > psize || len > psize - begin {
+        fail std.sys.io(std.sys.IoKind.Invalid, l.root)
+    }
+    if len == 0 { return }
+
+    let slices: Vec<FileSlice> = []
+    l.slices(piece, begin, len, mut slices)
+    let covered: u64 = 0
+    for s in slices { covered += s.len }
+    if covered != len {
+        fail std.sys.io(std.sys.IoKind.Invalid, l.root)
+    }
+
+    let start_len = out.len()
+    errdefer out.truncate(start_len)
+    out.reserve(len)
+
+    for s in slices {
+        let path = l.files[s.file].full_path
+        if c.max_open == 0 {
+            let fd = open_checked(l, s.file, std.sys.OpenHow.ReadNonBlockNoFollow, false)?
+            let r = try {
+                read_fd_exact(fd, path, s.file_offset, s.len, mut out)?
+                Option<std.sys.IoError>.None
+            } catch {
+                e => Option<std.sys.IoError>.Some { value: e },
+            }
+            std.sys.close_quiet(move fd)
+            if r is .Some(e) { fail e }
+        } else {
+            let slot = cache_acquire(l, mut c, s.file, false)?
+            read_fd_exact(c.entries[slot].fd, path, s.file_offset, s.len, mut out)?
+        }
+    }
+}
+
+/// Verifies `data` against piece `piece`'s expected length and 20-byte SHA-1 hash.
+pub fn verify(l: Layout, piece: u64, data: [u8]) -> bool {
+    if !l.valid || l.pieces.len() % 20 != 0 || l.pieces.len() / 20 != l.piece_count {
+        return false
+    }
+    if piece >= l.piece_count {
+        return false
+    }
+    let expected_len = l.piece_size(piece)
+    if data.len() != expected_len || data.len() >= (1u64 << 61) {
+        return false
+    }
+    let digest = std.crypto.sha1(data)
+    let off = piece * 20
+    let expected = l.pieces.view_of()[off..off + 20]
+    for i in 0..20 {
+        if digest[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn write_fd_exact(fd: std.os.Fd, path: str, offset: u64, chunk: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0
+    while written < chunk.len() {
+        let n = std.sys.Fs.write_at(fd, offset + written, chunk[written..chunk.len()])?
+        if n == 0 {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path)
+        }
+        if n > chunk.len() - written {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        written += n
+    }
+}
+
+/// Writes `piece` to disk across its file slices, looping over short writes. Answers `false` and
+/// writes nothing if `data` fails [[bt.storage.verify]], so unverified data never reaches disk.
+pub fn write_piece(l: Layout, mut c: FileCache, piece: u64, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !verify(l, piece, data) { return false }
+
+    let slices: Vec<FileSlice> = []
+    l.slices(piece, 0, data.len(), mut slices)
+
+    for s in slices {
+        let path = l.files[s.file].full_path
+        let chunk = data[s.buf_offset..s.buf_offset + s.len]
+        if c.max_open == 0 {
+            let fd = open_checked(l, s.file, std.sys.OpenHow.ReadWriteNoFollow, false)?
+            let w = try {
+                write_fd_exact(fd, path, s.file_offset, chunk)?
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                Option<std.sys.IoError>.None
+            } catch {
+                e => Option<std.sys.IoError>.Some { value: e },
+            }
+            if w is .Some(e) {
+                std.sys.close_quiet(move fd)
+                fail e
+            }
+            std.sys.Fs.close(move fd)?
+        } else {
+            let slot = cache_acquire(l, mut c, s.file, true)?
+            // Mark dirty before writing so even a partial write prior to EIO stays tracked for sync.
+            c.entries[slot].dirty = true
+            write_fd_exact(c.entries[slot].fd, path, s.file_offset, chunk)?
+        }
+    }
+    true
+}
+
+/// Reads piece `piece` into `scratch` and verifies its SHA-1 digest. Missing or short files
+/// answer `false` rather than failing; other I/O and symlink errors propagate.
+pub fn check_piece(l: Layout, mut c: FileCache, piece: u64, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !l.valid || l.pieces.len() % 20 != 0 || l.pieces.len() / 20 != l.piece_count || piece >= l.piece_count {
+        return false
+    }
+    let psize = l.piece_size(piece)
+    scratch.clear()
+    let read_ok = try {
+        read_block(l, mut c, piece, 0, psize, mut scratch)?
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound | std.sys.IoKind.UnexpectedEof, .. } => false,
+        e => fail e,
+    }
+    if !read_ok { return false }
+    verify(l, piece, scratch)
+}
+
+/// Syncs (`SyncMode.Stable`) every file written through `c` since the last call (evicted dirty
+/// files are already synced before closing).
+pub fn sync_written(mut c: FileCache) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..c.entries.len() {
+        if c.entries[i].dirty {
+            std.sys.Fs.sync(c.entries[i].fd, std.os.SyncMode.Stable)?
+            c.entries[i].dirty = false
+        }
+    }
+}

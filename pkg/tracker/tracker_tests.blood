@@ -1,0 +1,380 @@
+/// Tests for `bt.tracker`: URL encoding, response parsing, BEP 12 tier list, and fuzzing.
+namespace bt.tracker
+
+priv fn make_req(event: Event) -> AnnounceRequest {
+    let info_hash: [u8; 20] = [
+        0x00, 0x11, 0x22, 0x41, 0x5a, 0x61, 0x7a, 0x30, 0x39, 0x2d,
+        0x2e, 0x5f, 0x7e, 0x20, 0x2b, 0x2f, 0x3d, 0x26, 0x7f, 0xff,
+    ]
+    let peer_id: [u8; 20] = [
+        '-', 'B', 'T', '0', '0', '0', '1', '-', 'a', 'b',
+        'c', 'd', 'e', 'f', '0', '1', '2', '3', 0x80, 0x0a,
+    ]
+    AnnounceRequest {
+        info_hash,
+        peer_id,
+        port: 6881u16,
+        uploaded: 100u64,
+        downloaded: 200u64,
+        left: 300u64,
+        event,
+        numwant: 50u64,
+        key: 0x0123abcdu32,
+    }
+}
+
+test "announce_url encodes RFC 3986 unreserved, appends query cleanly, and drops fragment" {
+    let u1 = announce_url("http://tracker.example.com/announce#frag?ignored=1", make_req(Event.Started))
+    assert !u1.contains("#")
+    assert !u1.contains("ignored")
+    assert u1.starts_with("http://tracker.example.com/announce?info_hash=")
+    // Unreserved bytes (A Z a z 0 9 - . _ ~) stay raw; others are %XX uppercase.
+    assert u1.contains("info_hash=%00%11%22AZaz09-._~%20%2B%2F%3D%26%7F%FF")
+    assert u1.contains("&peer_id=-BT0001-abcdef0123%80%0A")
+    assert u1.contains("&port=6881&uploaded=100&downloaded=200&left=300&compact=1&numwant=50&key=0123abcd&event=started")
+
+    let u2 = announce_url("https://t.example/a?passkey=secret#sec", make_req(Event.None))
+    assert u2.starts_with("https://t.example/a?passkey=secret&info_hash=")
+    assert !u2.contains("&event=")
+    assert !u2.contains("#")
+
+    let u3 = announce_url("http://t.example/a?", make_req(Event.Stopped))
+    assert u3.starts_with("http://t.example/a?info_hash=")
+    assert u3.ends_with("&event=stopped")
+
+    let u4 = announce_url("http://t.example/a", make_req(Event.Completed))
+    assert u4.ends_with("&event=completed")
+}
+
+test "announce_url unreserved check covers all 256 byte values" {
+    let i: u64 = 0
+    while i < 256 {
+        let hash: [u8; 20] = [0u8; 20]
+        hash[0] = i.to_u8()
+        let req = AnnounceRequest {
+            info_hash: hash,
+            peer_id: [0x41u8; 20],
+            port: 1u16,
+            uploaded: 0u64,
+            downloaded: 0u64,
+            left: 0u64,
+            event: Event.None,
+            numwant: 0u64,
+            key: 0u32,
+        }
+        let u = announce_url("http://t/a", req)
+        let b = i.to_u8()
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if unreserved {
+            assert !u.contains("info_hash=%")
+        } else {
+            assert u.contains("info_hash=%")
+        }
+        i += 1
+    }
+}
+
+test "parse_response handles compact v4, compact v6, relaxed order, port 0 drop, and stats" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d")
+    // Intentionally unsorted keys (peers6, peers, interval, min interval, incomplete, complete)
+    let p6: [u8; 36] = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1a, 0xe1, // [2001:db8::1]:6881
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,                   // [::1]:0 (dropped)
+    ]
+    bt.bencode.push_string(mut out, "peers6")
+    bt.bencode.push_string(mut out, p6)
+    let p4: [u8; 12] = [
+        192, 0, 2, 1, 0x1a, 0xe1, // 192.0.2.1:6881
+        192, 0, 2, 2, 0, 0,       // 192.0.2.2:0 (dropped)
+    ]
+    bt.bencode.push_string(mut out, "peers")
+    bt.bencode.push_string(mut out, p4)
+    bt.bencode.push_string(mut out, "interval")
+    bt.bencode.push_int(mut out, 300)
+    bt.bencode.push_string(mut out, "min interval")
+    bt.bencode.push_int(mut out, 90)
+    bt.bencode.push_string(mut out, "incomplete")
+    bt.bencode.push_int(mut out, 7)
+    bt.bencode.push_string(mut out, "complete")
+    bt.bencode.push_int(mut out, 12)
+    out.push_str("e")
+
+    let resp = parse_response(out)?
+    assert resp.interval_s == 300u64
+    assert resp.min_interval_s == 90u64
+    assert resp.seeders == Option.Some(12u64)
+    assert resp.leechers == Option.Some(7u64)
+    assert resp.peers.len() == 2u64
+    assert resp.peers[0].text() == "192.0.2.1:6881"
+    assert resp.peers[1].text() == "[2001:db8::1]:6881"
+}
+
+test "parse_response handles non-compact dict peers, skipping hostnames and port 0" {
+    let body = "d8:intervali900e5:peersld2:ip9:198.51.100.1:4:porti51413eed2:ip11:example.com4:porti6881eed2:ip3:::14:porti6882eed2:ip9:192.0.2.94:porti0eeee"
+    // Fix length prefix of 198.51.100.1 (12 bytes):
+    let fixed = "d8:intervali900e5:peersld2:ip12:198.51.100.14:porti51413eed2:ip11:example.com4:porti6881eed2:ip3:::14:porti6882eed2:ip9:192.0.2.94:porti0eeee"
+    let _ = body
+    let resp = parse_response(fixed)?
+    assert resp.interval_s == 900u64
+    assert resp.peers.len() == 2u64
+    assert resp.peers[0].text() == "198.51.100.1:51413"
+    assert resp.peers[1].text() == "[::1]:6882"
+}
+
+test "parse_response clamps intervals and defaults missing interval to 1800" {
+    assert parse_response("de")?.interval_s == 1800u64
+    assert parse_response("d8:intervali0ee")?.interval_s == 60u64
+    assert parse_response("d8:intervali-50ee")?.interval_s == 60u64
+    assert parse_response("d8:intervali59ee")?.interval_s == 60u64
+    assert parse_response("d8:intervali60ee")?.interval_s == 60u64
+    assert parse_response("d8:intervali86400ee")?.interval_s == 86400u64
+    assert parse_response("d8:intervali86401ee")?.interval_s == 86400u64
+    let r = parse_response("d8:intervali120e12:min intervali30ee")?
+    assert r.interval_s == 120u64 && r.min_interval_s == 60u64
+    let r2 = parse_response("d8:intervali120e12:min intervali500ee")?
+    assert r2.interval_s == 120u64 && r2.min_interval_s == 120u64
+}
+
+test "parse_response caps peers at 1000 and rejects malformed compact lengths" {
+    let p4 = std.bytes.Bytes.new()
+    for i in 0u64..1200u64 {
+        p4.push_byte(10u8)
+        p4.push_byte(0u8)
+        p4.push_byte((i >> 8u64).to_u8())
+        p4.push_byte((i & 255u64).to_u8())
+        p4.push_byte(0x1au8)
+        p4.push_byte(0xe1u8)
+    }
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("d5:peers")
+    bt.bencode.push_string(mut msg, p4.view_of())
+    msg.push_str("e")
+    let resp = parse_response(msg)?
+    assert resp.peers.len() == 1000u64
+
+    // Compact peers not multiple of 6
+    let bad4 = match (try parse_response("d5:peers5:abcdee")) {
+        .Err(Error.InvalidResponse { .. }) => true,
+        _ => false,
+    }
+    assert bad4
+
+    // Compact peers6 not multiple of 18
+    let bad6 = match (try parse_response("d6:peers66:123456e")) {
+        .Err(Error.InvalidResponse { .. }) => true,
+        _ => false,
+    }
+    assert bad6
+
+    // 999 IPv4 + 5 IPv6 -> capped at 1000 total peers
+    let p4_999 = std.bytes.Bytes.new()
+    for i in 0u64..999u64 {
+        p4_999.push_bytes([10u8, 1u8, (i >> 8u64).to_u8(), (i & 255u64).to_u8(), 0x1au8, 0xe1u8])
+    }
+    let p6_5 = std.bytes.Bytes.new()
+    for i in 0u64..5u64 {
+        p6_5.push_bytes([0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, (i + 1u64).to_u8(), 0x1au8, 0xe1u8])
+    }
+    let combined = std.bytes.Bytes.new()
+    combined.push_str("d5:peers")
+    bt.bencode.push_string(mut combined, p4_999.view_of())
+    combined.push_str("6:peers6")
+    bt.bencode.push_string(mut combined, p6_5.view_of())
+    combined.push_str("e")
+    let combined_resp = parse_response(combined)?
+    assert combined_resp.peers.len() == 1000u64
+    assert combined_resp.peers[999].is_v6()
+}
+
+test "parse_response rejects malformed roots, ports, and non-string failure reason" {
+    assert match (try parse_response("not bencode")) {
+        .Err(Error.InvalidBencode { .. }) => true,
+        _ => false,
+    }
+    assert match (try parse_response("li1ee")) {
+        .Err(Error.InvalidResponse { .. }) => true,
+        _ => false,
+    }
+    assert match (try parse_response("d14:failure reasoni1ee")) {
+        .Err(Error.InvalidResponse { .. }) => true,
+        _ => false,
+    }
+    assert match (try parse_response("d5:peersld2:ip9:127.0.0.14:porti70000eeee")) {
+        .Err(Error.InvalidResponse { .. }) => true,
+        _ => false,
+    }
+    assert match (try parse_response("d5:peersld2:ip9:127.0.0.14:porti-1eeee")) {
+        .Err(Error.InvalidResponse { .. }) => true,
+        _ => false,
+    }
+}
+
+test "parse_response sanitizes failure reason: lossy UTF-8, strips controls, truncates <= 200 bytes" {
+    let raw_reason = std.bytes.Bytes.new()
+    // C0 control (ESC [ 31m), invalid UTF-8 0xff, C1 CSI (0xC2 0x9B), DEL (0x7F), then text + 4-byte emoji near boundary
+    raw_reason.push_byte(0x1bu8)
+    raw_reason.push_str("[31m")
+    raw_reason.push_byte(0xffu8)
+    raw_reason.push_byte(0xc2u8)
+    raw_reason.push_byte(0x9bu8)
+    raw_reason.push_byte(0x7fu8)
+    raw_reason.push_byte(0x0au8)
+    for _ in 0..191 { raw_reason.push_byte('x') }
+    // Add a 4-byte scalar U+1F600 (F0 9F 98 80) which won't fit completely in remaining 2 bytes (3 + 195 = 198)
+    raw_reason.push_bytes([0xf0u8, 0x9fu8, 0x98u8, 0x80u8])
+    raw_reason.push_str("tail")
+
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("d14:failure reason")
+    bt.bencode.push_string(mut msg, raw_reason.view_of())
+    msg.push_str("e")
+
+    let reason: str = match (try parse_response(msg)) {
+        .Err(Error.Refused { reason }) => reason,
+        _ => { assert false; "" },
+    }
+    assert reason.len() <= 200u64
+    assert reason.starts_with("[31m\u{fffd}xxx")
+    assert !reason.contains("\u{001b}")
+    assert !reason.contains("\u{007f}")
+    assert !reason.contains("\u{009b}")
+    assert !reason.contains("\n")
+    // Must remain valid UTF-8 and not include partial emoji or tail
+    assert (try std.bytes.validate_utf8(reason)).is_ok()
+    assert reason.len() == 198u64
+}
+
+test "TierList filters schemes, shuffles per tier deterministically, and implements BEP 12 rotation" {
+    let empty = TierList.new([["udp://t1/announce", "ftp://bad"], []], 42u64)
+    assert empty.current().is_none()
+    assert !empty.fail_current()
+    empty.succeed()
+    assert empty.current().is_none()
+
+    let t1 = TierList.new([
+        ["http://a/1", "udp://skip/1", "https://b/2", "http://c/3"],
+        ["https://d/4", "http://e/5"],
+    ], 123u64)
+    let t2 = TierList.new([
+        ["http://a/1", "udp://skip/1", "https://b/2", "http://c/3"],
+        ["https://d/4", "http://e/5"],
+    ], 123u64)
+    assert t1.current() == t2.current()
+
+    // Walk every URL across both tiers; tier 0 URLs precede tier 1 URLs, wrap returns false after last.
+    let seen: Vec<str> = []
+    seen.push(t1.current() ?? "")
+    assert t1.fail_current()
+    seen.push(t1.current() ?? "")
+    assert t1.fail_current()
+    seen.push(t1.current() ?? "")
+    // Now moving into tier 1
+    assert t1.fail_current()
+    let t1_first = t1.current() ?? ""
+    assert t1_first == "https://d/4" || t1_first == "http://e/5"
+    seen.push(t1_first.clone())
+    assert t1.fail_current()
+    let t1_second = t1.current() ?? ""
+    assert (t1_second == "https://d/4" || t1_second == "http://e/5") && t1_second != t1_first
+    seen.push(t1_second.clone())
+
+    // After last URL, fail_current wraps to start and returns false.
+    assert !t1.fail_current()
+    assert t1.current() == Option.Some(seen[0].clone())
+
+    // Advance to tier 1 index 1 (`t1_second`) and succeed: moves `t1_second` to front of tier 1 and resets to tier 0.
+    assert t1.fail_current()
+    assert t1.fail_current()
+    assert t1.fail_current()
+    assert t1.fail_current()
+    assert t1.current() == Option.Some(t1_second.clone())
+    t1.succeed()
+    assert t1.current() == Option.Some(seen[0].clone())
+
+    // Fail through tier 0 again -> first URL in tier 1 is now `t1_second`.
+    assert t1.fail_current()
+    assert t1.fail_current()
+    assert t1.fail_current()
+    assert t1.current() == Option.Some(t1_second)
+}
+
+priv fn gen_tracker_response(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    out.push_byte('d')
+    let n = t.pick(5)
+    for _ in 0..n {
+        let field = t.pick(6)
+        if field == 0 {
+            bt.bencode.push_string(mut out, "interval")
+            bt.bencode.push_int(mut out, t.draw<i64>())
+        } else if field == 1 {
+            bt.bencode.push_string(mut out, "min interval")
+            bt.bencode.push_int(mut out, t.draw<i64>())
+        } else if field == 2 {
+            bt.bencode.push_string(mut out, "peers")
+            let count = t.pick(8)
+            let p = std.bytes.Bytes.new()
+            for _ in 0..count {
+                for _ in 0..6 { p.push_byte(t.draw<u8>()) }
+            }
+            bt.bencode.push_string(mut out, p.view_of())
+        } else if field == 3 {
+            bt.bencode.push_string(mut out, "peers6")
+            let count = t.pick(4)
+            let p = std.bytes.Bytes.new()
+            for _ in 0..count {
+                for _ in 0..18 { p.push_byte(t.draw<u8>()) }
+            }
+            bt.bencode.push_string(mut out, p.view_of())
+        } else if field == 4 {
+            bt.bencode.push_string(mut out, "complete")
+            bt.bencode.push_int(mut out, t.draw<i64>())
+        } else {
+            bt.bencode.push_string(mut out, "failure reason")
+            let r = std.bytes.Bytes.new()
+            for _ in 0..t.pick(30) { r.push_byte(t.draw<u8>()) }
+            bt.bencode.push_string(mut out, r.view_of())
+        }
+    }
+    out.push_byte('e')
+}
+
+test "parse_response fuzz on random and mutated inputs never traps and preserves invariants" {
+    verify.property(seed: 1, trials: 1000) { mut t =>
+        let src = std.bytes.Bytes.new()
+        let mode = t.pick(3)
+        if mode == 0 {
+            gen_tracker_response(mut t, mut src)
+        } else if mode == 1 {
+            gen_tracker_response(mut t, mut src)
+            if src.len() > 0 {
+                for _ in 0..t.pick(5) {
+                    let at = t.pick(src.len())
+                    let hole = src.slice_mut(at, at + 1)
+                    hole[0] = t.draw<u8>()
+                }
+            }
+        } else {
+            for _ in 0..t.pick(64) { src.push_byte(t.draw<u8>()) }
+        }
+        match (try parse_response(src)) {
+            .Ok(resp) => {
+                let no_zero_port = true
+                for p in resp.peers {
+                    if p.port() == 0u16 { no_zero_port = false }
+                }
+                resp.interval_s >= 60u64
+                    && resp.interval_s <= 86400u64
+                    && resp.peers.len() <= 1000u64
+                    && no_zero_port
+            },
+            .Err(err) => match err {
+                Error.Refused { reason } => reason.len() <= 200u64 && (try std.bytes.validate_utf8(reason)).is_ok(),
+                _ => true,
+            },
+        }
+    }
+}

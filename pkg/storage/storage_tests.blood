@@ -1,0 +1,712 @@
+/// Tests for `bt.storage`: layout mapping, LRU FileCache, SHA-1 verification, symlink
+/// confinement on real TempDir, SimFs fault injection, multi-worker fork sharing, and
+/// verify.property fuzzing.
+namespace bt.storage
+
+priv fn assert_shareable<T: std.Shareable>(_x: T) {}
+
+priv fn make_pieces(data: [u8], piece_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if piece_len == 0 || data.len() == 0 { return out }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end = if pos + piece_len < data.len() { pos + piece_len } else { data.len() }
+        let digest = std.crypto.sha1(data[pos..end])
+        for i in 0..20 { out.push(digest[i]) }
+        pos = end
+    }
+    out
+}
+
+priv fn make_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(((i * 31 + seed * 17 + 7) % 251).to_u8())
+    }
+    out
+}
+
+priv fn spec(parts: Vec<str>, length: u64) -> FileSpec {
+    FileSpec { path: parts.clone(), length }
+}
+
+test "layout piece counts, sizes, and binary-search slices skip zero-length files" {
+    let files: Vec<FileSpec> = [
+        spec(["empty0.bin"], 0),
+        spec(["a", "one.bin"], 5),
+        spec(["a", "empty1.bin"], 0),
+        spec(["a", "empty2.bin"], 0),
+        spec(["b", "two.bin"], 6),
+        spec(["c", "three.bin"], 3),
+        spec(["empty3.bin"], 0),
+    ]
+    let payload = make_pattern(14, 1)
+    let pieces = make_pieces(payload, 4)
+    let l = Layout.new("/torrent", move files, 4, move pieces)
+
+    assert_shareable<Layout>(l)
+    assert l.total_length() == 14
+    assert l.piece_count() == 4
+    assert l.piece_size(0) == 4
+    assert l.piece_size(1) == 4
+    assert l.piece_size(2) == 4
+    assert l.piece_size(3) == 2
+    assert l.piece_size(4) == 0
+    assert l.piece_size(999) == 0
+
+    // Seed `out` with a dummy entry to verify `slices` clears it first.
+    let out: Vec<FileSlice> = [FileSlice { file: 99, file_offset: 99, buf_offset: 99, len: 99 }]
+
+    // Piece 0: bytes 0..4 inside file 1 (skipping file 0 of len 0).
+    l.slices(0, 0, 4, mut out)
+    assert out == [FileSlice { file: 1, file_offset: 0, buf_offset: 0, len: 4 }]
+
+    // Piece 1: byte 4 in file 1 (len 1), then skips files 2 & 3, bytes 0..3 in file 4.
+    l.slices(1, 0, 4, mut out)
+    assert out == [
+        FileSlice { file: 1, file_offset: 4, buf_offset: 0, len: 1 },
+        FileSlice { file: 4, file_offset: 0, buf_offset: 1, len: 3 },
+    ]
+
+    // Sub-block spanning file 4 -> file 5.
+    l.slices(2, 2, 2, mut out)
+    assert out == [
+        FileSlice { file: 4, file_offset: 5, buf_offset: 0, len: 1 },
+        FileSlice { file: 5, file_offset: 0, buf_offset: 1, len: 1 },
+    ]
+
+    // Zero-length slice and out-of-range slices produce empty `out` without trapping.
+    l.slices(0, 2, 0, mut out)
+    assert out.is_empty()
+    l.slices(4, 0, 1, mut out)
+    assert out.is_empty()
+    l.slices(3, 1, 2, mut out)
+    assert out.is_empty()
+    l.slices(0, 10, 1, mut out)
+    assert out.is_empty()
+}
+
+test "verify checks piece index, length, digest, and piece-table integrity" {
+    let payload = make_pattern(10, 3)
+    let pieces = make_pieces(payload, 4)
+    let l = Layout.new("/t", [spec(["f.bin"], 10)], 4, move pieces)
+
+    assert verify(l, 0, payload[0..4])
+    assert verify(l, 1, payload[4..8])
+    assert verify(l, 2, payload[8..10])
+    assert !verify(l, 3, [])
+    assert !verify(l, 0, payload[0..3])
+    assert !verify(l, 0, payload[0..5])
+
+    let bad = payload[0..4].to_vec()
+    bad[0] = bad[0] ^ 0xFFu8
+    assert !verify(l, 0, bad)
+
+    // Mismatched pieces table length is rejected safely.
+    let short_pieces = make_pieces(payload, 4)
+    let _ = try short_pieces.pop()
+    let l_bad = Layout.new("/t", [spec(["f.bin"], 10)], 4, move short_pieces)
+    assert !verify(l_bad, 0, payload[0..4])
+}
+
+test "malicious or invalid layouts fail cleanly without trapping" {
+    provide { std.sys.MemFs } {
+        let cache = FileCache.new(2)
+        defer FileCache.close(move cache)
+
+        let bad_cases: Vec<Vec<FileSpec>> = [
+            [spec(["..", "escape.bin"], 4)],
+            [spec([".", "x.bin"], 4)],
+            [spec(["a/b", "x.bin"], 4)],
+            [spec(["a\\b", "x.bin"], 4)],
+            [spec([""], 4)],
+            [spec([], 4)],
+            [spec(["huge.bin"], std.sys.MAX_FILE_LEN + 1)],
+            [spec(["a.bin"], std.u64.MAX), spec(["b.bin"], 1)],
+        ]
+        for case in move bad_cases {
+            let l = Layout.new("/root", move case, 4, [])
+            assert (try prepare(l, mut cache)).is_err()
+            assert !verify(l, 0, [0u8, 0, 0, 0])
+            let scratch = std.bytes.Bytes.new()
+            assert !(check_piece(l, mut cache, 0, mut scratch) ?? true)
+        }
+
+        let zero_pl = Layout.new("/root", [spec(["a.bin"], 4)], 0, [])
+        assert zero_pl.piece_count() == 0
+        assert zero_pl.piece_size(0) == 0
+        assert !verify(zero_pl, 0, [0u8, 0, 0, 0])
+
+        let empty_root = Layout.new("", [spec(["a.bin"], 4)], 4, [])
+        assert (try prepare(empty_root, mut cache)).is_err()
+    }
+}
+
+test "prepare creates zero-length and sparse files, preserves right-sized files, and resizes mismatched ones" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dl/sub")?
+        std.sys.Fs.write("/dl/same.bin", [10u8, 20, 30, 40, 50])?
+        std.sys.Fs.write("/dl/grow.bin", [1u8, 2])?
+        std.sys.Fs.write("/dl/shrink.bin", [9u8, 8, 7, 6, 5, 4])?
+
+        let files: Vec<FileSpec> = [
+            spec(["same.bin"], 5),
+            spec(["grow.bin"], 6),
+            spec(["shrink.bin"], 3),
+            spec(["sub", "empty.bin"], 0),
+            spec(["newdir", "nested", "new.bin"], 4),
+        ]
+        let payload = make_pattern(18, 9)
+        let pieces = make_pieces(payload, 5)
+        let l = Layout.new("/dl", move files, 5, move pieces)
+        let cache = FileCache.new(2)
+        defer FileCache.close(move cache)
+
+        prepare(l, mut cache)?
+
+        // File already at length 5 was not modified or truncated.
+        assert std.sys.Fs.read("/dl/same.bin")? == [10u8, 20, 30, 40, 50]
+        // Shorter file extended with zeros to 6.
+        assert std.sys.Fs.read("/dl/grow.bin")? == [1u8, 2, 0, 0, 0, 0]
+        // Longer file shrunk to 3.
+        assert std.sys.Fs.read("/dl/shrink.bin")? == [9u8, 8, 7]
+        // Zero-length file and new nested file created at exact lengths.
+        assert std.sys.Fs.stat("/dl/sub/empty.bin")?.len == 0
+        assert std.sys.Fs.stat("/dl/newdir/nested/new.bin")?.len == 4
+    }
+}
+
+test "write_piece refuses unverified data, check_piece handles missing/short files, read_block preserves out" {
+    provide { std.sys.MemFs } {
+        let payload = make_pattern(10, 5)
+        let pieces = make_pieces(payload, 4)
+        let files: Vec<FileSpec> = [spec(["a.bin"], 5), spec(["b.bin"], 5)]
+        let l = Layout.new("/t", move files, 4, move pieces)
+        let cache = FileCache.new(2)
+        defer FileCache.close(move cache)
+
+        // Missing files before prepare: check_piece returns false (not error).
+        let scratch = std.bytes.Bytes.new()
+        scratch.push_str("stale")
+        assert !(check_piece(l, mut cache, 0, mut scratch)?)
+
+        prepare(l, mut cache)?
+
+        // Corrupt piece data is refused and never written to disk.
+        let bad = payload[0..4].to_vec()
+        bad[2] = bad[2] ^ 1u8
+        assert !write_piece(l, mut cache, 0, bad)?
+        assert std.sys.Fs.read("/t/a.bin")? == [0u8, 0, 0, 0, 0]
+
+        // Wrong length is refused.
+        assert !write_piece(l, mut cache, 0, payload[0..3])?
+
+        // Valid write succeeds and check_piece verifies it.
+        assert write_piece(l, mut cache, 0, payload[0..4])?
+        assert write_piece(l, mut cache, 1, payload[4..8])?
+        assert write_piece(l, mut cache, 2, payload[8..10])?
+        sync_written(mut cache)?
+
+        assert check_piece(l, mut cache, 0, mut scratch)?
+        assert check_piece(l, mut cache, 1, mut scratch)?
+        assert check_piece(l, mut cache, 2, mut scratch)?
+
+        // read_block appends onto existing `out` bytes.
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([0xAAu8, 0xBB])
+        read_block(l, mut cache, 1, 0, 4, mut out)?
+        assert out.len() == 6
+        assert out.view_of()[0..2] == [0xAAu8, 0xBB][..]
+        assert out.view_of()[2..6] == payload[4..8]
+
+        // Short file on disk: check_piece returns false, read_block fails UnexpectedEof and leaves out intact.
+        let fd = std.sys.Fs.open("/t/b.bin", std.sys.OpenHow.ReadWriteNoFollow)?
+        let trunc_res = try {
+            std.sys.Fs.truncate(fd, 2)?
+            Option<std.sys.IoError>.None
+        } catch {
+            e => Option<std.sys.IoError>.Some { value: e },
+        }
+        std.sys.close_quiet(move fd)
+        if trunc_res is .Some(e) { fail e }
+
+        // Drop cache so check_piece / read_block sees fresh file state if needed, or even with open fd:
+        assert !(check_piece(l, mut cache, 2, mut scratch)?)
+        let before = out.len()
+        let eof_res = try read_block(l, mut cache, 2, 0, 2, mut out)
+        assert eof_res is .Err { error: std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } }
+        assert out.len() == before
+    }
+}
+
+test "real TempDir allows symlinked root but refuses intermediate and final symlinks" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("bt_storage_sym")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let outside = td.join("outside.txt")?
+        std.sys.Fs.write(outside, [0x55u8, 0x55, 0x55, 0x55])?
+        let outside_dir = td.join("outside_dir")?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        // 1. Root itself IS a symlink to a real directory -> allowed!
+        let real_root = td.join("real_root")?
+        std.sys.Fs.make_dir_all(real_root)?
+        let sym_root = td.join("sym_root")?
+        std.sys.Fs.symlink(real_root, sym_root)?
+
+        let payload = make_pattern(8, 11)
+        let pieces = make_pieces(payload, 4)
+        let l_ok = Layout.new(sym_root, [spec(["sub", "ok.bin"], 8)], 4, move pieces)
+        let c_ok = FileCache.new(2)
+        defer FileCache.close(move c_ok)
+
+        prepare(l_ok, mut c_ok)?
+        assert write_piece(l_ok, mut c_ok, 0, payload[0..4])?
+        assert write_piece(l_ok, mut c_ok, 1, payload[4..8])?
+        sync_written(mut c_ok)?
+        let scratch = std.bytes.Bytes.new()
+        assert check_piece(l_ok, mut c_ok, 0, mut scratch)?
+        assert check_piece(l_ok, mut c_ok, 1, mut scratch)?
+
+        // 2. Final component is a symlink pointing outside root -> refused!
+        let root_final = td.join("root_final")?
+        std.sys.Fs.make_dir_all(std.path.join(root_final, "sub"))?
+        std.sys.Fs.symlink(outside, std.path.join(root_final, "sub/leaf.bin"))?
+
+        let l_leaf = Layout.new(root_final, [spec(["sub", "leaf.bin"], 4)], 4, make_pieces(payload[0..4], 4))
+        let c_leaf = FileCache.new(1)
+        defer FileCache.close(move c_leaf)
+
+        assert (try prepare(l_leaf, mut c_leaf)).is_err()
+        assert (try write_piece(l_leaf, mut c_leaf, 0, payload[0..4])).is_err()
+        let out = std.bytes.Bytes.new()
+        assert (try read_block(l_leaf, mut c_leaf, 0, 0, 4, mut out)).is_err()
+        assert (try check_piece(l_leaf, mut c_leaf, 0, mut scratch)).is_err()
+        assert std.sys.Fs.read(outside)? == [0x55u8, 0x55, 0x55, 0x55]
+
+        // 3. Intermediate directory below root is a symlink pointing outside root -> refused!
+        let root_mid = td.join("root_mid")?
+        std.sys.Fs.make_dir_all(root_mid)?
+        std.sys.Fs.symlink(outside_dir, std.path.join(root_mid, "escape"))?
+
+        let l_mid = Layout.new(root_mid, [spec(["escape", "deep", "f.bin"], 4)], 4, make_pieces(payload[0..4], 4))
+        let c_mid = FileCache.new(1)
+        defer FileCache.close(move c_mid)
+
+        assert (try prepare(l_mid, mut c_mid)).is_err()
+        assert (try write_piece(l_mid, mut c_mid, 0, payload[0..4])).is_err()
+        assert (try read_block(l_mid, mut c_mid, 0, 0, 4, mut out)).is_err()
+        assert (try check_piece(l_mid, mut c_mid, 0, mut scratch)).is_err()
+        assert !std.sys.Fs.exists(std.path.join(outside_dir, "deep"))?
+    }
+}
+
+test "Layout is Shareable and usable concurrently by forked workers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bt_storage_fork")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let payload = make_pattern(32, 23)
+        let pieces = make_pieces(payload, 8)
+        let files: Vec<FileSpec> = [
+            spec(["p0.bin"], 12),
+            spec(["empty.bin"], 0),
+            spec(["sub", "p1.bin"], 20),
+        ]
+        let l = Layout.new(td.path(), move files, 8, move pieces)
+        {
+            let prep_cache = FileCache.new(2)
+            defer FileCache.close(move prep_cache)
+            prepare(l, mut prep_cache)?
+        }
+
+        scope {
+            let w0 = fork {
+                let c = FileCache.new(1)
+                defer FileCache.close(move c)
+                assert write_piece(l, mut c, 0, payload[0..8])?
+                assert write_piece(l, mut c, 1, payload[8..16])?
+                sync_written(mut c)?
+                true
+            }
+            let w1 = fork {
+                let c = FileCache.new(1)
+                defer FileCache.close(move c)
+                assert write_piece(l, mut c, 2, payload[16..24])?
+                assert write_piece(l, mut c, 3, payload[24..32])?
+                sync_written(mut c)?
+                true
+            }
+            let r0 = w0.join()
+            let r1 = w1.join()
+            assert r0?
+            assert r1?
+        }
+
+        let verify_cache = FileCache.new(2)
+        defer FileCache.close(move verify_cache)
+        let scratch = std.bytes.Bytes.new()
+        for p in 0..4 {
+            assert check_piece(l, mut verify_cache, p, mut scratch)?
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ShortIoState {
+    read_calls: u64 = 0,
+    write_calls: u64 = 0,
+    sync_calls: u64 = 0,
+    non_stable_syncs: u64 = 0,
+    max_chunk: u64 = 3,
+}
+
+priv shareable service ShortIoCtrl {
+    fn reset(max_chunk: u64);
+    fn on_read(want: u64) -> u64;
+    fn on_write(len: u64) -> u64;
+    fn on_sync(how: std.os.SyncMode);
+    fn snapshot() -> ShortIoState;
+}
+
+priv layer ShortIoCtrlLive: ShortIoCtrl {
+    let cell: std.sync.Shared<std.sync.Mutex<ShortIoState>> =
+        std.sync.Shared.new_mutex<ShortIoState>(ShortIoState {})
+    fn reset(max_chunk: u64) {
+        cell.with_mutex(|mut s: ShortIoState| {
+            s = ShortIoState { max_chunk }
+        })
+    }
+    fn on_read(want: u64) -> u64 {
+        cell.with_mutex(|mut s: ShortIoState| -> u64 {
+            s.read_calls += 1
+            if want > s.max_chunk { s.max_chunk } else { want }
+        })
+    }
+    fn on_write(len: u64) -> u64 {
+        cell.with_mutex(|mut s: ShortIoState| -> u64 {
+            s.write_calls += 1
+            if len > s.max_chunk { s.max_chunk } else { len }
+        })
+    }
+    fn on_sync(how: std.os.SyncMode) {
+        cell.with_mutex(|mut s: ShortIoState| {
+            s.sync_calls += 1
+            if !(how is std.os.SyncMode.Stable) { s.non_stable_syncs += 1 }
+        })
+    }
+    fn snapshot() -> ShortIoState {
+        cell.with_mutex(|mut s: ShortIoState| -> ShortIoState { s })
+    }
+}
+
+priv layer ShortSimFs: std.sys.Fs needs { std.sim.Disk, ShortIoCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.read(path)? } }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.read_into(path, mut into)? } }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { provide { std.sys.SimFs } { std.sys.Fs.read_text(path)? } }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.write(path, bytes)? } }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.list(dir)? } }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.stat(path)? } }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.stat_fd(fd)? } }
+    fn remove(path: str) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.remove(path)? } }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.rename(from, to)? } }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.create_dir_mode(path, mode)? } }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.read_link(path)? } }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.resolve(path)? } }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.exists(path)? } }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.make_dir_all(path)? } }
+    fn remove_tree(path: str) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.remove_tree(path)? } }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.open(path, how)? } }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.read_some(fd, mut into)? } }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.write_all(fd, bytes)? } }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        ShortIoCtrl.on_sync(how)
+        provide { std.sys.SimFs } { std.sys.Fs.sync(fd, how)? }
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.lock(fd, how)? } }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.size(fd)? } }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let cap = ShortIoCtrl.on_read(len)
+        provide { std.sys.SimFs } { std.sys.Fs.read_at(fd, at, cap, mut into)? }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let cap = ShortIoCtrl.on_write(bytes.len())
+        provide { std.sys.SimFs } { std.sys.Fs.write_at(fd, at, bytes[0..cap])? }
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.truncate(fd, len)? } }
+    fn temp_seed(leaf: str) -> (i32, u64) { provide { std.sys.SimFs } { std.sys.Fs.temp_seed(leaf) } }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.copy_file_with(from, to, opts)? } }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.close(move fd)? } }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.open_mode_os(path, how, mode)? } }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.read_into_os(path, mut into)? } }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.write_os(path, bytes)? } }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.stat_os(path)? } }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.stat_follow_os(path)? } }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.exists_os(path)? } }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.remove_os(path)? } }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.rename_os(from, to)? } }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.link_os(from, to)? } }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.create_dir_mode_os(path, mode)? } }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.sync_dir_os(dir)? } }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.mmap_ro_os(path)? } }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.mmap_ro_fd(fd)? } }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.mmap_shm_ro_fd(fd)? } }
+}
+
+test "short reads/writes loop to completion and dirty evictions sync before closing" {
+    provide { std.sim.SimDisk, ShortIoCtrlLive } {
+        ShortIoCtrl.reset(3)
+        provide { ShortSimFs } {
+            let payload = make_pattern(21, 31)
+            let pieces = make_pieces(payload, 7)
+            let files: Vec<FileSpec> = [
+                spec(["f0.bin"], 7),
+                spec(["f1.bin"], 7),
+                spec(["f2.bin"], 7),
+            ]
+            let l = Layout.new("/sim", move files, 7, move pieces)
+            let cache = FileCache.new(1)
+            defer FileCache.close(move cache)
+
+            prepare(l, mut cache)?
+            // Prepare didn't write data, so sync_calls should still be 0.
+            assert ShortIoCtrl.snapshot().sync_calls == 0
+
+            // Write 3 pieces across 3 files with max_open = 1:
+            // f0 evicted when opening f1 -> 1 sync; f1 evicted when opening f2 -> 2 syncs.
+            assert write_piece(l, mut cache, 0, payload[0..7])?
+            assert write_piece(l, mut cache, 1, payload[7..14])?
+            assert write_piece(l, mut cache, 2, payload[14..21])?
+            let mid = ShortIoCtrl.snapshot()
+            assert mid.sync_calls == 2
+            assert mid.write_calls >= 9
+
+            // Final sync_written flushes f2 (sync_calls -> 3), then a second call does nothing.
+            sync_written(mut cache)?
+            let after_sync = ShortIoCtrl.snapshot()
+            assert after_sync.sync_calls == 3
+            assert after_sync.non_stable_syncs == 0
+            sync_written(mut cache)?
+            assert ShortIoCtrl.snapshot().sync_calls == 3
+
+            // Read across all 3 files with short reads (max 3 bytes per read_at).
+            let out = std.bytes.Bytes.new()
+            for p in 0..3 {
+                read_block(l, mut cache, p, 0, 7, mut out)?
+            }
+            assert out.view_of() == payload.view_of()
+            assert ShortIoCtrl.snapshot().read_calls >= 9
+        }
+    }
+}
+
+test "SimFs faults: EIO, ENOSPC, and short_write_at fail cleanly without fd leaks" {
+    // 1. Write EIO (prepare runs 2 truncates -> ops=2, so eio_at: 3 hits the write_at)
+    provide { std.sim.SimDisk } {
+        let payload = make_pattern(10, 7)
+        let l = Layout.new("/sim", [spec(["a.bin"], 5), spec(["b.bin"], 5)], 5, make_pieces(payload, 5))
+        provide { std.sys.SimFs } {
+            let c = FileCache.new(1)
+            defer FileCache.close(move c)
+            prepare(l, mut c)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 3, space: 0 })
+            let w_err = try write_piece(l, mut c, 0, payload[0..5])
+            assert w_err is .Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.EIO
+        }
+    }
+
+    // 2. ENOSPC on prepare/write
+    provide { std.sim.SimDisk } {
+        let payload = make_pattern(16, 8)
+        let l = Layout.new("/sim", [spec(["a.bin"], 16)], 8, make_pieces(payload, 8))
+        provide { std.sys.SimFs } {
+            let c = FileCache.new(1)
+            defer FileCache.close(move c)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 8 })
+            let p_err = try prepare(l, mut c)
+            assert p_err is .Err { error: std.sys.IoError { .. } }
+        }
+    }
+
+    // 3. Read EIO
+    provide { std.sim.SimDisk } {
+        let payload = make_pattern(8, 9)
+        let l = Layout.new("/sim", [spec(["a.bin"], 8)], 8, make_pieces(payload, 8))
+        provide { std.sys.SimFs } {
+            let c = FileCache.new(1)
+            defer FileCache.close(move c)
+            prepare(l, mut c)?
+            assert write_piece(l, mut c, 0, payload)?
+            sync_written(mut c)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+            let out = std.bytes.Bytes.new()
+            let r_err = try read_block(l, mut c, 0, 0, 8, mut out)
+            assert r_err is .Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.EIO
+        }
+    }
+
+    // 4. SimFs short_write_at fault
+    provide { std.sim.SimDisk } {
+        let payload = make_pattern(8, 12)
+        let l = Layout.new("/sim", [spec(["a.bin"], 8)], 8, make_pieces(payload, 8))
+        provide { std.sys.SimFs } {
+            let c = FileCache.new(1)
+            defer FileCache.close(move c)
+            prepare(l, mut c)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 })
+            let s_err = try write_piece(l, mut c, 0, payload)
+            assert s_err is .Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.EIO
+        }
+    }
+}
+
+test "property: all pieces' slices cover 0..total bijectively with no gaps or overlaps" {
+    verify.property(seed: 101, trials: 300) { mut t =>
+        let file_count = t.pick(8) + 1
+        let files: Vec<FileSpec> = []
+        let starts: Vec<u64> = []
+        let total: u64 = 0
+
+        for i in 0..file_count {
+            // Mix zeros, tiny sizes, and larger sizes.
+            let len: u64 = if t.pick(4) == 0 { 0 } else { t.uint_span(1, 50) }
+            starts.push(total)
+            total += len
+            files.push(spec(["d${i % 3}", "f${i}.bin"], len))
+        }
+
+        let piece_len = t.uint_span(1, 35)
+        let l = Layout.new("/prop", move files, piece_len, [])
+        assert l.total_length() == total
+
+        let cursor: u64 = 0
+        let out: Vec<FileSlice> = []
+        for p in 0..l.piece_count() {
+            let psize = l.piece_size(p)
+            assert psize > 0
+            l.slices(p, 0, psize, mut out)
+
+            let buf_pos: u64 = 0
+            for s in out {
+                assert s.len > 0
+                assert s.buf_offset == buf_pos
+                let global_start = starts[s.file] + s.file_offset
+                assert global_start == cursor
+                cursor += s.len
+                buf_pos += s.len
+            }
+            assert buf_pos == psize
+        }
+        cursor == total
+    }
+}
+
+test "property: write all pieces then read back matches original bytes with max_open 1" {
+    verify.property(seed: 202, trials: 120) { mut t =>
+        let file_count = t.pick(6) + 1
+        let files: Vec<FileSpec> = []
+        let total: u64 = 0
+        for i in 0..file_count {
+            let len: u64 = if t.pick(4) == 0 { 0 } else { t.uint_span(1, 40) }
+            total += len
+            files.push(spec(["sub${i % 2}", "file${i}.dat"], len))
+        }
+        let piece_len = t.uint_span(1, 25)
+        let payload = Vec.with_capacity<u8>(total)
+        for _ in 0..total { payload.push(t.draw<u8>()) }
+        let pieces = make_pieces(payload, piece_len)
+        let l = Layout.new("/rw_prop", move files, piece_len, move pieces)
+
+        provide { std.sys.MemFs } {
+            let cache = FileCache.new(1)
+            defer FileCache.close(move cache)
+            prepare(l, mut cache)?
+
+            // Write pieces in reverse order to exercise non-sequential LRU eviction.
+            let n = l.piece_count()
+            let idx = n
+            while idx > 0 {
+                idx -= 1
+                let start = idx * piece_len
+                let end = start + l.piece_size(idx)
+                assert write_piece(l, mut cache, idx, payload[start..end])?
+            }
+            sync_written(mut cache)?
+
+            // Verify every piece via check_piece and read_block.
+            let scratch = std.bytes.Bytes.new()
+            let read_all = std.bytes.Bytes.new()
+            for p in 0..n {
+                assert check_piece(l, mut cache, p, mut scratch)?
+                let psize = l.piece_size(p)
+                let split = if psize > 1 { t.uint_span(0, psize) } else { psize }
+                read_block(l, mut cache, p, 0, split, mut read_all)?
+                read_block(l, mut cache, p, split, psize - split, mut read_all)?
+            }
+            read_all.view_of() == payload.view_of()
+        }
+    }
+}
+
+test "max_open 0, cache read-to-write upgrade, empty file list, and sync EIO on LRU eviction" {
+    provide { std.sys.MemFs } {
+        // Empty file list creates root and succeeds.
+        let l_empty = Layout.new("/empty_root", [], 4, [])
+        let c0 = FileCache.new(0)
+        defer FileCache.close(move c0)
+        prepare(l_empty, mut c0)?
+        assert std.sys.Fs.exists("/empty_root")?
+        assert l_empty.total_length() == 0
+        assert l_empty.piece_count() == 0
+
+        // max_open = 0 works end-to-end across multi-file pieces.
+        let payload = make_pattern(10, 41)
+        let pieces = make_pieces(payload, 5)
+        let l0 = Layout.new("/zero_cache", [spec(["a.bin"], 4), spec(["b.bin"], 6)], 5, move pieces)
+        prepare(l0, mut c0)?
+        assert write_piece(l0, mut c0, 0, payload[0..5])?
+        assert write_piece(l0, mut c0, 1, payload[5..10])?
+        sync_written(mut c0)?
+        let scratch = std.bytes.Bytes.new()
+        assert check_piece(l0, mut c0, 0, mut scratch)?
+        assert check_piece(l0, mut c0, 1, mut scratch)?
+        let out = std.bytes.Bytes.new()
+        read_block(l0, mut c0, 0, 1, 4, mut out)?
+        read_block(l0, mut c0, 1, 0, 5, mut out)?
+        assert out.view_of() == payload[1..10]
+
+        // Read-only cached fd (from check_piece) upgrades cleanly to writable on write_piece.
+        let l_upg = Layout.new("/upgrade", [spec(["a.bin"], 5)], 5, make_pieces(payload[0..5], 5))
+        {
+            let c_prep = FileCache.new(1)
+            defer FileCache.close(move c_prep)
+            prepare(l_upg, mut c_prep)?
+        }
+
+        let c1 = FileCache.new(2)
+        defer FileCache.close(move c1)
+        assert !(check_piece(l_upg, mut c1, 0, mut scratch)?)
+        assert write_piece(l_upg, mut c1, 0, payload[0..5])?
+        sync_written(mut c1)?
+        assert check_piece(l_upg, mut c1, 0, mut scratch)?
+    }
+
+    // Dirty LRU eviction sync EIO propagates cleanly without leaking descriptors.
+    provide { std.sim.SimDisk } {
+        let payload = make_pattern(10, 51)
+        let l = Layout.new("/evict_eio", [spec(["a.bin"], 5), spec(["b.bin"], 5)], 5, make_pieces(payload, 5))
+        provide { std.sys.SimFs } {
+            let c = FileCache.new(1)
+            defer FileCache.close(move c)
+            prepare(l, mut c)?
+            assert write_piece(l, mut c, 0, payload[0..5])?
+            // prepare ran 2 truncates (ops=2), write_piece ran 1 write (ops=3), next sync is ops=4.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 4, space: 0 })
+            let ev_err = try write_piece(l, mut c, 1, payload[5..10])
+            assert ev_err is .Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.EIO
+        }
+    }
+}

@@ -1,0 +1,235 @@
+/// Bencode (BEP 3) decoding to a flat node tape over the caller's bytes, plus a push encoder.
+///
+/// A [[bt.bencode.Doc]] holds byte offsets, not copies, so the raw bytes of any value (such as a
+/// torrent's `info` dictionary, whose hash must cover the bytes as received) cost nothing to get.
+namespace bt.bencode
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    UnexpectedEof { at: u64 },
+    InvalidToken { at: u64 },
+    InvalidInt { at: u64 },
+    UnsortedDictKey { at: u64 },
+    DuplicateDictKey { at: u64 },
+    DepthExceeded { at: u64 },
+    LimitExceeded { at: u64 },
+    TrailingBytes { at: u64 },
+}
+
+/// Bounds for one decode. `strict_order: false` accepts unsorted keys, never duplicate neighbours.
+@derive(Copy, Eq, Show)
+pub struct DecodeLimits { pub max_depth: u64 = 64, pub max_items: u64 = 1000000, pub strict_order: bool = true }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Int { value: i64 }, Bytes, List, Dict }
+
+/// One value. `raw` covers its whole encoding; `body` covers a byte string's payload. `after` is
+/// the tape index just past the value and everything inside it.
+@derive(Copy, Eq, Show)
+pub struct Node { pub kind: Kind, pub raw: Span, pub body: Span, pub after: u64 }
+
+/// A decoded value: node 0 is the root and children follow their container in source order, a
+/// dictionary's as alternating key and value.
+pub struct Doc { priv nodes: Vec<Node> }
+
+/// Decodes exactly one value that fills `src`.
+pub fn decode(src: [u8], limits: DecodeLimits) -> Doc fails { DecodeError } {
+    let doc = Doc { nodes: [] }
+    let end = decode_value(src, 0, 0, limits, mut doc.nodes)?
+    if end != src.len() { fail DecodeError.TrailingBytes { at: end } }
+    doc
+}
+
+priv fn decode_value(src: [u8], at: u64, depth: u64, limits: DecodeLimits, mut nodes: Vec<Node>) -> u64 fails { DecodeError } {
+    if at >= src.len() { fail DecodeError.UnexpectedEof { at } }
+    if nodes.len() >= limits.max_items { fail DecodeError.LimitExceeded { at } }
+    let c = src[at]
+    if c == 'i' {
+        let (value, end) = decode_int(src, at)?
+        let span = Span { start: at, end }
+        nodes.push(Node { kind: Kind.Int { value }, raw: span, body: span, after: nodes.len() + 1 })
+        return end
+    }
+    if c == 'l' || c == 'd' {
+        if depth >= limits.max_depth { fail DecodeError.DepthExceeded { at } }
+        return decode_container(src, at, depth, limits, mut nodes)?
+    }
+    let body = decode_string(src, at)?
+    nodes.push(Node { kind: Kind.Bytes, raw: Span { start: at, end: body.end }, body, after: nodes.len() + 1 })
+    body.end
+}
+
+priv fn decode_container(src: [u8], at: u64, depth: u64, limits: DecodeLimits, mut nodes: Vec<Node>) -> u64 fails { DecodeError } {
+    let is_dict = src[at] == 'd'
+    let me = nodes.len()
+    let open = Span { start: at, end: at }
+    nodes.push(Node { kind: if is_dict { Kind.Dict } else { Kind.List }, raw: open, body: open, after: 0 })
+    let pos = at + 1
+    let prev: Option<Span> = .None
+    loop {
+        if pos >= src.len() { fail DecodeError.UnexpectedEof { at: pos } }
+        if src[pos] == 'e' { break }
+        if is_dict {
+            if src[pos] < '0' || src[pos] > '9' { fail DecodeError.InvalidToken { at: pos } }
+            let key_at = pos
+            pos = decode_value(src, pos, depth + 1, limits, mut nodes)?
+            let key = nodes[nodes.len() - 1].body
+            if prev is .Some(p) {
+                let order = std.bytes.cmp(src[p.start..p.end], src[key.start..key.end])
+                if order is .Equal { fail DecodeError.DuplicateDictKey { at: key_at } }
+                if limits.strict_order && order is .Greater { fail DecodeError.UnsortedDictKey { at: key_at } }
+            }
+            prev = .Some(key)
+        }
+        pos = decode_value(src, pos, depth + 1, limits, mut nodes)?
+    }
+    let whole = Span { start: at, end: pos + 1 }
+    nodes[me].raw = whole
+    nodes[me].body = whole
+    nodes[me].after = nodes.len()
+    pos + 1
+}
+
+priv fn decode_int(src: [u8], at: u64) -> (i64, u64) fails { DecodeError } {
+    let pos = at + 1
+    let negative = pos < src.len() && src[pos] == '-'
+    if negative { pos += 1 }
+    let first = pos
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let value: u64 = 0
+    while pos < src.len() && src[pos] >= '0' && src[pos] <= '9' {
+        let digit = (src[pos] - '0').to_u64()
+        if value > (limit - digit) / 10 { fail DecodeError.InvalidInt { at } }
+        value = value * 10 + digit
+        pos += 1
+    }
+    if pos >= src.len() { fail DecodeError.UnexpectedEof { at: pos } }
+    if src[pos] != 'e' || pos == first { fail DecodeError.InvalidInt { at } }
+    if src[first] == '0' && (pos - first > 1 || negative) { fail DecodeError.InvalidInt { at } }
+    let signed: i64 = if !negative { value.to_i64() } else if value == limit { std.i64.MIN } else { -value.to_i64() }
+    (signed, pos + 1)
+}
+
+/// Answers the payload span of the `len:payload` string at `at`.
+priv fn decode_string(src: [u8], at: u64) -> Span fails { DecodeError } {
+    let pos = at
+    let len: u64 = 0
+    while pos < src.len() && src[pos] >= '0' && src[pos] <= '9' {
+        len = len * 10 + (src[pos] - '0').to_u64()
+        // A length past the end of the input can never be satisfied, so stop before it overflows.
+        if len > src.len() { fail DecodeError.UnexpectedEof { at: src.len() } }
+        pos += 1
+    }
+    if pos == at { fail DecodeError.InvalidToken { at } }
+    if pos >= src.len() { fail DecodeError.UnexpectedEof { at: pos } }
+    if src[pos] != ':' || (src[at] == '0' && pos - at > 1) { fail DecodeError.InvalidToken { at } }
+    let start = pos + 1
+    if len > src.len() - start { fail DecodeError.UnexpectedEof { at: src.len() } }
+    Span { start, end: start + len }
+}
+
+/// The node at tape index `i`.
+pub fn Doc.node(d: Doc, i: u64) -> Node { d.nodes[i] }
+
+/// How many nodes the document holds.
+pub fn Doc.len(d: Doc) -> u64 { d.nodes.len() }
+
+/// The integer at `i`, or `None` for another kind.
+pub fn Doc.int(d: Doc, i: u64) -> Option<i64> {
+    if d.nodes[i].kind is .Int { value } { .Some(value) } else { .None }
+}
+
+/// The byte string at `i`, or `None` for another kind. `src` must be what was decoded.
+pub fn Doc.bytes(d: Doc, src: [u8], i: u64) -> Option<[u8]> from { src } {
+    let n = d.nodes[i]
+    if n.kind is .Bytes { .Some(src[n.body.start..n.body.end]) } else { .None }
+}
+
+/// The exact encoding of the value at `i`.
+pub fn Doc.raw(d: Doc, src: [u8], i: u64) -> [u8] from { src } {
+    let n = d.nodes[i]
+    src[n.raw.start..n.raw.end]
+}
+
+/// The tape indexes of the list at `i`'s elements, or `None` for another kind.
+pub fn Doc.items(d: Doc, i: u64) -> Option<Vec<u64>> {
+    if !(d.nodes[i].kind is .List) { return .None }
+    let out: Vec<u64> = []
+    let at = i + 1
+    while at < d.nodes[i].after {
+        out.push(at)
+        at = d.nodes[at].after
+    }
+    .Some(out)
+}
+
+/// The tape index of `key`'s value in the dictionary at `i`; `None` when absent or not a dictionary.
+pub fn Doc.get(d: Doc, src: [u8], i: u64, key: [u8]) -> Option<u64> {
+    if !(d.nodes[i].kind is .Dict) { return .None }
+    let at = i + 1
+    while at < d.nodes[i].after {
+        let k = d.nodes[at].body
+        if src[k.start..k.end] == key { return .Some(at + 1) }
+        at = d.nodes[at + 1].after
+    }
+    .None
+}
+
+/// Appends `i<value>e`.
+pub fn push_int(mut out: std.bytes.Bytes, value: i64) {
+    out.push_byte('i')
+    out.push_i64(value)
+    out.push_byte('e')
+}
+
+/// Appends `<len>:<bytes>`. Containers are written by pushing `d` or `l`, the contents, then `e`;
+/// dictionary keys must be pushed in sorted order.
+pub fn push_string(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_u64(value.len())
+    out.push_byte(':')
+    out.push_bytes(value)
+}
+
+/// Appends the canonical encoding of `d`, with every dictionary's keys sorted.
+pub fn encode_into(d: Doc, src: [u8], mut out: std.bytes.Bytes) {
+    encode_node(d, src, 0, mut out)
+}
+
+priv fn encode_node(d: Doc, src: [u8], i: u64, mut out: std.bytes.Bytes) {
+    let n = d.nodes[i]
+    match n.kind {
+        .Int { value } => push_int(mut out, value),
+        .Bytes => push_string(mut out, src[n.body.start..n.body.end]),
+        .List => {
+            out.push_byte('l')
+            let at = i + 1
+            while at < n.after {
+                encode_node(d, src, at, mut out)
+                at = d.nodes[at].after
+            }
+            out.push_byte('e')
+        }
+        .Dict => {
+            let keys: Vec<u64> = []
+            let at = i + 1
+            while at < n.after {
+                keys.push(at)
+                at = d.nodes[at + 1].after
+            }
+            keys.sort_by { (a: u64, b: u64) -> std.Ordering =>
+                let x = d.nodes[a].body
+                let y = d.nodes[b].body
+                std.bytes.cmp(src[x.start..x.end], src[y.start..y.end])
+            }
+            out.push_byte('d')
+            for k in keys {
+                encode_node(d, src, k, mut out)
+                encode_node(d, src, k + 1, mut out)
+            }
+            out.push_byte('e')
+        }
+    }
+}

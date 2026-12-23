@@ -1,0 +1,11 @@
+Package {
+    name: "bt.dht"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bt.bencode", source: .Path { path: "../bencode" } }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

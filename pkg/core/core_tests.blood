@@ -1,0 +1,291 @@
+/// Tests for `bt.core`: picking, endgame, timeouts, corruption, choking, and random event storms.
+namespace bt.core
+
+const T0: u64 = 1000 * SECOND
+
+priv fn flags(n: u64, value: bool) -> Vec<bool> { [value for _ in 0..n] }
+
+/// A torrent of `pieces` pieces of two blocks each, none of them held.
+priv fn small(pieces: u64) -> Torrent {
+    Torrent.new(Config { piece_length: 32768, total_length: pieces * 32768, seed: 1 }, flags(pieces, false))
+}
+
+priv fn full_bits(pieces: u64) -> Vec<u8> {
+    let seed = Torrent.new(Config { piece_length: 32768, total_length: pieces * 32768, seed: 1 }, flags(pieces, true))
+    seed.bitfield()
+}
+
+priv fn join_seed(mut t: Torrent, peer: u64, pieces: u64, mut out: Vec<Action>) {
+    t.step(T0, Event.Joined { peer }, mut out)
+    t.step(T0, Event.Bitfield { peer, bits: full_bits(pieces) }, mut out)
+    t.step(T0, Event.Unchoked { peer }, mut out)
+}
+
+priv fn requests(out: [Action], peer: u64) -> Vec<bt.wire.BlockReq> {
+    let reqs: Vec<bt.wire.BlockReq> = []
+    for a in out {
+        if a is .SendRequest { peer: p, req } { if p == peer { reqs.push(req) } }
+    }
+    reqs
+}
+
+test "one seed: every block is requested once, then the torrent completes" {
+    let t = small(3)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 3, mut out)
+    assert out.contains(Action.SendInterested { peer: 1 })
+    let reqs = requests(out, 1)
+    assert reqs.len() == 6
+    out.clear()
+    for req in reqs { t.step(T0, Event.Block { peer: 1, req }, mut out) }
+    assert requests(out, 1).is_empty()
+    for piece in 0u64..3 {
+        assert out.contains(Action.VerifyPiece { piece })
+        t.step(T0, Event.Verified { piece, ok: true }, mut out)
+    }
+    assert out.contains(Action.Completed)
+    assert out.contains(Action.SendNotInterested { peer: 1 })
+    assert out.contains(Action.Disconnect { peer: 1, ban: false })
+    assert t.is_complete() && t.bytes_left() == 0
+}
+
+test "a short last piece is requested at its true size" {
+    let t = Torrent.new(Config { piece_length: 32768, total_length: 32768 + 16385, seed: 1 }, [true, false])
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 2, mut out)
+    let lens = [r.len for r in requests(out, 1)]
+    assert lens == [16384u32, 1u32]
+    assert t.bytes_left() == 16385
+}
+
+test "after the first pieces, the rarest one is opened first" {
+    let have: Vec<bool> = [i < 4 for i in 0u64..8]
+    let t = Torrent.new(Config { piece_length: 16384, total_length: 8 * 16384, seed: 5 }, have)
+    let out: Vec<Action> = []
+    for peer in 2u64..5 {
+        t.step(T0, Event.Joined { peer }, mut out)
+        for piece in [4u32, 5, 7] { t.step(T0, Event.Have { peer, piece }, mut out) }
+    }
+    out.clear()
+    join_seed(mut t, 1, 8, mut out)
+    assert requests(out, 1)[0].piece == 6
+}
+
+test "endgame asks a second peer for the same blocks and cancels the loser" {
+    let t = small(1)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    join_seed(mut t, 2, 1, mut out)
+    let reqs = requests(out, 2)
+    assert reqs.len() == 2
+    out.clear()
+    t.step(T0, Event.Block { peer: 2, req: reqs[0] }, mut out)
+    assert out.contains(Action.SendCancel { peer: 1, req: reqs[0] })
+    out.clear()
+    // The cancel crossed the block on the wire: the late copy is not kept.
+    t.step(T0, Event.Block { peer: 1, req: reqs[0] }, mut out)
+    assert !out.contains(Action.KeepBlock { req: reqs[0] })
+}
+
+test "outside endgame no block is asked of two peers" {
+    let t = small(40)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 40, mut out)
+    join_seed(mut t, 2, 40, mut out)
+    let a = requests(out, 1)
+    let b = requests(out, 2)
+    assert a.len() == MIN_PIPELINE && b.len() == MIN_PIPELINE
+    for r in a { assert !b.contains(r) }
+}
+
+test "requests lost to a choke, a departure or a timeout go to another peer" {
+    for how in 0u64..3 {
+        let t = small(8)
+        let out: Vec<Action> = []
+        join_seed(mut t, 1, 8, mut out)
+        let lost = requests(out, 1)
+        assert lost.len() == 16
+        out.clear()
+        t.step(T0, Event.Joined { peer: 2 }, mut out)
+        t.step(T0, Event.Bitfield { peer: 2, bits: full_bits(8) }, mut out)
+        if how == 0 {
+            t.step(T0, Event.Choked { peer: 1 }, mut out)
+        } else if how == 1 {
+            t.step(T0, Event.Left { peer: 1 }, mut out)
+        } else {
+            t.step(T0 + REQUEST_TIMEOUT, Event.Tick, mut out)
+            assert requests(out, 1).len() == 1
+        }
+        out.clear()
+        t.step(T0 + REQUEST_TIMEOUT, Event.Unchoked { peer: 2 }, mut out)
+        let again = requests(out, 2)
+        assert again.len() == 16
+        for r in lost { assert again.contains(r) }
+    }
+}
+
+test "a corrupt piece bans its sole supplier and is fetched again" {
+    let t = small(1)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    for req in requests(out, 1) { t.step(T0, Event.Block { peer: 1, req }, mut out) }
+    out.clear()
+    t.step(T0, Event.Verified { piece: 0, ok: false }, mut out)
+    assert out.contains(Action.DropPiece { piece: 0 })
+    assert out.contains(Action.Disconnect { peer: 1, ban: true })
+    assert requests(out, 1).is_empty()
+    t.step(T0, Event.Left { peer: 1 }, mut out)
+    out.clear()
+    join_seed(mut t, 2, 1, mut out)
+    assert requests(out, 2).len() == 2
+}
+
+test "the memory bound limits open pieces but always allows one" {
+    for bound in [1u64, 65536] {
+        let t = Torrent.new(Config { piece_length: 32768, total_length: 10 * 32768, seed: 1, max_buffered: bound }, flags(10, false))
+        let out: Vec<Action> = []
+        join_seed(mut t, 1, 10, mut out)
+        assert requests(out, 1).len() == if bound == 1 { 2 } else { 4 }
+    }
+}
+
+test "malformed piece claims and impossible requests disconnect" {
+    let bad: Vec<Vec<u8>> = [[], [255u8], [255u8, 255u8], [0u8, 1u8], [0u8, 0u8, 0u8]]
+    for bits in bad {
+        let t = small(10)
+        let out: Vec<Action> = []
+        t.step(T0, Event.Joined { peer: 1 }, mut out)
+        t.step(T0, Event.Bitfield { peer: 1, bits: bits.clone() }, mut out)
+        assert out.contains(Action.Disconnect { peer: 1, ban: false })
+    }
+    let t = small(10)
+    let out: Vec<Action> = []
+    t.step(T0, Event.Joined { peer: 1 }, mut out)
+    t.step(T0, Event.Have { peer: 1, piece: 10 }, mut out)
+    assert out.contains(Action.Disconnect { peer: 1, ban: false })
+    let max = std.u32.MAX
+    for (piece, begin, len) in [(1u32, 0u32, 16384u32), (0, 0, 0), (0, 32768, 1), (0, max, max), (max, 0, 1), (0, 0, 131073)] {
+        let s = Torrent.new(Config { piece_length: 32768, total_length: 65536, seed: 1 }, [true, false])
+        let acts: Vec<Action> = []
+        s.step(T0, Event.Joined { peer: 1 }, mut acts)
+        s.step(T0, Event.Interested { peer: 1 }, mut acts)
+        assert acts.contains(Action.SendUnchoke { peer: 1 })
+        s.step(T0, Event.Requested { peer: 1, req: bt.wire.BlockReq { piece, begin, len } }, mut acts)
+        assert acts.contains(Action.Disconnect { peer: 1, ban: false })
+    }
+}
+
+priv fn unchoked(t: Torrent) -> u64 {
+    let n: u64 = 0
+    for p in t.peers { if !p.am_choking { n += 1 } }
+    n
+}
+
+test "the choker keeps to its slots, rewards the best uploaders and rotates the optimistic slot" {
+    let t = small(400)
+    let out: Vec<Action> = []
+    for peer in 1u64..11 {
+        join_seed(mut t, peer, 400, mut out)
+        t.step(T0, Event.Interested { peer }, mut out)
+        assert unchoked(t) <= 4
+    }
+    t.step(T0, Event.Tick, mut out)
+    let lucky: Vec<u64> = []
+    for round in 1u64..60 {
+        let now = T0 + round * CHOKE_INTERVAL
+        // Peers 8, 9 and 10 are the only ones that deliver anything.
+        for peer in 8u64..11 {
+            let i = find_peer(t, peer) ?? 0
+            for _ in 0..3 {
+                let req = t.peers[i].in_flight[0].req
+                t.step(now, Event.Block { peer, req }, mut out)
+            }
+        }
+        t.step(now, Event.Tick, mut out)
+        assert unchoked(t) == 4
+        if round > 2 {
+            for peer in 8u64..11 { assert !t.peers[find_peer(t, peer) ?? 0].am_choking }
+        }
+        if !lucky.contains(t.optimistic) { lucky.push(t.optimistic) }
+    }
+    assert lucky.len() > 4
+}
+
+/// Recomputes every derived counter from scratch.
+priv fn consistent(t: Torrent) -> bool {
+    let missing: u64 = 0
+    let have: u64 = 0
+    for piece in 0..t.picker.state.len() {
+        let n: u32 = 0
+        for p in t.peers { if p.has[piece] { n += 1 } }
+        if n != t.picker.availability[piece] { return false }
+        match t.picker.state[piece] {
+            .Missing => missing += 1,
+            .Have => have += 1,
+            .Active | .Verifying => { if t.picker.find_active(piece).is_none() { return false } }
+        }
+    }
+    if missing != t.picker.missing || have != t.picker.have || missing + have + t.picker.active.len() != t.picker.state.len() { return false }
+    if t.picker.active.len() > t.picker.max_open { return false }
+    for a in t.picker.active {
+        let idle: u64 = 0
+        let received: u64 = 0
+        for b in 0..a.from.len() {
+            let asked: u32 = 0
+            for p in t.peers { if find_request(p.in_flight, t.picker.block(a.piece, b)).is_some() { asked += 1 } }
+            if asked != a.asked[b] { return false }
+            if a.from[b] != NO_PEER { received += 1 } else if asked == 0 { idle += 1 }
+        }
+        if idle != a.idle || received != a.received { return false }
+    }
+    for p in t.peers {
+        let wanted: u64 = 0
+        for piece in 0..p.has.len() { if p.has[piece] && !t.has_piece(piece) { wanted += 1 } }
+        if wanted != p.wanted || (!p.closing && p.am_interested != (wanted > 0)) { return false }
+        if p.choking_us && !p.in_flight.is_empty() { return false }
+    }
+    unchoked(t) <= t.slots
+}
+
+priv fn random_event(mut tape: std.Tape, t: Torrent) -> Event {
+    let peer = tape.pick(5)
+    let req = bt.wire.BlockReq { piece: tape.pick(7).to_u32(), begin: (tape.pick(4) * 8192).to_u32(), len: (tape.pick(3) * 8192).to_u32() }
+    match tape.pick(15) {
+        0 | 1 => Event.Joined { peer },
+        2 => Event.Left { peer },
+        3 => Event.Choked { peer },
+        4 | 5 => Event.Unchoked { peer },
+        6 => Event.Interested { peer },
+        7 => Event.NotInterested { peer },
+        8 => Event.Have { peer, piece: tape.pick(7).to_u32() },
+        9 => Event.Bitfield { peer, bits: [(tape.pick(64) * 4).to_u8()] },
+        10 => Event.Requested { peer, req },
+        11 => Event.Block { peer, req },
+        12 => Event.Verified { piece: tape.pick(6), ok: tape.pick(3) != 0 },
+        13 => Event.Tick,
+        _ => {
+            // Mostly answer real requests, so runs get past the first piece.
+            if find_peer(t, peer) is .Some(i) {
+                if !t.peers[i].in_flight.is_empty() { return Event.Block { peer, req: t.peers[i].in_flight[0].req } }
+            }
+            Event.Tick
+        }
+    }
+}
+
+test "random event storms never trap or break an invariant" {
+    verify.property(seed: 6, trials: 300) { mut tape =>
+        let t = Torrent.new(Config { piece_length: 32768, total_length: 5 * 32768 + 20000, seed: tape.draw<u64>(), upload_slots: 1 + tape.pick(3), max_buffered: 32768 * tape.pick(8) }, flags(6, false))
+        let out: Vec<Action> = []
+        let now = T0
+        let ok = true
+        for _ in 0..tape.pick(150) {
+            now += tape.pick(12) * SECOND
+            let before = t.have_count()
+            t.step(now, random_event(mut tape, t), mut out)
+            out.clear()
+            ok = ok && consistent(t) && t.have_count() >= before
+        }
+        ok
+    }
+}

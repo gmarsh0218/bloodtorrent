@@ -1,0 +1,4 @@
+/// Skeleton of `bt.utp`; see OUTLINE.md.
+namespace bt.utp
+
+pub const bt.utp.PHASE: u64 = 0

@@ -1,0 +1,546 @@
+/// Tests for `bt.metainfo`: BEP 3/12/27 parsing, path sanitization, 100k-file scaling, and property fuzzing.
+namespace bt.metainfo
+
+priv fn push_kv_bytes(mut out: std.bytes.Bytes, k: str, v: [u8]) {
+    bt.bencode.push_string(mut out, k)
+    bt.bencode.push_string(mut out, v)
+}
+
+priv fn push_kv_int(mut out: std.bytes.Bytes, k: str, v: i64) {
+    bt.bencode.push_string(mut out, k)
+    bt.bencode.push_int(mut out, v)
+}
+
+priv fn make_pieces(count: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity_u8(count * 20)
+    for i in 0..count {
+        for j in 0..20 {
+            p.push_byte(((i * 31 + j) % 256).to_u8())
+        }
+    }
+    p
+}
+
+priv fn build_single_torrent(
+    name: [u8],
+    length: i64,
+    piece_length: i64,
+    pieces: [u8],
+    private_val: Option<i64>,
+    announce: Option<[u8]>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    if announce is .Some(a) {
+        push_kv_bytes(mut out, "announce", a)
+    }
+    bt.bencode.push_string(mut out, "info")
+    out.push_byte('d')
+    push_kv_int(mut out, "length", length)
+    push_kv_bytes(mut out, "name", name)
+    push_kv_int(mut out, "piece length", piece_length)
+    push_kv_bytes(mut out, "pieces", pieces)
+    if private_val is .Some(pv) {
+        push_kv_int(mut out, "private", pv)
+    }
+    out.push_byte('e')
+    out.push_byte('e')
+    out
+}
+
+priv fn build_multi_torrent(
+    name: [u8],
+    piece_length: i64,
+    pieces: [u8],
+    file_specs: Vec<(i64, Vec<Vec<u8>>)>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "info")
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "files")
+    out.push_byte('l')
+    for spec in file_specs {
+        out.push_byte('d')
+        push_kv_int(mut out, "length", spec.0)
+        bt.bencode.push_string(mut out, "path")
+        out.push_byte('l')
+        for comp in spec.1 {
+            bt.bencode.push_string(mut out, comp)
+        }
+        out.push_byte('e')
+        out.push_byte('e')
+    }
+    out.push_byte('e')
+    push_kv_bytes(mut out, "name", name)
+    push_kv_int(mut out, "piece length", piece_length)
+    push_kv_bytes(mut out, "pieces", pieces)
+    out.push_byte('e')
+    out.push_byte('e')
+    out
+}
+
+test "single-file torrent parses fields, info_hash, raw_info and piece helpers" {
+    let pieces = make_pieces(3)
+    let src = build_single_torrent("ubuntu.iso", 32868, 16384, pieces, .None, .Some("http://tracker.example/announce"))
+    let m = parse(src)?
+
+    assert m.name == "ubuntu.iso"
+    assert m.piece_length == 16384
+    assert m.total_length == 32868
+    assert !m.is_private
+    assert m.files.len() == 1
+    assert m.files[0].path == ["ubuntu.iso"]
+    assert m.files[0].length == 32868
+    assert m.files[0].offset == 0
+    assert m.announce_tiers == [["http://tracker.example/announce"]]
+
+    assert m.piece_count() == 3
+    assert m.piece_size(0) == 16384
+    assert m.piece_size(1) == 16384
+    assert m.piece_size(2) == 100
+    assert m.piece_size(3) == 0
+    assert m.piece_hash(0) == pieces[0..20]
+    assert m.piece_hash(2) == pieces[40..60]
+    assert m.info_hash == std.crypto.sha1(m.raw_info)
+}
+
+test "info_hash uses exact received info bytes even with unsorted keys and extra fields" {
+    let pieces = make_pieces(1)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "info")
+    let info_start = out.len()
+    // Deliberately unsorted keys (`pieces` before `name` before `length`) plus an unknown key.
+    out.push_byte('d')
+    push_kv_bytes(mut out, "pieces", pieces)
+    push_kv_bytes(mut out, "z-custom", "keep-me")
+    push_kv_bytes(mut out, "name", "unsorted.bin")
+    push_kv_int(mut out, "piece length", 16384)
+    push_kv_int(mut out, "length", 100)
+    out.push_byte('e')
+    let info_end = out.len()
+    out.push_byte('e')
+
+    let m = parse(out)?
+    let expected_raw = out.view_range(info_start, info_end)
+    assert m.raw_info.view_of() == expected_raw
+    assert m.info_hash == std.crypto.sha1(expected_raw)
+}
+
+test "multi-file torrent prefixes name, computes offsets, and allows zero-length files" {
+    let pieces = make_pieces(2)
+    let specs: Vec<(i64, Vec<Vec<u8>>)> = [
+        (0, [std.bytes.of_str("empty-first.txt")]),
+        (1000, [std.bytes.of_str("sub"), std.bytes.of_str("a.bin")]),
+        (0, [std.bytes.of_str("sub"), std.bytes.of_str("empty-mid.txt")]),
+        (16000, [std.bytes.of_str("b.bin")]),
+        (0, [std.bytes.of_str("empty-last.txt")]),
+    ]
+    let src = build_multi_torrent("bundle", 16384, pieces, specs)
+    let m = parse(src)?
+
+    assert m.total_length == 17000
+    assert m.piece_count() == 2
+    assert m.piece_size(0) == 16384
+    assert m.piece_size(1) == 616
+    assert m.files.len() == 5
+    assert m.files[0] == FileEntry { path: ["bundle", "empty-first.txt"], length: 0, offset: 0 }
+    assert m.files[1] == FileEntry { path: ["bundle", "sub", "a.bin"], length: 1000, offset: 0 }
+    assert m.files[2] == FileEntry { path: ["bundle", "sub", "empty-mid.txt"], length: 0, offset: 1000 }
+    assert m.files[3] == FileEntry { path: ["bundle", "b.bin"], length: 16000, offset: 1000 }
+    assert m.files[4] == FileEntry { path: ["bundle", "empty-last.txt"], length: 0, offset: 17000 }
+}
+
+test "prefers name.utf-8 and path.utf-8 when present" {
+    let pieces = make_pieces(1)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "info")
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "files")
+    out.push_byte('l')
+    out.push_byte('d')
+    push_kv_int(mut out, "length", 42)
+    bt.bencode.push_string(mut out, "path")
+    out.push_byte('l')
+    bt.bencode.push_string(mut out, [0xFF, 0xFE])
+    out.push_byte('e')
+    bt.bencode.push_string(mut out, "path.utf-8")
+    out.push_byte('l')
+    bt.bencode.push_string(mut out, "dir")
+    bt.bencode.push_string(mut out, "café.txt")
+    out.push_byte('e')
+    out.push_byte('e')
+    out.push_byte('e')
+    push_kv_bytes(mut out, "name", [0x80, 0x81])
+    push_kv_bytes(mut out, "name.utf-8", "root-é")
+    push_kv_int(mut out, "piece length", 16384)
+    push_kv_bytes(mut out, "pieces", pieces)
+    out.push_byte('e')
+    out.push_byte('e')
+
+    let m = parse(out)?
+    assert m.name == "root-é"
+    assert m.files[0].path == ["root-é", "dir", "café.txt"]
+    // Invalid name.utf-8 must fail rather than falling back to ASCII name
+    let bad_utf8_override = std.bytes.Bytes.new()
+    bad_utf8_override.push_byte('d')
+    bt.bencode.push_string(mut bad_utf8_override, "info")
+    bad_utf8_override.push_byte('d')
+    push_kv_int(mut bad_utf8_override, "length", 10)
+    push_kv_bytes(mut bad_utf8_override, "name", "valid-ascii")
+    push_kv_bytes(mut bad_utf8_override, "name.utf-8", [0xFF, 0xFE])
+    push_kv_int(mut bad_utf8_override, "piece length", 16384)
+    push_kv_bytes(mut bad_utf8_override, "pieces", pieces)
+    bad_utf8_override.push_byte('e')
+    bad_utf8_override.push_byte('e')
+    assert (try parse(bad_utf8_override)) == .Err(MetaError.InvalidUtf8)
+}
+
+test "is_private is true only when private == 1" {
+    let pieces = make_pieces(1)
+    assert !parse(build_single_torrent("a", 10, 16384, pieces, .None, .None))?.is_private
+    assert !parse(build_single_torrent("a", 10, 16384, pieces, .Some(0), .None))?.is_private
+    assert parse(build_single_torrent("a", 10, 16384, pieces, .Some(1), .None))?.is_private
+    assert !parse(build_single_torrent("a", 10, 16384, pieces, .Some(2), .None))?.is_private
+    assert !parse(build_single_torrent("a", 10, 16384, pieces, .Some(-1), .None))?.is_private
+}
+
+test "announce_tiers prefers usable announce-list, skips malformed/non-utf8, falls back to announce" {
+    let pieces = make_pieces(1)
+
+    // announce-list with malformed tiers and non-UTF-8 URLs alongside valid ones
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    push_kv_bytes(mut out, "announce", "http://fallback/announce")
+    bt.bencode.push_string(mut out, "announce-list")
+    out.push_byte('l')
+    bt.bencode.push_int(mut out, 99) // malformed tier (int)
+    out.push_byte('l')
+    bt.bencode.push_string(mut out, "") // empty URL
+    bt.bencode.push_string(mut out, [0xFF, 0xFE]) // non-UTF-8 URL
+    bt.bencode.push_int(mut out, 7) // non-string URL
+    out.push_byte('e')
+    out.push_byte('l')
+    bt.bencode.push_string(mut out, "http://t1/a")
+    bt.bencode.push_string(mut out, [0x80]) // non-UTF-8 skipped
+    bt.bencode.push_string(mut out, "udp://t2:6969")
+    out.push_byte('e')
+    out.push_byte('e')
+    bt.bencode.push_string(mut out, "info")
+    out.push_byte('d')
+    push_kv_int(mut out, "length", 10)
+    push_kv_bytes(mut out, "name", "a")
+    push_kv_int(mut out, "piece length", 16384)
+    push_kv_bytes(mut out, "pieces", pieces)
+    out.push_byte('e')
+    out.push_byte('e')
+
+    let m = parse(out)?
+    assert m.announce_tiers == [["http://t1/a", "udp://t2:6969"]]
+
+    // announce-list with no usable URLs falls back to [[announce]]
+    let out2 = std.bytes.Bytes.new()
+    out2.push_byte('d')
+    push_kv_bytes(mut out2, "announce", "http://fallback/announce")
+    bt.bencode.push_string(mut out2, "announce-list")
+    out2.push_byte('l')
+    out2.push_byte('l')
+    bt.bencode.push_string(mut out2, [0xFF])
+    bt.bencode.push_string(mut out2, "   ")
+    out2.push_byte('e')
+    out2.push_byte('e')
+    bt.bencode.push_string(mut out2, "info")
+    out2.push_byte('d')
+    push_kv_int(mut out2, "length", 10)
+    push_kv_bytes(mut out2, "name", "a")
+    push_kv_int(mut out2, "piece length", 16384)
+    push_kv_bytes(mut out2, "pieces", pieces)
+    out2.push_byte('e')
+    out2.push_byte('e')
+
+    assert parse(out2)?.announce_tiers == [["http://fallback/announce"]]
+
+    // non-UTF-8 announce with no announce-list yields [] without failing
+    let m3 = parse(build_single_torrent("a", 10, 16384, pieces, .None, .Some([0xFF])))?
+    assert m3.announce_tiers == []
+}
+
+test "rejects piece_length bounds, piece count mismatches, negative/zero/overflow lengths, no files, v2-only" {
+    let p1 = make_pieces(1)
+    let p2 = make_pieces(2)
+
+    // piece_length 0, negative, and > 256 MiB
+    assert (try parse(build_single_torrent("a", 10, 0, p1, .None, .None))) == .Err(MetaError.BadPieceLength)
+    assert (try parse(build_single_torrent("a", 10, -16384, p1, .None, .None))) == .Err(MetaError.BadPieceLength)
+    assert (try parse(build_single_torrent("a", 10, 268435457, p1, .None, .None))) == .Err(MetaError.BadPieceLength)
+    // Exact 256 MiB boundary is allowed
+    assert (try parse(build_single_torrent("a", 10, 268435456, p1, .None, .None))).is_ok()
+
+    // Bad piece count (19 bytes, 40 bytes for 1 piece, 20 bytes for 2 pieces)
+    let short_p: [u8; 19] = [1u8; 19]
+    assert (try parse(build_single_torrent("a", 10, 16384, short_p, .None, .None))) == .Err(MetaError.BadPieceCount)
+    assert (try parse(build_single_torrent("a", 10, 16384, p2, .None, .None))) == .Err(MetaError.BadPieceCount)
+    assert (try parse(build_single_torrent("a", 20000, 16384, p1, .None, .None))) == .Err(MetaError.BadPieceCount)
+
+    // Single-file length 0 or negative
+    assert (try parse(build_single_torrent("a", 0, 16384, p1, .None, .None))) == .Err(MetaError.BadLength)
+    assert (try parse(build_single_torrent("a", -5, 16384, p1, .None, .None))) == .Err(MetaError.BadLength)
+
+    // Multi-file empty files list
+    let empty_files: Vec<(i64, Vec<Vec<u8>>)> = []
+    assert (try parse(build_multi_torrent("root", 16384, p1, empty_files))) == .Err(MetaError.NoFiles)
+
+    // Multi-file all zero-length files (total == 0)
+    let all_zero: Vec<(i64, Vec<Vec<u8>>)> = [(0, [std.bytes.of_str("a")]), (0, [std.bytes.of_str("b")])]
+    assert (try parse(build_multi_torrent("root", 16384, p1, all_zero))) == .Err(MetaError.BadLength)
+
+    // Multi-file negative file length
+    let neg_file: Vec<(i64, Vec<Vec<u8>>)> = [(-1, [std.bytes.of_str("a")]), (10, [std.bytes.of_str("b")])]
+    assert (try parse(build_multi_torrent("root", 16384, p1, neg_file))) == .Err(MetaError.BadLength)
+
+    // Multi-file total length overflow (> i64.MAX)
+    let overflow_files: Vec<(i64, Vec<Vec<u8>>)> = [
+        (std.i64.MAX, [std.bytes.of_str("big")]),
+        (1, [std.bytes.of_str("one")]),
+    ]
+    assert (try parse(build_multi_torrent("root", 16384, p1, overflow_files))) == .Err(MetaError.LengthOverflow)
+
+    // Exact multiple of piece_length: last piece has full piece_length
+    let exact = parse(build_single_torrent("exact.bin", 32768, 16384, p2, .None, .None))?
+    assert exact.piece_count() == 2
+    assert exact.piece_size(0) == 16384
+    assert exact.piece_size(1) == 16384
+
+    // Both length and files present in info -> ConflictingFields
+    let both = std.bytes.Bytes.new()
+    both.push_byte('d')
+    bt.bencode.push_string(mut both, "info")
+    both.push_byte('d')
+    bt.bencode.push_string(mut both, "files")
+    both.push_byte('l')
+    both.push_byte('d')
+    push_kv_int(mut both, "length", 10)
+    bt.bencode.push_string(mut both, "path")
+    both.push_byte('l')
+    bt.bencode.push_string(mut both, "f")
+    both.push_byte('e')
+    both.push_byte('e')
+    both.push_byte('e')
+    push_kv_int(mut both, "length", 10)
+    push_kv_bytes(mut both, "name", "both")
+    push_kv_int(mut both, "piece length", 16384)
+    push_kv_bytes(mut both, "pieces", p1)
+    both.push_byte('e')
+    both.push_byte('e')
+    assert (try parse(both)) == .Err(MetaError.ConflictingFields)
+
+    // Empty path list in multi-file entry -> UnsafePath
+    let empty_path_files: Vec<(i64, Vec<Vec<u8>>)> = [(10, [])]
+    assert (try parse(build_multi_torrent("root", 16384, p1, empty_path_files))) == .Err(MetaError.UnsafePath)
+
+    // Hybrid v1+v2 torrent (has meta version 2 + file tree + v1 pieces/length) parses as v1
+    let hybrid = std.bytes.Bytes.new()
+    hybrid.push_byte('d')
+    bt.bencode.push_string(mut hybrid, "info")
+    hybrid.push_byte('d')
+    bt.bencode.push_string(mut hybrid, "file tree")
+    hybrid.push_byte('d')
+    hybrid.push_byte('e')
+    push_kv_int(mut hybrid, "length", 10)
+    push_kv_int(mut hybrid, "meta version", 2)
+    push_kv_bytes(mut hybrid, "name", "hybrid")
+    push_kv_int(mut hybrid, "piece length", 16384)
+    push_kv_bytes(mut hybrid, "pieces", p1)
+    hybrid.push_byte('e')
+    hybrid.push_byte('e')
+    assert (try parse(hybrid)).is_ok()
+
+    // Malformed bencode and missing/wrong-typed root/info
+    assert (try parse("not-bencode")) is .Err(MetaError.BadBencode { .. })
+    assert (try parse("li1ee")) == .Err(MetaError.InvalidFieldType)
+    assert (try parse("de")) == .Err(MetaError.MissingField)
+    assert (try parse("d4:infoi5ee")) == .Err(MetaError.InvalidFieldType)
+
+    // v2-only torrent rejected with UnsupportedV2Only
+    let v2 = std.bytes.Bytes.new()
+    v2.push_byte('d')
+    bt.bencode.push_string(mut v2, "info")
+    v2.push_byte('d')
+    bt.bencode.push_string(mut v2, "file tree")
+    v2.push_byte('d')
+    v2.push_byte('e')
+    push_kv_int(mut v2, "meta version", 2)
+    push_kv_bytes(mut v2, "name", "v2only")
+    push_kv_int(mut v2, "piece length", 16384)
+    v2.push_byte('e')
+    v2.push_byte('e')
+    assert (try parse(v2)) == .Err(MetaError.UnsupportedV2Only)
+}
+
+test "rejects unsafe path components and accepts valid edge-case names" {
+    let p1 = make_pieces(1)
+    let long_255 = "a".repeat(255)
+    let long_256 = "a".repeat(256)
+
+    let bad_names: Vec<Vec<u8>> = [
+        [],
+        std.bytes.of_str("."),
+        std.bytes.of_str(".."),
+        std.bytes.of_str("a\0b"),
+        std.bytes.of_str("a\nb"),
+        std.bytes.of_str("a\tb"),
+        [97u8, 127u8, 98u8],
+        std.bytes.of_str("a/b"),
+        std.bytes.of_str("a\\b"),
+        std.bytes.of_str("C:foo"),
+        std.bytes.of_str("foo."),
+        std.bytes.of_str("foo "),
+        std.bytes.of_str("con"),
+        std.bytes.of_str("CON"),
+        std.bytes.of_str("prn.txt"),
+        std.bytes.of_str("AUX.tar.gz"),
+        std.bytes.of_str("nul"),
+        std.bytes.of_str("NuL.bin"),
+        std.bytes.of_str("com1"),
+        std.bytes.of_str("COM9.log"),
+        std.bytes.of_str("lpt1"),
+        std.bytes.of_str("Lpt9.dat"),
+        std.bytes.of_str(long_256),
+    ]
+    for bad in bad_names {
+        let res_single = try parse(build_single_torrent(bad, 10, 16384, p1, .None, .None))
+        assert res_single == .Err(MetaError.UnsafePath)
+        let res_multi = try parse(build_multi_torrent("okroot", 16384, p1, [(10, [bad.clone()])]))
+        assert res_multi == .Err(MetaError.UnsafePath)
+    }
+
+    // Non-UTF-8 returns typed InvalidUtf8
+    assert (try parse(build_single_torrent([0xFF, 0xFE], 10, 16384, p1, .None, .None))) == .Err(MetaError.InvalidUtf8)
+
+    // Legal edge-case names
+    for good in [".hidden", " leading", "com0", "lpt0", "com10", "console", "a.nul", ".nul", long_255] {
+        assert (try parse(build_single_torrent(good, 10, 16384, p1, .None, .None))).is_ok()
+    }
+}
+
+test "rejects duplicate paths and directory prefix conflicts case-insensitively including a / a-b / a/c" {
+    let p1 = make_pieces(1)
+
+    // Exact duplicate (case-insensitive)
+    let dup: Vec<(i64, Vec<Vec<u8>>)> = [
+        (5, [std.bytes.of_str("Dir"), std.bytes.of_str("File.TXT")]),
+        (5, [std.bytes.of_str("dir"), std.bytes.of_str("file.txt")]),
+    ]
+    assert (try parse(build_multi_torrent("root", 16384, p1, dup))) == .Err(MetaError.DuplicatePath)
+
+    // Prefix conflict separated by `a-b` in slash-joined ASCII order (`a`, `a-b`, `a/c`)
+    let prefix_tricky: Vec<(i64, Vec<Vec<u8>>)> = [
+        (5, [std.bytes.of_str("a")]),
+        (5, [std.bytes.of_str("a-b")]),
+        (5, [std.bytes.of_str("A"), std.bytes.of_str("c")]),
+    ]
+    assert (try parse(build_multi_torrent("root", 16384, p1, prefix_tricky))) == .Err(MetaError.PathConflict)
+
+    // Non-conflicting siblings (`a`, `a-b`, `a.txt`, `ab`)
+    let ok_siblings: Vec<(i64, Vec<Vec<u8>>)> = [
+        (5, [std.bytes.of_str("a")]),
+        (5, [std.bytes.of_str("a-b")]),
+        (5, [std.bytes.of_str("a.txt")]),
+        (5, [std.bytes.of_str("ab")]),
+    ]
+    assert (try parse(build_multi_torrent("root", 16384, p1, ok_siblings))).is_ok()
+}
+
+test "parses 100k-file torrent without timing out" {
+    let pieces = make_pieces(1)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "info")
+    out.push_byte('d')
+    bt.bencode.push_string(mut out, "files")
+    out.push_byte('l')
+    for i in 0u64..100000u64 {
+        out.push_byte('d')
+        push_kv_int(mut out, "length", 1)
+        bt.bencode.push_string(mut out, "path")
+        out.push_byte('l')
+        let dir = "d_${i / 1000}"
+        let file = "f_${i % 1000}"
+        bt.bencode.push_string(mut out, dir)
+        bt.bencode.push_string(mut out, file)
+        out.push_byte('e')
+        out.push_byte('e')
+    }
+    out.push_byte('e')
+    push_kv_bytes(mut out, "name", "many")
+    push_kv_int(mut out, "piece length", 163840)
+    push_kv_bytes(mut out, "pieces", pieces)
+    out.push_byte('e')
+    out.push_byte('e')
+
+    let m = parse(out)?
+    assert m.files.len() == 100000
+    assert m.total_length == 100000
+    assert m.files[99999].offset == 99999
+}
+
+test "generated valid torrents satisfy piece and hash invariants" {
+    verify.property(seed: 1, trials: 100) { mut t =>
+        let file_count = 1 + t.pick(6)
+        let piece_len = (16 + t.pick(64)) * 1024
+        let total: u64 = 0
+        let specs: Vec<(i64, Vec<Vec<u8>>)> = []
+        for i in 0..file_count {
+            let flen = if i == 0 { 1 + t.pick(40000) } else { t.pick(40000) }
+            total = total + flen
+            specs.push((flen.to_i64(), [std.bytes.of_str("dir_${i}"), std.bytes.of_str("file_${i}.bin")]))
+        }
+        let n_pieces = (total - 1) / piece_len + 1
+        let pieces = make_pieces(n_pieces)
+        let src = build_multi_torrent("prop", piece_len.to_i64(), pieces, specs)
+        let .Ok(m) = (try parse(src)) else { return false }
+        let sum_pieces: u64 = 0
+        for p in 0..m.piece_count() {
+            sum_pieces = sum_pieces + m.piece_size(p)
+            if m.piece_hash(p) != pieces[(p * 20)..((p + 1) * 20)] { return false }
+        }
+        sum_pieces == m.total_length && m.info_hash == std.crypto.sha1(m.raw_info)
+    }
+}
+
+test "mutated and arbitrary inputs never trap" {
+    let base_pieces = make_pieces(2)
+    let base = build_multi_torrent(
+        "fuzz",
+        16384,
+        base_pieces,
+        [(10000, [std.bytes.of_str("a"), std.bytes.of_str("b.bin")]), (10000, [std.bytes.of_str("c.bin")])],
+    )
+    verify.property(seed: 2, trials: 1000) { mut t =>
+        let src = std.bytes.Bytes.new()
+        let mode = t.pick(3)
+        if mode == 0 {
+            // Mutate a valid torrent
+            src.push_bytes(base.view_of())
+            let mutations = 1 + t.pick(6)
+            for _ in 0..mutations {
+                let at = t.pick(src.len())
+                let hole = src.slice_mut(at, at + 1)
+                hole[0] = t.draw<u8>()
+            }
+        } else if mode == 1 {
+            // Truncate a valid torrent
+            let keep = t.pick(base.len() + 1)
+            src.push_bytes(base.view_range(0, keep))
+        } else {
+            // Random bencode-alphabet bytes
+            for _ in 0..t.pick(80) {
+                src.push_byte("dlie0123456789:-./\\"[..].byte(t.pick(19)))
+            }
+        }
+        let _ = (try parse(src)).is_ok()
+        true
+    }
+}

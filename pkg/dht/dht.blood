@@ -1,0 +1,4 @@
+/// Skeleton of `bt.dht`; see OUTLINE.md.
+namespace bt.dht
+
+pub const bt.dht.PHASE: u64 = 0

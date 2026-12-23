@@ -1,0 +1,374 @@
+/// Pure BitTorrent HTTP tracker protocol codecs and BEP 12 multi-tracker tier list.
+///
+/// Covers BEP 3 (HTTP announce URLs, non-compact dictionary peer lists, `failure reason`),
+/// BEP 23 (compact IPv4 peers), BEP 7 (compact IPv6 `peers6`), and BEP 12 (`TierList`).
+namespace bt.tracker
+
+priv const MIN_INTERVAL_S: u64 = 60
+priv const MAX_INTERVAL_S: u64 = 86400
+priv const DEFAULT_INTERVAL_S: u64 = 1800
+priv const MAX_PEERS: u64 = 1000
+priv const MAX_FAILURE_REASON_BYTES: u64 = 200
+
+/// Announce lifecycle event sent to a tracker (BEP 3).
+@derive(Copy, Eq, Show)
+pub enum Event {
+    None,
+    Started,
+    Stopped,
+    Completed,
+}
+
+/// Parameters for one tracker announce request.
+@derive(Eq)
+pub struct AnnounceRequest {
+    pub info_hash: [u8; 20],
+    pub peer_id: [u8; 20],
+    pub port: u16,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+    pub event: Event,
+    pub numwant: u64,
+    pub key: u32,
+}
+
+/// Decoded tracker announce response.
+@derive(Eq)
+pub struct AnnounceResponse {
+    pub interval_s: u64,
+    pub min_interval_s: u64,
+    pub peers: Vec<std.sys.SocketAddr>,
+    pub seeders: Option<u64>,
+    pub leechers: Option<u64>,
+}
+
+/// Failures from decoding or interpreting a tracker response.
+@derive(Eq, Show)
+pub enum Error {
+    Refused { reason: str },
+    InvalidBencode { err: bt.bencode.DecodeError },
+    InvalidResponse { detail: str },
+}
+
+/// Builds the full HTTP tracker announce URL from `base` and `req`.
+///
+/// Drops any `#fragment` from `base`, percent-encodes `info_hash` and `peer_id` bytes outside
+/// RFC 3986 unreserved (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`), sets `compact=1`, and
+/// appends parameters with `?` or `&` depending on whether `base` already has a query.
+pub fn announce_url(base: str, req: AnnounceRequest) -> str {
+    let bs: [u8] = base
+    let frag_at: u64 = std.bytes.find_byte(bs, 0, bs.len(), '#')
+    let q_at: u64 = std.bytes.find_byte(bs, 0, frag_at, '?')
+
+    let out: str = std.text.with_capacity(frag_at + 240)
+    out.push(base[0..frag_at])
+    if q_at < frag_at {
+        if frag_at > 0 && bs[frag_at - 1] != '?' && bs[frag_at - 1] != '&' {
+            out.push("&")
+        }
+    } else {
+        out.push("?")
+    }
+
+    out.push("info_hash=")
+    std.enc.push_percent_bytes(mut out, req.info_hash, std.enc.PercentSet.Component)
+    out.push("&peer_id=")
+    std.enc.push_percent_bytes(mut out, req.peer_id, std.enc.PercentSet.Component)
+    out.push("&port=")
+    out.push_u64(req.port.to_u64())
+    out.push("&uploaded=")
+    out.push_u64(req.uploaded)
+    out.push("&downloaded=")
+    out.push_u64(req.downloaded)
+    out.push("&left=")
+    out.push_u64(req.left)
+    out.push("&compact=1&numwant=")
+    out.push_u64(req.numwant)
+    out.push("&key=")
+    push_hex_u32_lower(mut out, req.key)
+
+    match req.event {
+        .None => (),
+        .Started => out.push("&event=started"),
+        .Stopped => out.push("&event=stopped"),
+        .Completed => out.push("&event=completed"),
+    }
+    out
+}
+
+priv fn push_hex_u32_lower(mut out: str, v: u32) {
+    loop (shift: i64 = 28) {
+        if shift < 0 { break }
+        let nibble: u8 = ((v >> shift.to_u32()) & 0xfu32).to_u8()
+        let ch: u8 = if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) }
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+        continue(shift - 4)
+    }
+}
+
+priv fn clamp_interval(raw: i64) -> u64 {
+    if raw < MIN_INTERVAL_S.to_i64() {
+        MIN_INTERVAL_S
+    } else if raw > MAX_INTERVAL_S.to_i64() {
+        MAX_INTERVAL_S
+    } else {
+        raw.to_u64()
+    }
+}
+
+priv fn scalar_utf8_len(cp: u32) -> u64 {
+    if cp < 128u32 { 1 } else if cp < 2048u32 { 2 } else if cp < 65536u32 { 3 } else { 4 }
+}
+
+/// Converts a tracker failure reason to lossy UTF-8, strips C0/DEL/C1 control characters, and
+/// truncates on a scalar boundary to at most `MAX_FAILURE_REASON_BYTES` (200) bytes.
+priv fn sanitize_reason(raw: [u8]) -> str {
+    let lossy: str = std.text.from_utf8_lossy(raw)
+    let out: str = std.text.with_capacity(MAX_FAILURE_REASON_BYTES)
+    for c: u32 in lossy.chars() {
+        if c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) {
+            continue
+        }
+        let w: u64 = scalar_utf8_len(c)
+        if out.len() + w > MAX_FAILURE_REASON_BYTES { break }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn parse_optional_count(doc: bt.bencode.Doc, body: [u8], key: [u8]) -> Option<u64> {
+    let .Some(idx) = doc.get(body, 0, key) else { return .None }
+    let .Some(v) = doc.int(idx) else { return .None }
+    if v < 0 { .None } else { .Some(v.to_u64()) }
+}
+
+priv fn parse_compact_v4(raw: [u8], mut peers: Vec<std.sys.SocketAddr>) fails { Error } {
+    if raw.len() % 6 != 0 {
+        fail Error.InvalidResponse { detail: "compact peers length is not a multiple of 6" }
+    }
+    let at: u64 = 0
+    while at < raw.len() && peers.len() < MAX_PEERS {
+        let ip = std.sys.Ipv4Addr.from_octets([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]])
+        let port: u16 = (raw[at + 4].to_u16() << 8u16) | raw[at + 5].to_u16()
+        at += 6
+        if port == 0u16 { continue }
+        peers.push(std.sys.SocketAddr.v4(ip, port))
+    }
+}
+
+priv fn parse_compact_v6(raw: [u8], mut peers: Vec<std.sys.SocketAddr>) fails { Error } {
+    if raw.len() % 18 != 0 {
+        fail Error.InvalidResponse { detail: "compact peers6 length is not a multiple of 18" }
+    }
+    let at: u64 = 0
+    while at < raw.len() && peers.len() < MAX_PEERS {
+        let ip = std.sys.Ipv6Addr.from_octets([
+            raw[at], raw[at + 1], raw[at + 2], raw[at + 3],
+            raw[at + 4], raw[at + 5], raw[at + 6], raw[at + 7],
+            raw[at + 8], raw[at + 9], raw[at + 10], raw[at + 11],
+            raw[at + 12], raw[at + 13], raw[at + 14], raw[at + 15],
+        ])
+        let port: u16 = (raw[at + 16].to_u16() << 8u16) | raw[at + 17].to_u16()
+        at += 18
+        if port == 0u16 { continue }
+        peers.push(std.sys.SocketAddr.v6(ip, port))
+    }
+}
+
+priv fn parse_dict_peers(doc: bt.bencode.Doc, body: [u8], list_idx: u64, mut peers: Vec<std.sys.SocketAddr>) fails { Error } {
+    let .Some(items) = doc.items(list_idx) else {
+        fail Error.InvalidResponse { detail: "peers is not a list" }
+    }
+    for item_idx in items {
+        if peers.len() >= MAX_PEERS { break }
+        if !(doc.node(item_idx).kind is .Dict) {
+            fail Error.InvalidResponse { detail: "peer entry is not a dictionary" }
+        }
+        let .Some(ip_idx) = doc.get(body, item_idx, "ip") else {
+            fail Error.InvalidResponse { detail: "peer entry missing ip" }
+        }
+        let .Some(ip_bytes) = doc.bytes(body, ip_idx) else {
+            fail Error.InvalidResponse { detail: "peer ip is not a byte string" }
+        }
+        let .Some(port_idx) = doc.get(body, item_idx, "port") else {
+            fail Error.InvalidResponse { detail: "peer entry missing port" }
+        }
+        let .Some(port_i64) = doc.int(port_idx) else {
+            fail Error.InvalidResponse { detail: "peer port is not an integer" }
+        }
+        if port_i64 < 0 || port_i64 > 65535 {
+            fail Error.InvalidResponse { detail: "peer port out of range" }
+        }
+        if port_i64 == 0 { continue }
+        let parsed_ip: Option<std.sys.IpAddr> = try {
+            .Some(std.sys.IpAddr.parse_bytes(ip_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(ip) = parsed_ip else { continue }
+        peers.push(std.sys.SocketAddr.from_ip(ip, port_i64.to_u16()))
+    }
+}
+
+/// Parses a bencoded HTTP tracker response body (BEP 3, 23, 7).
+///
+/// Decodes bencode in relaxed dictionary key order, maps `failure reason` to
+/// [[Error.Refused]] (sanitized to <= 200 UTF-8 bytes without control characters),
+/// clamps `interval` to `60..=86400` (default `1800`), parses compact `peers` / `peers6` and
+/// non-compact peer dicts (skipping hostname entries and port `0`), and caps the result at
+/// `1000` peers.
+pub fn parse_response(body: [u8]) -> AnnounceResponse fails { Error } {
+    let limits = bt.bencode.DecodeLimits { max_depth: 64, max_items: 1000000, strict_order: false }
+    let doc = try {
+        bt.bencode.decode(body, limits)?
+    } catch {
+        err => fail Error.InvalidBencode { err },
+    }
+    if doc.len() == 0 || !(doc.node(0).kind is .Dict) {
+        fail Error.InvalidResponse { detail: "tracker response root is not a dictionary" }
+    }
+
+    if doc.get(body, 0, "failure reason") is .Some(fr_idx) {
+        let .Some(reason_bytes) = doc.bytes(body, fr_idx) else {
+            fail Error.InvalidResponse { detail: "failure reason is not a byte string" }
+        }
+        fail Error.Refused { reason: sanitize_reason(reason_bytes) }
+    }
+
+    let interval_s: u64 = match doc.get(body, 0, "interval") {
+        .None => DEFAULT_INTERVAL_S,
+        .Some(iv_idx) => {
+            let .Some(iv) = doc.int(iv_idx) else {
+                fail Error.InvalidResponse { detail: "interval is not an integer" }
+            }
+            clamp_interval(iv)
+        },
+    }
+
+    let min_interval_s: u64 = match doc.get(body, 0, "min interval") {
+        .None => 0,
+        .Some(miv_idx) => {
+            let .Some(miv) = doc.int(miv_idx) else {
+                fail Error.InvalidResponse { detail: "min interval is not an integer" }
+            }
+            let clamped = clamp_interval(miv)
+            if clamped > interval_s { interval_s } else { clamped }
+        },
+    }
+
+    let seeders = parse_optional_count(doc, body, "complete")
+    let leechers = parse_optional_count(doc, body, "incomplete")
+
+    let peers: Vec<std.sys.SocketAddr> = []
+    if doc.get(body, 0, "peers") is .Some(peers_idx) {
+        match doc.node(peers_idx).kind {
+            .Bytes => {
+                let raw = doc.bytes(body, peers_idx) ?? b""
+                parse_compact_v4(raw, mut peers)?
+            },
+            .List => parse_dict_peers(doc, body, peers_idx, mut peers)?,
+            _ => fail Error.InvalidResponse { detail: "peers has invalid type" },
+        }
+    }
+    if doc.get(body, 0, "peers6") is .Some(peers6_idx) {
+        let .Some(raw6) = doc.bytes(body, peers6_idx) else {
+            fail Error.InvalidResponse { detail: "peers6 is not a byte string" }
+        }
+        parse_compact_v6(raw6, mut peers)?
+    }
+
+    AnnounceResponse {
+        interval_s,
+        min_interval_s,
+        peers,
+        seeders,
+        leechers,
+    }
+}
+
+priv fn is_http_or_https(url: str) -> bool {
+    let bs: [u8] = url
+    if bs.len() > 7 && std.bytes.eq_ignore_ascii_case(bs, 0, 7, "http://") {
+        return true
+    }
+    if bs.len() > 8 && std.bytes.eq_ignore_ascii_case(bs, 0, 8, "https://") {
+        return true
+    }
+    false
+}
+
+/// BEP 12 multi-tracker tier list keeping only `http://` and `https://` URLs.
+pub struct TierList {
+    priv tiers: Vec<Vec<str>>,
+    priv tier_idx: u64,
+    priv url_idx: u64,
+}
+
+/// Builds a BEP 12 tier list keeping only `http://` and `https://` URLs, dropping empty tiers,
+/// and shuffling each tier deterministically from `seed`.
+pub fn TierList.new(move tiers: Vec<Vec<str>>, seed: u64) -> TierList {
+    let rng = std.rand.seeded(seed)
+    let filtered: Vec<Vec<str>> = []
+    for tier in move tiers {
+        let kept: Vec<str> = []
+        for url in move tier {
+            if is_http_or_https(url) {
+                kept.push(move url)
+            }
+        }
+        if kept.len() > 0 {
+            if kept.len() > 1 {
+                rng.shuffle<str>(mut kept.view_of_mut())
+            }
+            filtered.push(move kept)
+        }
+    }
+    TierList {
+        tiers: filtered,
+        tier_idx: 0,
+        url_idx: 0,
+    }
+}
+
+/// The active tracker URL, or `None` when no `http://`/`https://` URLs remain.
+pub fn TierList.current(tl: TierList) -> Option<str> {
+    if tl.tiers.len() == 0 {
+        return .None
+    }
+    .Some(tl.tiers[tl.tier_idx][tl.url_idx].clone())
+}
+
+/// Promotes the current URL to the front of its tier and resets the cursor to tier 0.
+pub fn TierList.succeed(mut tl: TierList) {
+    if tl.tiers.len() == 0 { return }
+    if tl.url_idx > 0 {
+        let slice: [str] = tl.tiers[tl.tier_idx].view_of_mut()
+        loop (i: u64 = tl.url_idx) {
+            if i == 0 { break }
+            std.slice.swap<str>(mut slice, i, i - 1)
+            continue(i - 1)
+        }
+    }
+    tl.tier_idx = 0
+    tl.url_idx = 0
+}
+
+/// Advances past the current URL, wrapping back to tier 0 and returning `false` after the last.
+pub fn TierList.fail_current(mut tl: TierList) -> bool {
+    if tl.tiers.len() == 0 { return false }
+    if tl.url_idx + 1 < tl.tiers[tl.tier_idx].len() {
+        tl.url_idx += 1
+        return true
+    }
+    if tl.tier_idx + 1 < tl.tiers.len() {
+        tl.tier_idx += 1
+        tl.url_idx = 0
+        return true
+    }
+    tl.tier_idx = 0
+    tl.url_idx = 0
+    false
+}

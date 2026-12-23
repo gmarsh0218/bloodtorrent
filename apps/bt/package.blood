@@ -1,0 +1,10 @@
+Package {
+    name: "bt"
+    entry: "bt.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "bt.engine", source: .Path { path: "../../pkg/engine" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bt.metainfo", source: .Path { path: "../../pkg/metainfo" } }
+        Dep { name: "bt.tracker_http", source: .Path { path: "../../pkg/tracker_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

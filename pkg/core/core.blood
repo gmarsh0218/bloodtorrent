@@ -1,0 +1,413 @@
+/// The torrent brain: a deterministic state machine that turns peer events into actions.
+///
+/// It does no I/O and holds no piece data. The caller feeds [[bt.core.Event]]s to
+/// [[bt.core.Torrent.step]] with the current time and carries out the [[bt.core.Action]]s in order.
+/// Peers are named by ids the caller never reuses.
+namespace bt.core
+
+const SECOND: u64 = 1000000000
+const REQUEST_TIMEOUT: u64 = 30 * SECOND
+const CHOKE_INTERVAL: u64 = 10 * SECOND
+const OPTIMISTIC_INTERVAL: u64 = 30 * SECOND
+/// How long a peer counts as new, and so is favoured for the optimistic slot.
+const NEW_PEER_NS: u64 = 60 * SECOND
+const MIN_PIPELINE: u64 = 16
+const MAX_PIPELINE: u64 = 250
+/// Bad pieces a peer may share the blame for before it is banned.
+const MAX_STRIKES: u32 = 3
+
+pub enum Event {
+    /// A peer finished its handshake.
+    Joined { peer: u64 },
+    Left { peer: u64 },
+    Choked { peer: u64 },
+    Unchoked { peer: u64 },
+    Interested { peer: u64 },
+    NotInterested { peer: u64 },
+    Have { peer: u64, piece: u32 },
+    Bitfield { peer: u64, bits: Vec<u8> },
+    Requested { peer: u64, req: bt.wire.BlockReq },
+    Cancelled { peer: u64, req: bt.wire.BlockReq },
+    /// A block arrived; the caller keeps its data only if a `KeepBlock` comes back.
+    Block { peer: u64, req: bt.wire.BlockReq },
+    /// Upload payload handed to the network.
+    Uploaded { peer: u64, bytes: u64 },
+    /// The outcome of a `VerifyPiece`: `ok` means hashed correctly and written.
+    Verified { piece: u64, ok: bool },
+    /// Send about once a second.
+    Tick,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    SendBitfield { peer: u64 },
+    SendChoke { peer: u64 },
+    SendUnchoke { peer: u64 },
+    SendInterested { peer: u64 },
+    SendNotInterested { peer: u64 },
+    SendHave { peer: u64, piece: u32 },
+    SendRequest { peer: u64, req: bt.wire.BlockReq },
+    SendCancel { peer: u64, req: bt.wire.BlockReq },
+    /// Copy the block just received into its piece's buffer.
+    KeepBlock { req: bt.wire.BlockReq },
+    /// Every block of the piece is buffered: hash it, write it, and answer `Verified`.
+    VerifyPiece { piece: u64 },
+    /// Forget the piece's buffer.
+    DropPiece { piece: u64 },
+    /// Read the block and send it, unless a `DropUpload` for it comes first.
+    Upload { peer: u64, req: bt.wire.BlockReq },
+    DropUpload { peer: u64, req: bt.wire.BlockReq },
+    DropUploads { peer: u64 },
+    /// Close the connection; `ban` means never talk to this address again.
+    Disconnect { peer: u64, ban: bool },
+    /// The last piece was verified.
+    Completed,
+}
+
+priv struct Peer {
+    id: u64,
+    joined_ns: u64,
+    has: Vec<bool>,
+    has_count: u64,
+    /// Pieces this peer has that are not verified here; above zero means we are interested.
+    wanted: u64,
+    sent_pieces: bool,
+    am_choking: bool = true,
+    am_interested: bool = false,
+    choking_us: bool = true,
+    interested: bool = false,
+    snubbed: bool = false,
+    last_block_ns: u64 = 0,
+    in_flight: Vec<InFlight>,
+    pipeline: u64,
+    blocks_this_tick: u64 = 0,
+    down_bytes: u64 = 0,
+    up_bytes: u64 = 0,
+    down_rate: u64 = 0,
+    up_rate: u64 = 0,
+    strikes: u32 = 0,
+    /// Told to go; ignored until the caller reports `Left`.
+    closing: bool = false,
+}
+
+@derive(Copy)
+pub struct Config {
+    pub piece_length: u64,
+    pub total_length: u64,
+    /// Upload slots, one of which is the optimistic one.
+    pub upload_slots: u64 = 4,
+    /// Bound on unverified data held in memory; one piece is always allowed.
+    pub max_buffered: u64 = 268435456,
+    pub seed: u64,
+}
+
+pub struct Torrent {
+    priv picker: Picker,
+    priv peers: Vec<Peer>,
+    priv rng: Rng,
+    priv slots: u64,
+    priv optimistic: u64,
+    priv next_choke_ns: u64,
+    priv next_optimistic_ns: u64,
+    priv dropped: Vec<u64>,
+}
+
+/// `have[i]` says piece `i` is already verified on disk.
+pub fn Torrent.new(config: Config, have: [bool]) -> Torrent requires config.piece_length > 0 && config.upload_slots > 0 {
+    Torrent {
+        picker: Picker.new(config.piece_length, config.total_length, have, config.max_buffered),
+        peers: [],
+        rng: Rng { state: config.seed },
+        slots: config.upload_slots,
+        optimistic: NO_PEER,
+        next_choke_ns: 0,
+        next_optimistic_ns: 0,
+        dropped: [],
+    }
+}
+
+pub fn Torrent.is_complete(t: Torrent) -> bool { t.picker.have == t.picker.state.len() }
+pub fn Torrent.have_count(t: Torrent) -> u64 { t.picker.have }
+pub fn Torrent.has_piece(t: Torrent, piece: u64) -> bool { t.picker.state[piece] == PieceState.Have }
+
+/// Bytes not verified yet, as trackers want it reported.
+pub fn Torrent.bytes_left(t: Torrent) -> u64 {
+    let left: u64 = 0
+    for i in 0..t.picker.state.len() {
+        if !t.has_piece(i) { left += t.picker.piece_size(i) }
+    }
+    left
+}
+
+/// The verified pieces as a BEP 3 bitfield: high bit first, spare bits zero.
+pub fn Torrent.bitfield(t: Torrent) -> Vec<u8> {
+    let bits: Vec<u8> = [0u8 for _ in 0..(t.picker.state.len() + 7) / 8]
+    for i in 0..t.picker.state.len() {
+        if t.has_piece(i) { bits[i / 8] = bits[i / 8] | (128u8 >> (i % 8).to_u8()) }
+    }
+    bits
+}
+
+/// Applies one event at `now_ns` and appends what to do about it to `out`.
+pub fn Torrent.step(mut t: Torrent, now_ns: u64, move ev: Event, mut out: Vec<Action>) {
+    match move ev {
+        .Joined { peer } => t.join(peer, now_ns, mut out),
+        .Verified { piece, ok } => t.verified(piece, ok, now_ns, mut out),
+        .Tick => t.tick(now_ns, mut out),
+        .Left { peer } => { if find_peer(t, peer) is .Some(i) { t.leave(i, now_ns, mut out) } }
+        .Choked { peer } => {
+            if t.live(peer) is .Some(i) {
+                t.peers[i].choking_us = true
+                t.release_all(i)
+                t.fill_all(now_ns, mut out)
+            }
+        }
+        .Unchoked { peer } => {
+            if t.live(peer) is .Some(i) {
+                t.peers[i].choking_us = false
+                t.fill(i, now_ns, mut out)
+            }
+        }
+        .Interested { peer } => {
+            if t.live(peer) is .Some(i) {
+                t.peers[i].interested = true
+                fill_slots(mut t, mut out)
+            }
+        }
+        .NotInterested { peer } => {
+            if t.live(peer) is .Some(i) {
+                t.peers[i].interested = false
+                choke(mut t, i, mut out)
+                fill_slots(mut t, mut out)
+            }
+        }
+        .Have { peer, piece } => {
+            if t.live(peer) is .Some(i) {
+                if piece.to_u64() >= t.picker.state.len() { return t.kick(i, false, mut out) }
+                t.peers[i].sent_pieces = true
+                t.add_piece(i, piece.to_u64())
+                t.peer_pieces_changed(i, now_ns, mut out)
+            }
+        }
+        .Bitfield { peer, bits } => { if t.live(peer) is .Some(i) { t.take_bitfield(i, bits, now_ns, mut out) } }
+        .Requested { peer, req } => { if t.live(peer) is .Some(i) { t.requested(i, req, mut out) } }
+        .Cancelled { peer, req } => { if t.live(peer).is_some() { out.push(Action.DropUpload { peer, req }) } }
+        .Block { peer, req } => { if t.live(peer) is .Some(i) { t.block(i, req, now_ns, mut out) } }
+        .Uploaded { peer, bytes } => { if find_peer(t, peer) is .Some(i) { t.peers[i].up_bytes += bytes } }
+    }
+}
+
+priv fn find_peer(t: Torrent, peer: u64) -> Option<u64> {
+    for i in 0..t.peers.len() {
+        if t.peers[i].id == peer { return .Some(i) }
+    }
+    .None
+}
+
+/// The peer's index, unless it has been told to go.
+priv fn Torrent.live(t: Torrent, peer: u64) -> Option<u64> {
+    let .Some(i) = find_peer(t, peer) else { return .None }
+    if t.peers[i].closing { .None } else { .Some(i) }
+}
+
+priv fn Torrent.kick(mut t: Torrent, i: u64, ban: bool, mut out: Vec<Action>) {
+    if t.peers[i].closing { return }
+    t.peers[i].closing = true
+    t.peers[i].choking_us = true
+    t.peers[i].interested = false
+    t.peers[i].am_choking = true
+    t.release_all(i)
+    out.push(Action.Disconnect { peer: t.peers[i].id, ban })
+}
+
+priv fn Torrent.join(mut t: Torrent, peer: u64, now_ns: u64, mut out: Vec<Action>) {
+    if find_peer(t, peer).is_some() { return }
+    t.peers.push(Peer {
+        id: peer,
+        joined_ns: now_ns,
+        has: [false for _ in 0..t.picker.state.len()],
+        has_count: 0,
+        wanted: 0,
+        sent_pieces: false,
+        in_flight: [],
+        pipeline: MIN_PIPELINE,
+    })
+    if t.picker.have > 0 { out.push(Action.SendBitfield { peer }) }
+}
+
+priv fn Torrent.leave(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
+    t.release_all(i)
+    for piece in 0..t.picker.state.len() {
+        if t.peers[i].has[piece] { t.picker.availability[piece] -= 1 }
+    }
+    if t.optimistic == t.peers[i].id { t.optimistic = NO_PEER }
+    drop_at(mut t.peers, i)
+    fill_slots(mut t, mut out)
+    t.fill_all(now_ns, mut out)
+}
+
+priv fn Torrent.add_piece(mut t: Torrent, i: u64, piece: u64) {
+    if t.peers[i].has[piece] { return }
+    t.peers[i].has[piece] = true
+    t.peers[i].has_count += 1
+    t.picker.availability[piece] += 1
+    if !t.has_piece(piece) { t.peers[i].wanted += 1 }
+}
+
+priv fn Torrent.take_bitfield(mut t: Torrent, i: u64, bits: [u8], now_ns: u64, mut out: Vec<Action>) {
+    let count = t.picker.state.len()
+    // Only legal as the first piece message, at the exact length, with the spare bits clear.
+    if t.peers[i].sent_pieces || bits.len() != (count + 7) / 8 { return t.kick(i, false, mut out) }
+    let spare = bits.len() * 8 - count
+    if bits[bits.len() - 1] & ((1u32 << spare.to_u32()) - 1).to_u8() != 0 { return t.kick(i, false, mut out) }
+    t.peers[i].sent_pieces = true
+    for piece in 0..count {
+        if bits[piece / 8] & (128u8 >> (piece % 8).to_u8()) != 0 { t.add_piece(i, piece) }
+    }
+    t.peer_pieces_changed(i, now_ns, mut out)
+}
+
+priv fn Torrent.peer_pieces_changed(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
+    // Two seeds have nothing to say to each other.
+    if t.is_complete() && t.peers[i].has_count == t.picker.state.len() { return t.kick(i, false, mut out) }
+    t.update_interest(i, mut out)
+    t.fill(i, now_ns, mut out)
+}
+
+priv fn Torrent.update_interest(mut t: Torrent, i: u64, mut out: Vec<Action>) {
+    let want = t.peers[i].wanted > 0
+    if want == t.peers[i].am_interested { return }
+    t.peers[i].am_interested = want
+    let peer = t.peers[i].id
+    out.push(if want { Action.SendInterested { peer } } else { Action.SendNotInterested { peer } })
+}
+
+/// Tops up the peer's outstanding requests.
+priv fn Torrent.fill(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
+    if t.peers[i].choking_us || !t.peers[i].am_interested { return }
+    let depth = if t.peers[i].snubbed { 1 } else { t.peers[i].pipeline }
+    while t.peers[i].in_flight.len() < depth {
+        let pick = t.picker.pick(t.peers[i].has, t.peers[i].in_flight, mut t.rng, mut t.dropped)
+        for piece in t.dropped { out.push(Action.DropPiece { piece }) }
+        t.dropped.clear()
+        let .Some(req) = pick else { return }
+        t.peers[i].in_flight.push(InFlight { req, at_ns: now_ns })
+        out.push(Action.SendRequest { peer: t.peers[i].id, req })
+    }
+}
+
+/// Offers freed blocks to everyone, the responsive peers first.
+priv fn Torrent.fill_all(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
+    for i in 0..t.peers.len() { if !t.peers[i].snubbed { t.fill(i, now_ns, mut out) } }
+    for i in 0..t.peers.len() { if t.peers[i].snubbed { t.fill(i, now_ns, mut out) } }
+}
+
+priv fn Torrent.release_all(mut t: Torrent, i: u64) {
+    for r in t.peers[i].in_flight { t.picker.release(r.req) }
+    t.peers[i].in_flight.clear()
+}
+
+priv fn Torrent.block(mut t: Torrent, i: u64, req: bt.wire.BlockReq, now_ns: u64, mut out: Vec<Action>) {
+    let peer = t.peers[i].id
+    let mine = find_request(t.peers[i].in_flight, req)
+    if mine is .Some(at) {
+        drop_at(mut t.peers[i].in_flight, at)
+        t.peers[i].snubbed = false
+        t.peers[i].last_block_ns = now_ns
+        t.peers[i].blocks_this_tick += 1
+        t.peers[i].down_bytes += req.len.to_u64()
+    }
+    match t.picker.arrive(req, peer, mine.is_some()) {
+        .Unwanted => { if mine.is_some() { t.picker.release(req) } }
+        .Kept { others, piece_done } => {
+            out.push(Action.KeepBlock { req })
+            if others { t.cancel_elsewhere(req, mut out) }
+            if piece_done { out.push(Action.VerifyPiece { piece: req.piece.to_u64() }) }
+        }
+    }
+    t.fill(i, now_ns, mut out)
+}
+
+priv fn Torrent.cancel_elsewhere(mut t: Torrent, req: bt.wire.BlockReq, mut out: Vec<Action>) {
+    for i in 0..t.peers.len() {
+        if find_request(t.peers[i].in_flight, req) is .Some(at) {
+            drop_at(mut t.peers[i].in_flight, at)
+            t.picker.release(req)
+            out.push(Action.SendCancel { peer: t.peers[i].id, req })
+        }
+    }
+}
+
+priv fn Torrent.requested(mut t: Torrent, i: u64, req: bt.wire.BlockReq, mut out: Vec<Action>) {
+    // A choke may have crossed this request on the wire, so it is not an offence.
+    if t.peers[i].am_choking { return }
+    let piece = req.piece.to_u64()
+    let end = req.begin.to_u64() + req.len.to_u64()
+    if piece >= t.picker.state.len() || !t.has_piece(piece) || req.len == 0 || req.len.to_u64() > bt.wire.MAX_BLOCK_LEN || end > t.picker.piece_size(piece) {
+        return t.kick(i, false, mut out)
+    }
+    out.push(Action.Upload { peer: t.peers[i].id, req })
+}
+
+priv fn Torrent.verified(mut t: Torrent, piece: u64, ok: bool, now_ns: u64, mut out: Vec<Action>) {
+    let sources = t.picker.finish(piece, ok)
+    if sources.is_empty() { return }
+    out.push(Action.DropPiece { piece })
+    for source in sources {
+        if t.live(source) is .Some(i) {
+            if ok {
+                if t.peers[i].strikes > 0 { t.peers[i].strikes -= 1 }
+            } else {
+                t.peers[i].strikes += 1
+                // A sole supplier is certainly to blame.
+                if sources.len() == 1 || t.peers[i].strikes >= MAX_STRIKES { t.kick(i, true, mut out) }
+            }
+        }
+    }
+    if ok {
+        for i in 0..t.peers.len() {
+            if t.peers[i].has[piece] { t.peers[i].wanted -= 1 }
+            if t.peers[i].closing { continue }
+            out.push(Action.SendHave { peer: t.peers[i].id, piece: piece.to_u32() })
+            t.update_interest(i, mut out)
+        }
+        if t.is_complete() {
+            out.push(Action.Completed)
+            for i in 0..t.peers.len() {
+                if t.peers[i].has_count == t.picker.state.len() { t.kick(i, false, mut out) }
+            }
+        }
+    }
+    t.fill_all(now_ns, mut out)
+}
+
+priv fn Torrent.tick(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
+    for i in 0..t.peers.len() {
+        // Enough requests to cover two seconds at the last second's pace.
+        t.peers[i].pipeline = std.num.clamp(MIN_PIPELINE + 2 * t.peers[i].blocks_this_tick, MIN_PIPELINE, MAX_PIPELINE)
+        t.peers[i].blocks_this_tick = 0
+        t.expire(i, now_ns, mut out)
+    }
+    t.fill_all(now_ns, mut out)
+    if now_ns >= t.next_choke_ns {
+        t.next_choke_ns = now_ns + CHOKE_INTERVAL
+        rechoke(mut t, now_ns, mut out)
+    }
+}
+
+/// Takes back requests from a peer that has gone quiet, so other peers can serve them. Any block
+/// from it restarts the clock, so a slow peer with a long queue is left alone.
+priv fn Torrent.expire(mut t: Torrent, i: u64, now_ns: u64, mut out: Vec<Action>) {
+    let at: u64 = 0
+    while at < t.peers[i].in_flight.len() {
+        let r = t.peers[i].in_flight[at]
+        if now_ns - std.num.max(r.at_ns, t.peers[i].last_block_ns) < REQUEST_TIMEOUT {
+            at += 1
+        } else {
+            drop_at(mut t.peers[i].in_flight, at)
+            t.picker.release(r.req)
+            t.peers[i].snubbed = true
+            out.push(Action.SendCancel { peer: t.peers[i].id, req: r.req })
+        }
+    }
+}

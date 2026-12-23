@@ -1,0 +1,101 @@
+/// Tests for `bt.bencode`: strictness, limits, raw spans, and generated round trips and mutations.
+namespace bt.bencode
+
+priv fn decode_ok(s: [u8]) -> bool {
+    (try decode(s, DecodeLimits {})).is_ok()
+}
+
+test "integers accept only canonical forms that fit i64" {
+    for s in ["i0e", "i-1e", "i42e", "i9223372036854775807e", "i-9223372036854775808e"] {
+        assert decode_ok(s)
+    }
+    for s in ["ie", "i-e", "i03e", "i-0e", "i00e", "i9223372036854775808e", "i-9223372036854775809e", "i99999999999999999999999e", "i1", "i 1e", "i+1e"] {
+        assert !decode_ok(s)
+    }
+    assert decode("i-9223372036854775808e", DecodeLimits {})?.int(0) == Option.Some(std.i64.MIN)
+}
+
+test "strings reject short, overlong and non-canonical lengths" {
+    for s in ["0:", "4:spam"] { assert decode_ok(s) }
+    for s in ["", "4:spa", "04:spam", "4spam", "99999999999999999999999:x", ":", "4:spamx"] { assert !decode_ok(s) }
+}
+
+test "dictionaries need sorted unique string keys unless relaxed" {
+    let relaxed = DecodeLimits { strict_order: false }
+    assert decode_ok("d1:a1:b1:ci1ee")
+    assert !decode_ok("d1:b0:1:a0:e")
+    assert decode("d1:b0:1:a0:e", relaxed)?.len() == 5
+    assert !decode_ok("d1:a0:1:a0:e")
+    assert !decode_ok("di1e0:e")
+    assert !decode_ok("d1:ae")
+    assert !decode_ok("d1:a0:")
+}
+
+test "depth and item limits fail instead of trapping" {
+    assert decode_ok("${"l".repeat(64)}${"e".repeat(64)}")
+    assert !decode_ok("${"l".repeat(65)}${"e".repeat(65)}")
+    assert !decode_ok("l".repeat(100000))
+    assert (try decode("li1ei2ee", DecodeLimits { max_items: 2 })).is_err()
+    assert (try decode("li1ei2ee", DecodeLimits { max_items: 3 })).is_ok()
+}
+
+test "lookup, items and raw spans read the original bytes" {
+    let src = std.bytes.of_str("d4:infod6:lengthi5e4:name1:xe4:listl1:a1:bee")
+    let d = decode(src, DecodeLimits {})?
+    let info = d.get(src, 0, "info") ?? 0
+    assert d.raw(src, info) == std.bytes.of_str("d6:lengthi5e4:name1:xe").view_of()
+    assert d.int(d.get(src, info, "length") ?? 0) == Option.Some(5i64)
+    assert d.get(src, 0, "nope").is_none()
+    let items = d.items(d.get(src, 0, "list") ?? 0) ?? []
+    assert items.len() == 2
+    let .Some(b) = d.bytes(src, items[1]) else { assert false; return }
+    assert b == std.bytes.of_str("b").view_of()
+}
+
+priv fn gen_value(mut t: std.Tape, depth: u64, mut out: std.bytes.Bytes) {
+    let kind = t.pick(if depth == 0 { 2 } else { 4 })
+    if kind == 0 {
+        push_int(mut out, t.draw<i64>())
+    } else if kind == 1 {
+        let s: Vec<u8> = []
+        for _ in 0..t.pick(6) { s.push(t.draw<u8>()) }
+        push_string(mut out, s)
+    } else {
+        out.push_byte(if kind == 2 { 'l' } else { 'd' })
+        for i in 0..t.pick(5) {
+            if kind == 3 { push_string(mut out, [('a' + i.to_u8())]) }
+            gen_value(mut t, depth - 1, mut out)
+        }
+        out.push_byte('e')
+    }
+}
+
+test "generated values re-encode to the same bytes" {
+    verify.property(seed: 1, trials: 300) { mut t =>
+        let src = std.bytes.Bytes.new()
+        gen_value(mut t, 4, mut src)
+        let out = std.bytes.Bytes.new()
+        if (try decode(src, DecodeLimits {})) is .Ok(d) { encode_into(d, src, mut out) }
+        out.view_of() == src.view_of()
+    }
+}
+
+test "mutated and random input never traps" {
+    verify.property(seed: 2, trials: 1000) { mut t =>
+        let src = std.bytes.Bytes.new()
+        if t.pick(2) == 0 {
+            gen_value(mut t, 4, mut src)
+        } else {
+            for _ in 0..t.pick(40) { src.push_byte("ilde0123456789:-"[..].byte(t.pick(16))) }
+        }
+        if src.len() > 0 {
+            for _ in 0..t.pick(4) {
+                let at = t.pick(src.len())
+                let hole = src.slice_mut(at, at + 1)
+                hole[0] = t.draw<u8>()
+            }
+        }
+        let _ = decode_ok(src)
+        true
+    }
+}

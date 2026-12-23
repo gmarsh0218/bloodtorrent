@@ -1,0 +1,11 @@
+Package {
+    name: "bt.core"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bt.wire", source: .Path { path: "../wire" } }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

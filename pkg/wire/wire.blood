@@ -1,0 +1,147 @@
+/// The BEP 3 peer wire protocol: handshake and length-prefixed messages, over bytes only.
+///
+/// Decoding never copies: byte payloads come back as spans into the slice that was decoded.
+namespace bt.wire
+
+pub const bt.wire.HANDSHAKE_LEN: u64 = 68
+
+/// The size every client requests; only a piece's last block may be shorter.
+pub const bt.wire.BLOCK_LEN: u64 = 16384
+
+/// The longest block a peer may ask for or send.
+pub const bt.wire.MAX_BLOCK_LEN: u64 = 131072
+
+const PROTOCOL: str = "\x13BitTorrent protocol"
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadProtocol,
+    FrameTooLarge { len: u64 },
+    Malformed { id: u8 },
+}
+
+@derive(Copy, Eq)
+pub struct Handshake { pub reserved: [u8; 8], pub info_hash: [u8; 20], pub peer_id: [u8; 20] }
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct BlockReq { pub piece: u32, pub begin: u32, pub len: u32 }
+
+/// `Unknown` is a well-framed message of a type this client did not negotiate; skip it.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have { piece: u32 },
+    Bitfield { bits: Span },
+    Request { req: BlockReq },
+    Piece { piece: u32, begin: u32, data: Span },
+    Cancel { req: BlockReq },
+    Unknown { id: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decoded { NeedMore, Frame { msg: Msg, consumed: u64 } }
+
+pub fn push_handshake(mut out: std.bytes.Bytes, h: Handshake) {
+    out.push_str(PROTOCOL)
+    out.push_bytes(h.reserved)
+    out.push_bytes(h.info_hash)
+    out.push_bytes(h.peer_id)
+}
+
+/// Reads the handshake at the front of `rx`, or `None` until all of it has arrived. A wrong
+/// protocol name fails on its first wrong byte, without waiting for the rest.
+pub fn decode_handshake(rx: [u8]) -> Option<Handshake> fails { Error } {
+    let name: [u8] = PROTOCOL
+    let seen = if rx.len() < name.len() { rx.len() } else { name.len() }
+    if rx[..seen] != name[..seen] { fail Error.BadProtocol }
+    if rx.len() < HANDSHAKE_LEN { return .None }
+    let h = Handshake { reserved: [0u8; 8], info_hash: [0u8; 20], peer_id: [0u8; 20] }
+    for i in 0..8 { h.reserved[i] = rx[20 + i] }
+    for i in 0..20 {
+        h.info_hash[i] = rx[28 + i]
+        h.peer_id[i] = rx[48 + i]
+    }
+    .Some(h)
+}
+
+/// Reads the message at the front of `rx`. `max_len` bounds the length prefix, so a peer cannot make
+/// the caller buffer more than that; it is checked before the body arrives.
+pub fn decode(rx: [u8], max_len: u64) -> Decoded fails { Error } {
+    let r = std.bytes.Reader.new(rx)
+    let .Some(prefix) = r.u32_be() else { return Decoded.NeedMore }
+    let len = prefix.to_u64()
+    if len > max_len { fail Error.FrameTooLarge { len } }
+    if len == 0 { return Decoded.Frame { msg: Msg.KeepAlive, consumed: 4 } }
+    if r.remaining() < len { return Decoded.NeedMore }
+    let end = 4 + len
+    let id = rx[4]
+    let body = rx[5..end]
+    let msg = match id {
+        0 | 1 | 2 | 3 if body.len() == 0 => if id == 0 { Msg.Choke } else if id == 1 { Msg.Unchoke } else if id == 2 { Msg.Interested } else { Msg.NotInterested },
+        4 if body.len() == 4 => Msg.Have { piece: be32(body, 0) },
+        5 => Msg.Bitfield { bits: Span { start: 5, end } },
+        6 if body.len() == 12 => Msg.Request { req: block_req(body) },
+        7 if body.len() > 8 => Msg.Piece { piece: be32(body, 0), begin: be32(body, 4), data: Span { start: 13, end } },
+        8 if body.len() == 12 => Msg.Cancel { req: block_req(body) },
+        0 | 1 | 2 | 3 | 4 | 6 | 7 | 8 => fail Error.Malformed { id },
+        _ => Msg.Unknown { id },
+    }
+    Decoded.Frame { msg, consumed: end }
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn block_req(b: [u8]) -> BlockReq {
+    BlockReq { piece: be32(b, 0), begin: be32(b, 4), len: be32(b, 8) }
+}
+
+pub fn push_keep_alive(mut out: std.bytes.Bytes) { out.push_u32_be(0) }
+pub fn push_choke(mut out: std.bytes.Bytes) { push_bare(mut out, 0) }
+pub fn push_unchoke(mut out: std.bytes.Bytes) { push_bare(mut out, 1) }
+pub fn push_interested(mut out: std.bytes.Bytes) { push_bare(mut out, 2) }
+pub fn push_not_interested(mut out: std.bytes.Bytes) { push_bare(mut out, 3) }
+
+priv fn push_bare(mut out: std.bytes.Bytes, id: u8) {
+    out.push_u32_be(1)
+    out.push_byte(id)
+}
+
+pub fn push_have(mut out: std.bytes.Bytes, piece: u32) {
+    out.push_u32_be(5)
+    out.push_byte(4)
+    out.push_u32_be(piece)
+}
+
+pub fn push_bitfield(mut out: std.bytes.Bytes, bits: [u8]) {
+    out.push_u32_be((bits.len() + 1).to_u32())
+    out.push_byte(5)
+    out.push_bytes(bits)
+}
+
+pub fn push_request(mut out: std.bytes.Bytes, req: BlockReq) { push_block_req(mut out, 6, req) }
+pub fn push_cancel(mut out: std.bytes.Bytes, req: BlockReq) { push_block_req(mut out, 8, req) }
+
+priv fn push_block_req(mut out: std.bytes.Bytes, id: u8, req: BlockReq) {
+    out.push_u32_be(13)
+    out.push_byte(id)
+    out.push_u32_be(req.piece)
+    out.push_u32_be(req.begin)
+    out.push_u32_be(req.len)
+}
+
+pub fn push_piece(mut out: std.bytes.Bytes, piece: u32, begin: u32, data: [u8]) {
+    out.push_u32_be((data.len() + 9).to_u32())
+    out.push_byte(7)
+    out.push_u32_be(piece)
+    out.push_u32_be(begin)
+    out.push_bytes(data)
+}

@@ -1,0 +1,185 @@
+/// Whole engines talking to each other over simulated sockets, disks and time.
+namespace bt.engine
+
+const PIECE: u64 = 65536
+const TOTAL: u64 = 9 * 65536 + 5000
+
+priv linear struct Node { engine: Engine, q: Queues, layout: bt.storage.Layout, cache: bt.storage.FileCache }
+
+priv fn payload() -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(TOTAL)
+    let x: u64 = 12345
+    for _ in 0..TOTAL {
+        x = (x * 1103515245 + 12345) % 2147483648
+        data.push((x >> 16 & 255).to_u8())
+    }
+    data
+}
+
+/// Three files, so pieces straddle the file boundaries.
+priv fn meta(data: [u8]) -> bt.metainfo.TorrentMeta {
+    let pieces: Vec<u8> = []
+    let at: u64 = 0
+    while at < TOTAL {
+        pieces.push_bytes(std.crypto.sha1(data[at..std.num.min(at + PIECE, TOTAL)]))
+        at += PIECE
+    }
+    bt.metainfo.TorrentMeta {
+        info_hash: std.crypto.sha1("swarm"),
+        name: "t",
+        piece_length: PIECE,
+        total_length: TOTAL,
+        pieces,
+        files: [
+            bt.metainfo.FileEntry { path: ["t", "a"], length: 100000, offset: 0 },
+            bt.metainfo.FileEntry { path: ["t", "d", "b"], length: 1, offset: 100000 },
+            bt.metainfo.FileEntry { path: ["t", "d", "c"], length: TOTAL - 100001, offset: 100001 },
+        ],
+        announce_tiers: [["http://tracker.test/announce"]],
+        is_private: false,
+        raw_info: [],
+    }
+}
+
+/// A peer whose disk starts with `data` (a seed) or empty (a leecher).
+priv fn node(root: str, m: bt.metainfo.TorrentMeta, data: Option<Vec<u8>>, claims_all: bool) -> Node needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let options = Options { listen: std.sys.SocketAddr.localhost(0) }
+    let layout = make_layout(m, root)
+    let have: Vec<bool> = [claims_all for _ in 0..m.piece_count()]
+    let engine = Engine.open(m, options, have)?
+    errdefer Engine.close(move engine)
+    let setup = bt.storage.FileCache.new(8)
+    let prepared = try bt.storage.prepare(layout, mut setup)
+    setup.close()
+    prepared?
+    if data is .Some(bytes) {
+        for f in m.files { std.sys.Fs.write("$root/${std.text.join(f.path, "/")}", bytes.view_of()[f.offset..f.offset + f.length].to_vec())? }
+    }
+    // Opened only now, since `Fs.write` above replaced the files.
+    Node { engine, q: Queues.new(m.piece_count(), options), layout, cache: bt.storage.FileCache.new(8) }
+}
+
+priv fn Node.close(move n: Node) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Node { engine, q, cache, .. } = move n
+    engine.close()
+    q.release()
+    cache.close()
+}
+
+/// One round for one peer, with `tracker` standing in for the announce worker and its server.
+priv fn Node.turn(mut n: Node, mut tracker: Vec<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    run_disk_jobs(n.layout, mut n.cache, n.q)
+    while n.q.announces.try_recv() is .Ok(job) {
+        let me = std.sys.SocketAddr.localhost(job.req.port)
+        let others = tracker.filter { a => a != me }
+        if others.len() == tracker.len() { tracker.push(me) }
+        let _ = n.q.done.send(Done.Announced { response: bt.tracker.AnnounceResponse { interval_s: 60, min_interval_s: 0, peers: others, seeders: .None, leechers: .None } })
+    }
+    n.engine.turn(n.q, 20000000)?
+}
+
+priv fn Node.is_complete(n: Node) -> bool { n.engine.status().bytes_left == 0 }
+
+priv fn disk_matches(root: str, m: bt.metainfo.TorrentMeta, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in m.files {
+        if std.sys.Fs.read("$root/${std.text.join(f.path, "/")}")? != data[f.offset..f.offset + f.length].to_vec() { return false }
+    }
+    true
+}
+
+/// Runs one seed and two empty leechers until both hold the right bytes and answers how many of them
+/// the leechers uploaded, or `None` if that takes more than `limit` rounds.
+priv fn swarm(limit: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let data = payload()
+    let m = meta(data)
+    let tracker: Vec<std.sys.SocketAddr> = []
+    let seed = node("/seed", m, .Some(data.clone()), true)?
+    defer Node.close(move seed)
+    let one = node("/one", m, .None, false)?
+    defer Node.close(move one)
+    let two = node("/two", m, .None, false)?
+    defer Node.close(move two)
+    let done = false
+    for _ in 0..limit {
+        seed.turn(mut tracker)?
+        one.turn(mut tracker)?
+        two.turn(mut tracker)?
+        if one.is_complete() && two.is_complete() {
+            done = true
+            break
+        }
+    }
+    if !done || !disk_matches("/one", m, data)? || !disk_matches("/two", m, data)? { return .None }
+    .Some(one.engine.status().uploaded + two.engine.status().uploaded)
+}
+
+test "3-peer swarm completes over a clean network and the leechers share" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(1)
+        assert (swarm(3000)? ?? 0) > 0
+    }
+}
+
+test "3-peer swarm completes under short writes, jitter, lost chunks and resets" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 6, reset_one_in: 150, drop_one_in: 150, base_delay_ns: 2000000, max_jitter_ns: 30000000 })
+        assert swarm(60000)?.is_some()
+    }
+}
+
+test "a seed with corrupt data is banned and an honest one finishes the job" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(3)
+        let data = payload()
+        let m = meta(data)
+        let tracker: Vec<std.sys.SocketAddr> = []
+        let liar = node("/liar", m, .Some([7u8 for _ in 0..TOTAL]), true)?
+        defer Node.close(move liar)
+        let leech = node("/leech", m, .None, false)?
+        defer Node.close(move leech)
+        leech.engine.add_peer(std.sys.SocketAddr.localhost(liar.engine.port()))
+        for _ in 0..500 {
+            liar.turn(mut tracker)?
+            leech.turn(mut tracker)?
+        }
+        assert leech.engine.status().downloaded > 0
+        assert leech.engine.status().have == 0 && leech.engine.status().peers == 0
+        assert leech.engine.candidates[0].banned
+
+        let honest = node("/honest", m, .Some(data.clone()), true)?
+        defer Node.close(move honest)
+        leech.engine.add_peer(std.sys.SocketAddr.localhost(honest.engine.port()))
+        for _ in 0..3000 {
+            liar.turn(mut tracker)?
+            leech.turn(mut tracker)?
+            honest.turn(mut tracker)?
+            if leech.is_complete() { break }
+        }
+        assert disk_matches("/leech", m, data)?
+    }
+}
+
+test "garbage, a wrong torrent and a silent peer are all disconnected" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(4)
+        let m = meta(payload())
+        let tracker: Vec<std.sys.SocketAddr> = []
+        let n = node("/n", m, .None, false)?
+        defer Node.close(move n)
+        let wrong = std.bytes.Bytes.new()
+        bt.wire.push_handshake(mut wrong, bt.wire.Handshake { reserved: [0u8; 8], info_hash: [0u8; 20], peer_id: [1u8; 20] })
+        let huge = std.bytes.Bytes.new()
+        bt.wire.push_handshake(mut huge, bt.wire.Handshake { reserved: [0u8; 8], info_hash: m.info_hash, peer_id: [1u8; 20] })
+        huge.push_u32_be(std.u32.MAX)
+        let hellos: Vec<Vec<u8>> = [std.bytes.of_str("GET / HTTP/1.1\r\n\r\n"), wrong.into_vec(), huge.into_vec(), []]
+        for hello in hellos {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(n.engine.port()), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            if hello.len() > 0 { std.sys.Net.send(fd, hello)? }
+            n.turn(mut tracker)?
+            for _ in 0..600 { n.turn(mut tracker)? }
+            assert n.engine.conns.is_empty()
+        }
+    }
+}

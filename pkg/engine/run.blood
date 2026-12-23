@@ -1,0 +1,127 @@
+/// Runs one torrent for real: recheck, workers, reactor loop, and a clean stop.
+namespace bt.engine
+
+pub enum RunError {
+    /// The download directory could not be read, prepared or written.
+    Disk { detail: str },
+    /// Listening or polling failed.
+    Network { detail: str },
+}
+
+/// Longest a turn sleeps, and so how often `on_status` runs when nothing happens.
+const TURN_NS: u64 = 250000000
+
+/// Pieces one recheck task covers.
+const CHECK_BATCH: u64 = 16
+
+priv fn make_layout(meta: bt.metainfo.TorrentMeta, root: str) -> bt.storage.Layout {
+    let files = [bt.storage.FileSpec { path: f.path.clone(), length: f.length } for f in meta.files]
+    bt.storage.Layout.new(root, files, meta.piece_length, meta.pieces.clone())
+}
+
+/// Which pieces are already on disk and correct, checked in parallel.
+priv fn recheck(layout: bt.storage.Layout) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < layout.piece_count() {
+        starts.push(at)
+        at += CHECK_BATCH
+    }
+    let batches = std.tasks.par_map(starts, { from => check_batch(layout, from) })
+    let have: Vec<bool> = []
+    for b in move batches {
+        match move b {
+            .Ok(flags) => { for f in flags { have.push(f) } }
+            .Err(e) => fail e,
+        }
+    }
+    have
+}
+
+priv fn check_batch(layout: bt.storage.Layout, from: u64) -> Result<Vec<bool>, std.sys.IoError> needs { std.sys.Fs } {
+    let cache = bt.storage.FileCache.new(8)
+    defer bt.storage.FileCache.close(move cache)
+    let scratch = std.bytes.Bytes.new()
+    let flags: Vec<bool> = []
+    for piece in from..std.num.min(from + CHECK_BATCH, layout.piece_count()) {
+        match (try bt.storage.check_piece(layout, mut cache, piece, mut scratch)) {
+            .Ok(ok) => flags.push(ok),
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(flags)
+}
+
+/// Announces jobs one at a time until the queues close.
+priv fn announce_worker(jobs: std.sync.Channel<AnnounceJob>, done: std.sync.Channel<Done>, waker: std.sys.Waker, http: bt.tracker_http.HttpOptions) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let next: Option<AnnounceJob> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(job) = move next else { return }
+        let result = try { Done.Announced { response: bt.tracker_http.announce(job.url, job.req, http)? } } catch {
+            bt.tracker_http.AnnounceError.Http { detail } | bt.tracker_http.AnnounceError.Tracker { detail } => Done.AnnounceFailed { detail }
+        }
+        let _ = done.send(result)
+        waker.wake()
+    }
+}
+
+/// Downloads and seeds `meta` under `root` until `on_status` answers false or `stop` becomes
+/// readable, connecting to `peers` as well as whatever the tracker offers. `on_status` gets the state and the last tracker error
+/// several times a second. Returns with everything written and synced.
+pub fn run(
+    meta: bt.metainfo.TorrentMeta,
+    root: str,
+    options: Options,
+    peers: [std.sys.SocketAddr],
+    http: bt.tracker_http.HttpOptions,
+    stop: Option<std.os.BorrowedFd>,
+    on_status: (Status, str) -> bool from { on_status },
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } fails { RunError } {
+    let layout = make_layout(meta, root)
+    let have = try {
+        let flags = recheck(layout)?
+        let cache = bt.storage.FileCache.new(8)
+        defer bt.storage.FileCache.close(move cache)
+        bt.storage.prepare(layout, mut cache)?
+        flags
+    } catch { e => fail RunError.Disk { detail: io_text(e) } }
+    let engine = Engine.open(meta, options, have) catch { e => fail RunError.Network { detail: "cannot listen on ${options.listen.text()}: ${e.kind.message()}" } }
+    defer Engine.close(move engine)
+    if stop is .Some(fd) { engine.stop_on(fd) catch { e => fail RunError.Network { detail: io_text(e) } } }
+    let waker = engine.waker() catch { e => fail RunError.Network { detail: io_text(e) } }
+    defer std.sys.Waker.release(move waker)
+    let q = Queues.new(meta.piece_count(), options)
+    defer Queues.release(move q)
+    for addr in peers { engine.add_peer(addr) }
+
+    // A fork may capture a channel but not the linear struct that owns it.
+    let jobs = q.jobs
+    let announces = q.announces
+    let done = q.done
+    let problem: Option<RunError> = .None
+    scope {
+        let a = fork { disk_worker(layout, jobs, done, waker) }
+        let b = fork { disk_worker(layout, jobs, done, waker) }
+        let c = fork { announce_worker(announces, done, waker, http) }
+        while problem.is_none() && !engine.stopping() && on_status(engine.status(), engine.tracker_note()) {
+            problem = try {
+                engine.turn(q, TURN_NS)?
+                Option<RunError>.None
+            } catch { e => Option<RunError>.Some(RunError.Network { detail: io_text(e) }) }
+            if engine.failure() is .Some(detail) { problem = .Some(RunError.Disk { detail }) }
+        }
+        q.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+    // A sync that failed while the workers were stopping is still a disk error.
+    while q.done.try_recv() is .Ok(last) {
+        if move last is .DiskFailed { detail } { problem = .Some(RunError.Disk { detail }) }
+    }
+    // Politely leave the swarm; nobody waits long for a tracker that does not answer.
+    if engine.announce_job(bt.tracker.Event.Stopped) is .Some(job) {
+        let _ = try bt.tracker_http.announce(job.url, job.req, bt.tracker_http.HttpOptions { total_timeout_ms: 3000, ..http })
+    }
+    if problem is .Some(e) { fail e }
+}
