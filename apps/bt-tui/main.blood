@@ -481,6 +481,9 @@ priv fn run_tui(cfg: LaunchConfig) -> u8 needs {
                             .Finished { id, error } => AppMsg.EngineFinished { id, error },
                         }
                         let fx = update(mut st, move msg)
+                        if !fx.push_orders.is_empty() {
+                            push_orders_to_handles(st, handles.view_linear(), fx.push_orders.view_of())
+                        }
                         rt.mark_dirty()
                         if fx.quit_now { quit_loop = true; break }
                         drained += 1

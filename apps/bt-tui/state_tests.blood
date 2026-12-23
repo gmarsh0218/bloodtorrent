@@ -169,3 +169,121 @@ test "a torrent's first orders already carry its share of the limit" {
     assert s.orders_for(1).paused
     assert s.orders_for(2).max_down == 2000 && s.orders_for(3).max_down == 4000
 }
+
+test "magnets and 0-peer torrents never get 0 (unlimited) while global limits are active" {
+    let s = AppState { global_max_down: 6000, global_max_up: 50000, alive_engines: 2 }
+    let mag = dummy_torrent(1, "Magnet")
+    mag.is_magnet = true
+    mag.state = TorrentStateKind.Fetching
+    mag.status.fetching = true
+    let dl = dummy_torrent(2, "Ubuntu")
+    s.torrents.push(mag)
+    s.torrents.push(dl)
+    s.share_limits()
+
+    // Fetching magnet participates in download allocation immediately and neither torrent gets max_up == 0.
+    assert s.orders_for(1).max_down == 3000 && s.orders_for(2).max_down == 3000
+    assert s.orders_for(1).max_up == STANDBY_RATE_LIMIT
+    assert s.orders_for(2).max_up == STANDBY_RATE_LIMIT
+
+    // When the downloading torrent connects a peer, it immediately gets its upload share without shrinking download.
+    let fx1 = update(mut s, AppMsg.EngineReported {
+        id: 2,
+        report: bt.engine.Report {
+            status: bt.engine.Status { pieces: 10, have: 1, peers: 1, bytes_left: 9000, total_length: 10000, wanted_left: 9000 },
+            name: "",
+            note: "",
+            files: [],
+        },
+    })
+    assert fx1.push_orders.contains(2)
+    assert s.orders_for(2).max_up == 50000
+    assert s.orders_for(2).max_down == 3000
+    assert s.orders_for(1).max_up == STANDBY_RATE_LIMIT
+
+    // When the magnet finishes fetching with a peer, upload immediately splits 25000 / 25000.
+    let fx2 = update(mut s, AppMsg.EngineReported {
+        id: 1,
+        report: bt.engine.Report {
+            status: bt.engine.Status { pieces: 10, have: 0, peers: 1, fetching: false, bytes_left: 10000, total_length: 10000, wanted_left: 10000 },
+            name: "Fetched",
+            note: "",
+            files: [],
+        },
+    })
+    assert fx2.push_orders.contains(1) && fx2.push_orders.contains(2)
+    assert s.orders_for(1).max_up == 25000 && s.orders_for(2).max_up == 25000
+    assert s.orders_for(1).max_down == 3000 && s.orders_for(2).max_down == 3000
+}
+
+test "toggling global upload limit on/off updates 0-peer torrents immediately" {
+    let s = AppState { alive_engines: 1 }
+    s.torrents.push(dummy_torrent(1, "Idle"))
+    s.share_limits()
+    assert s.orders_for(1).max_up == 0
+
+    let _ = update(mut s, AppMsg.OpenLimitsModal)
+    s.modal = Modal.Limits {
+        down_input: tui.TextInputState.single_line().with_text("0"),
+        up_input: tui.TextInputState.single_line().with_text("50000"),
+        active_field: 0,
+        error: "",
+    }
+    let fx1 = update(mut s, AppMsg.SubmitLimits)
+    assert fx1.push_orders.contains(1)
+    assert s.orders_for(1).max_up == STANDBY_RATE_LIMIT
+
+    s.modal = Modal.Limits {
+        down_input: tui.TextInputState.single_line().with_text("0"),
+        up_input: tui.TextInputState.single_line().with_text("0"),
+        active_field: 0,
+        error: "",
+    }
+    let fx2 = update(mut s, AppMsg.SubmitLimits)
+    assert fx2.push_orders.contains(1)
+    assert s.orders_for(1).max_up == 0
+}
+
+test "unskipping a file on a seeding torrent immediately shares download limit" {
+    let s = AppState { global_max_down: 6000, alive_engines: 2 }
+    let seed = dummy_torrent(1, "PartialSeed")
+    seed.seen_report = true
+    seed.state = TorrentStateKind.Seeding
+    seed.status = bt.engine.Status { pieces: 10, have: 5, peers: 2, bytes_left: 500, total_length: 1500, wanted_left: 0 }
+    seed.files[1].priority = FilePriority.Skip
+    let dl = dummy_torrent(2, "Downloader")
+    dl.seen_report = true
+    dl.state = TorrentStateKind.Downloading
+    dl.status = bt.engine.Status { pieces: 10, have: 1, peers: 2, bytes_left: 9000, total_length: 10000, wanted_left: 9000 }
+    s.torrents.push(seed)
+    s.torrents.push(dl)
+    s.share_limits()
+
+    assert s.orders_for(2).max_down == 6000
+    assert s.orders_for(1).max_down == 6000
+
+    s.selected = 0
+    s.focus_pane = FocusPane.Files
+    s.file_selected = 1
+    let fx = update(mut s, AppMsg.SetFilePriority { priority: FilePriority.Normal })
+    assert fx.push_orders.contains(1) && fx.push_orders.contains(2)
+    assert s.orders_for(1).max_down == 3000 && s.orders_for(2).max_down == 3000
+}
+
+test "tiny global limit smaller than active torrent count never emits 0 (unlimited)" {
+    let s = AppState { global_max_down: 2, global_max_up: 2, alive_engines: 3 }
+    let t1 = dummy_torrent(1, "High")
+    t1.priority = Priority.High
+    t1.status.peers = 1
+    let t2 = dummy_torrent(2, "Norm")
+    t2.status.peers = 1
+    let t3 = dummy_torrent(3, "Low")
+    t3.priority = Priority.Low
+    t3.status.peers = 1
+    s.torrents.push(t1)
+    s.torrents.push(t2)
+    s.torrents.push(t3)
+    s.share_limits()
+    assert s.orders_for(1).max_down > 0 && s.orders_for(2).max_down > 0 && s.orders_for(3).max_down > 0
+    assert s.orders_for(1).max_up > 0 && s.orders_for(2).max_up > 0 && s.orders_for(3).max_up > 0
+}
