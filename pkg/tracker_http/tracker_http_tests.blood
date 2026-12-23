@@ -1,0 +1,231 @@
+/// Loopback HTTP tests for `bt.tracker_http`.
+namespace bt.tracker_http
+
+priv fn test_req() -> bt.tracker.AnnounceRequest {
+    bt.tracker.AnnounceRequest {
+        info_hash: [1u8; 20],
+        peer_id: [2u8; 20],
+        port: 6881u16,
+        uploaded: 10u64,
+        downloaded: 20u64,
+        left: 30u64,
+        event: bt.tracker.Event.Started,
+        numwant: 50u64,
+        key: 0xdeadbeefu32,
+    }
+}
+
+priv fn make_http_reply(status_line: str, extra_headers: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    if extra_headers.len() > 0u64 {
+        out.push_str(extra_headers)
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn read_http_head(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(conn, mut rx, 4096u64) ?? 0u64
+        if got == 0u64 { break }
+        let view = rx.view_of()
+        let end = std.bytes.find(view, 0u64, view.len(), b"\r\n\r\n")
+        if end < view.len() { break }
+        if view.len() > 16384u64 { break }
+    }
+    rx.into_str_lossy()
+}
+
+/// Serves `replies.len()` sequential HTTP/1.1 connections on `listener` and returns the raw
+/// requests received.
+priv fn serve_loopback(listener: std.os.Fd, replies: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    for reply in replies {
+        let conn_res = try std.sys.Net.accept(listener)
+        let .Ok(conn) = conn_res else { break }
+        defer std.sys.Net.close_quiet(move conn)
+        let req_text = read_http_head(conn)
+        seen.push(req_text)
+        let _ = try std.sys.Net.send(conn, reply.view_of())
+    }
+    seen
+}
+
+test "announce succeeds against 127.0.0.1 with allow_private_ips: true and runs on PoolTasks worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let body = std.bytes.Bytes.new()
+        body.push_str("d8:completei4e10:incompletei9e8:intervali120e5:peers")
+        bt.bencode.push_string(mut body, [127u8, 0u8, 0u8, 2u8, 0x1au8, 0xe1u8])
+        body.push_str("e")
+
+        let replies: Vec<Vec<u8>> = [make_http_reply("200 OK", "", body.view_of())]
+        let base = "http://127.0.0.1:$port/announce"
+        let opts = HttpOptions { allow_private_ips: true, total_timeout_ms: 5000u64 }
+
+        let (seen, resp_res) = scope {
+            let srv = fork { serve_loopback(listener, replies) }
+            // Also verify announce itself executes on a PoolTasks worker thread.
+            let cli = fork {
+                try {
+                    Result<bt.tracker.AnnounceResponse, AnnounceError>.Ok(announce(base, test_req(), opts)?)
+                } catch {
+                    err => Result<bt.tracker.AnnounceResponse, AnnounceError>.Err(err),
+                }
+            }
+            let r = std.tasks.Task.join_ok(move cli)
+            let s = std.tasks.Task.join_ok(move srv)
+            (s, r)
+        }
+        let resp = resp_res?
+
+        assert seen.len() == 1u64
+        assert seen[0].starts_with("GET /announce?info_hash=")
+        assert seen[0].contains("&compact=1&numwant=50&key=deadbeef&event=started ")
+        assert resp.interval_s == 120u64
+        assert resp.seeders == Option.Some(4u64)
+        assert resp.leechers == Option.Some(9u64)
+        assert resp.peers.len() == 1u64
+        assert resp.peers[0].text() == "127.0.0.2:6881"
+    }
+}
+
+test "announce refuses 127.0.0.1 with default options (allow_private_ips: false)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let err_ok = match (try announce("http://127.0.0.1:$port/announce", test_req(), HttpOptions {})) {
+            .Err(AnnounceError.Http { .. }) => true,
+            _ => false,
+        }
+        assert err_ok
+    }
+}
+
+test "announce follows redirects up to 5 hops and rejects too many redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let body = std.bytes.Bytes.new()
+        body.push_str("d8:intervali300e5:peers")
+        bt.bencode.push_string(mut body, [192u8, 0u8, 2u8, 5u8, 0x1au8, 0xe1u8])
+        body.push_str("e")
+
+        let replies: Vec<Vec<u8>> = [
+            make_http_reply("302 Found", "Location: /hop1\r\n", b""),
+            make_http_reply("307 Temporary Redirect", "Location: http://127.0.0.1:$port/final\r\n", b""),
+            make_http_reply("200 OK", "", body.view_of()),
+        ]
+        let opts = HttpOptions { allow_private_ips: true, total_timeout_ms: 5000u64 }
+
+        let (seen, resp_res) = scope {
+            let srv = fork { serve_loopback(listener, replies) }
+            let r = try announce("http://127.0.0.1:$port/start", test_req(), opts)
+            let s = std.tasks.Task.join_ok(move srv)
+            (s, r)
+        }
+        let resp = resp_res?
+        assert seen.len() == 3u64
+        assert seen[0].starts_with("GET /start?info_hash=")
+        assert seen[1].starts_with("GET /hop1 ")
+        assert seen[2].starts_with("GET /final ")
+        assert resp.interval_s == 300u64
+        assert resp.peers.len() == 1u64
+        assert resp.peers[0].text() == "192.0.2.5:6881"
+
+        // 6 redirects exceeds max_redirects = 5 and fails as AnnounceError.Http.
+        let loop_replies: Vec<Vec<u8>> = [
+            make_http_reply("302 Found", "Location: /r1\r\n", b""),
+            make_http_reply("302 Found", "Location: /r2\r\n", b""),
+            make_http_reply("302 Found", "Location: /r3\r\n", b""),
+            make_http_reply("302 Found", "Location: /r4\r\n", b""),
+            make_http_reply("302 Found", "Location: /r5\r\n", b""),
+            make_http_reply("302 Found", "Location: /r6\r\n", b""),
+        ]
+        let too_many = scope {
+            let srv2 = fork { serve_loopback(listener, loop_replies) }
+            let res = match (try announce("http://127.0.0.1:$port/r0", test_req(), opts)) {
+                .Err(AnnounceError.Http { .. }) => true,
+                _ => false,
+            }
+            let _ = std.tasks.Task.join_ok(move srv2)
+            res
+        }
+        assert too_many
+    }
+}
+
+test "announce fails with Http on 404 and Tracker on failure reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let opts = HttpOptions { allow_private_ips: true, total_timeout_ms: 5000u64 }
+        let replies: Vec<Vec<u8>> = [
+            make_http_reply("404 Not Found", "", b"not found"),
+            make_http_reply("200 OK", "", b"d14:failure reason13:bad info_hashe"),
+        ]
+
+        let (is_404, refusal_detail) = scope {
+            let srv = fork { serve_loopback(listener, replies) }
+            let r1 = match (try announce("http://127.0.0.1:$port/missing", test_req(), opts)) {
+                .Err(AnnounceError.Http { detail }) => detail.contains("404"),
+                _ => false,
+            }
+            let r2 = match (try announce("http://127.0.0.1:$port/refused", test_req(), opts)) {
+                .Err(AnnounceError.Tracker { detail }) => detail,
+                _ => "",
+            }
+            let _ = std.tasks.Task.join_ok(move srv)
+            (r1, r2)
+        }
+        assert is_404
+        assert refusal_detail.contains("bad info_hash")
+    }
+}
+
+test "announce rejects non-200 status (201) and bodies over 2 MiB" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let opts = HttpOptions { allow_private_ips: true, total_timeout_ms: 5000u64 }
+        let oversized_head = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\nConnection: close\r\n\r\n")
+        let replies: Vec<Vec<u8>> = [
+            make_http_reply("201 Created", "", b"d8:intervali60ee"),
+            move oversized_head,
+        ]
+
+        let (is_201_err, is_oversize_err) = scope {
+            let srv = fork { serve_loopback(listener, replies) }
+            let r1 = match (try announce("http://127.0.0.1:$port/created", test_req(), opts)) {
+                .Err(AnnounceError.Http { detail }) => detail.contains("201"),
+                _ => false,
+            }
+            let r2 = match (try announce("http://127.0.0.1:$port/huge", test_req(), opts)) {
+                .Err(AnnounceError.Http { .. }) => true,
+                _ => false,
+            }
+            let _ = std.tasks.Task.join_ok(move srv)
+            (r1, r2)
+        }
+        assert is_201_err
+        assert is_oversize_err
+    }
+}

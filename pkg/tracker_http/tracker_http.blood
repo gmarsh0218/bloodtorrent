@@ -1,0 +1,89 @@
+/// HTTP/HTTPS tracker client adapter over `pkg/http` (`http.ClientFetch`).
+///
+/// Executes single-announce GET requests with redirect following (up to 5 hops), 2 MiB body cap,
+/// cleartext `http://` enabled, and configurable private-address policy (`allow_private_ips`)
+/// applied uniformly to the initial URL and every redirect hop.
+namespace bt.tracker_http
+
+priv const MAX_TRACKER_RESPONSE_BYTES: u64 = 2097152 // 2 MiB
+priv const MAX_TRACKER_REDIRECTS: u32 = 5u32
+
+/// Transport options for HTTP tracker announces.
+@derive(Copy, Eq, Show)
+pub struct HttpOptions {
+    pub allow_private_ips: bool = false,
+    pub total_timeout_ms: u64 = 30000,
+}
+
+/// Errors returned by [[announce]].
+@derive(Eq, Show)
+pub enum AnnounceError {
+    Http { detail: str },
+    Tracker { detail: str },
+}
+
+priv fn format_http_status_error(status: u16) -> str {
+    let reason = http.reason(status)
+    if reason.len() > 0 {
+        "HTTP $status $reason"
+    } else {
+        "HTTP $status"
+    }
+}
+
+/// Performs an HTTP/HTTPS tracker announce to `base` and parses the bencoded response.
+///
+/// Uses `http.ClientFetch` with `allow_http: true`, `allow_private_ips` from `options` (enforced
+/// on every redirect hop), a 2 MiB response body limit, and up to 5 redirects. Any non-200 status
+/// fails with [[AnnounceError.Http]]. Only depends on `shareable` `std.sys` services so callers
+/// can invoke it directly from `std.tasks.PoolTasks` worker threads.
+pub fn announce(
+    base: str,
+    req: bt.tracker.AnnounceRequest,
+    options: HttpOptions,
+) -> bt.tracker.AnnounceResponse
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { AnnounceError }
+{
+    let url = bt.tracker.announce_url(base, req)
+    let timeout = http.ClientTimeout {
+        connect_ms: options.total_timeout_ms,
+        headers_ms: options.total_timeout_ms,
+        total_ms: options.total_timeout_ms,
+        idle_ms: options.total_timeout_ms,
+    }
+    let http_req = http.ClientRequest.get(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(MAX_TRACKER_RESPONSE_BYTES)
+
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: options.allow_private_ips,
+    }
+    let redirect_cfg = http.RedirectConfig {
+        max_redirects: MAX_TRACKER_REDIRECTS,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+
+    let resp: http.ClientResponse = try {
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            http.execute_with_redirects(http_req, redirect_cfg)?
+        }
+    } catch {
+        // The full URL is long and carries our tracker key, so messages name only the base.
+        err => fail AnnounceError.Http { detail: err.describe().replace(url, base) },
+    }
+
+    if resp.status != 200u16 {
+        fail AnnounceError.Http { detail: format_http_status_error(resp.status) }
+    }
+
+    try {
+        bt.tracker.parse_response(resp.bytes())?
+    } catch {
+        bt.tracker.Error.Refused { reason } => fail AnnounceError.Tracker { detail: "tracker refused: $reason" },
+        bt.tracker.Error.InvalidBencode { err } => fail AnnounceError.Tracker { detail: std.text.show(err) },
+        bt.tracker.Error.InvalidResponse { detail } => fail AnnounceError.Tracker { detail },
+    }
+}

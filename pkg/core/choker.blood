@@ -1,0 +1,84 @@
+/// Who may download from us: the best reciprocating peers, plus one rotating optimistic slot.
+namespace bt.core
+
+priv fn choke(mut t: Torrent, i: u64, mut out: Vec<Action>) {
+    if t.peers[i].am_choking { return }
+    let peer = t.peers[i].id
+    t.peers[i].am_choking = true
+    if t.optimistic == peer { t.optimistic = NO_PEER }
+    out.push(Action.DropUploads { peer })
+    out.push(Action.SendChoke { peer })
+}
+
+priv fn unchoke(mut t: Torrent, i: u64, mut out: Vec<Action>) {
+    if !t.peers[i].am_choking { return }
+    t.peers[i].am_choking = false
+    out.push(Action.SendUnchoke { peer: t.peers[i].id })
+}
+
+/// Hands unused slots to waiting peers at once instead of at the next rechoke.
+priv fn fill_slots(mut t: Torrent, mut out: Vec<Action>) {
+    let used: u64 = 0
+    for p in t.peers { if !p.am_choking { used += 1 } }
+    for i in 0..t.peers.len() {
+        if used >= t.slots { return }
+        if t.peers[i].interested && t.peers[i].am_choking {
+            unchoke(mut t, i, mut out)
+            used += 1
+        }
+    }
+}
+
+/// Re-ranks the interested peers by what they gave us, or while seeding by what they took. Rates
+/// halve every ten seconds, so they cover roughly the last twenty.
+priv fn rechoke(mut t: Torrent, now_ns: u64, mut out: Vec<Action>) {
+    let seeding = t.is_complete()
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..t.peers.len() {
+        t.peers[i].down_rate = (t.peers[i].down_rate + t.peers[i].down_bytes) / 2
+        t.peers[i].up_rate = (t.peers[i].up_rate + t.peers[i].up_bytes) / 2
+        t.peers[i].down_bytes = 0
+        t.peers[i].up_bytes = 0
+        if t.peers[i].interested && (seeding || !t.peers[i].snubbed) {
+            ranked.push((if seeding { t.peers[i].up_rate } else { t.peers[i].down_rate }, i))
+        }
+    }
+    ranked.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) }
+    }
+    if now_ns >= t.next_optimistic_ns {
+        t.next_optimistic_ns = now_ns + OPTIMISTIC_INTERVAL
+        t.optimistic = NO_PEER
+    }
+    let optimistic = find_peer(t, t.optimistic)
+    let keep: Vec<bool> = [false for _ in 0..t.peers.len()]
+    if optimistic is .Some(i) { keep[i] = true }
+    let regular: u64 = 0
+    for r in ranked {
+        if regular + 1 >= t.slots { break }
+        if !keep[r.1] {
+            keep[r.1] = true
+            regular += 1
+        }
+    }
+    if optimistic.is_none() {
+        if choose_optimistic(mut t, keep, now_ns) is .Some(i) {
+            keep[i] = true
+            t.optimistic = t.peers[i].id
+        }
+    }
+    for i in 0..keep.len() { if !keep[i] { choke(mut t, i, mut out) } }
+    for i in 0..keep.len() { if keep[i] { unchoke(mut t, i, mut out) } }
+    fill_slots(mut t, mut out)
+}
+
+/// A random interested peer without a slot; new ones get three tickets, since they have had no
+/// chance to give anything back.
+priv fn choose_optimistic(mut t: Torrent, taken: [bool], now_ns: u64) -> Option<u64> {
+    let tickets: Vec<u64> = []
+    for i in 0..t.peers.len() {
+        if taken[i] || !t.peers[i].interested { continue }
+        for _ in 0..if now_ns - t.peers[i].joined_ns < NEW_PEER_NS { 3u64 } else { 1u64 } { tickets.push(i) }
+    }
+    if tickets.is_empty() { .None } else { .Some(tickets[t.rng.below(tickets.len())]) }
+}

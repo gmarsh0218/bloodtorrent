@@ -1,0 +1,100 @@
+/// `bt`: downloads and seeds one torrent from the command line.
+namespace bt
+
+const SECOND: u64 = 1000000000
+
+/// Downloads a torrent, then seeds it until interrupted.
+@derive(cli.Command)
+@cli.Command(name: "bt")
+priv struct Args {
+    @cli.Command(short: "o", default: ".", help: "Directory to download into")
+    out: str,
+    @cli.Command(short: "p", default: "6881", help: "TCP port to listen on (0 picks a free one)")
+    port: u64,
+    @cli.Command(default: "8", help: "How many peers may download from us at once")
+    slots: u64,
+    @cli.Command(help: "Also connect to this ip:port (repeatable)")
+    peer: Vec<str>,
+    @cli.Command(help: "Exit once the download is complete instead of seeding")
+    no_seed: bool,
+    @cli.Command(help: "Let trackers be on private and loopback addresses")
+    allow_private_trackers: bool,
+    @cli.Command(positional: true, help: "The .torrent file")
+    torrent: str,
+}
+
+pub fn main() -> u8 {
+    // `std.sys.Host` without the terminal and Unix sockets, which this program has no use for.
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
+        match start(args) {
+            .None => 0,
+            .Some(problem) => {
+                std.sys.Stdio.eprintln("bt: $problem")
+                1
+            }
+        }
+    }
+}
+
+/// Runs to the end and answers what went wrong, if anything.
+priv fn start(args: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    if args.port > 65535 { return .Some("--port must be at most 65535") }
+    if args.slots == 0 { return .Some("--slots must be at least 1") }
+    let peers: Vec<std.sys.SocketAddr> = []
+    for p in args.peer {
+        match (try std.sys.SocketAddr.parse(p)) {
+            .Ok(addr) => peers.push(addr),
+            .Err(_) => { return .Some("--peer $p is not an ip:port address") }
+        }
+    }
+    let raw = std.sys.Fs.read(args.torrent) catch { e => return .Some("${args.torrent}: ${e.kind.message()}") }
+    let meta = bt.metainfo.parse(raw) catch { e => return .Some("${args.torrent} is not a usable torrent: ${std.text.show(e)}") }
+    // Before any worker starts, so they inherit the blocked signals.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => return .Some("cannot watch for signals: ${e.kind.message()}") }
+    defer { let _ = std.sys.Signals.close(move signals) ?? () }
+
+    std.sys.Stdio.eprintln("${meta.name}: ${mib(meta.total_length)} MiB in ${meta.files.len()} file(s), checking what is already here")
+    let options = bt.engine.Options { listen: std.sys.SocketAddr.unspecified(args.port.to_u16()), upload_slots: args.slots }
+    let http = bt.tracker_http.HttpOptions { allow_private_ips: args.allow_private_trackers }
+    let printed_ns: u64 = 0
+    let last: Option<bt.engine.Status> = .None
+    let result = try bt.engine.run(meta, args.out, options, peers, http, std.sys.Signals.poll_fd(signals), { now, note =>
+        let t = std.sys.Clock.now()
+        let finished = now.bytes_left == 0
+        if last.is_none() || t - printed_ns >= SECOND || (finished && args.no_seed) {
+            std.sys.Stdio.eprintln(status_line(last ?? now, now, t - printed_ns, note))
+            last = .Some(now)
+            printed_ns = t
+        }
+        !(finished && args.no_seed)
+    })
+    match result {
+        .Ok(_) => .None,
+        .Err(.Disk { detail }) => .Some("disk error: $detail"),
+        .Err(.Network { detail }) => .Some("network error: $detail"),
+    }
+}
+
+priv fn mib(bytes: u64) -> u64 { bytes / 1048576 }
+
+/// One progress line; rates cover the `elapsed_ns` since `before`.
+priv fn status_line(before: bt.engine.Status, now: bt.engine.Status, elapsed_ns: u64, note: str) -> str {
+    let ms = std.num.max(elapsed_ns / 1000000, 1)
+    let down = (now.downloaded - before.downloaded) * 1000 / ms / 1024
+    let up = (now.uploaded - before.uploaded) * 1000 / ms / 1024
+    let state = if now.bytes_left == 0 { "seeding" } else { "${now.have * 100 / now.pieces}%" }
+    let tail = if note.is_empty() { "" } else { "  tracker: $note" }
+    "$state  ${now.have}/${now.pieces} pieces  ${now.peers} peers  down $down KiB/s  up $up KiB/s$tail"
+}
+
+test "the status line shows progress, rates and tracker trouble" {
+    let a = bt.engine.Status { pieces: 8, have: 1, peers: 2, downloaded: 0, uploaded: 0, bytes_left: 7 }
+    let b = bt.engine.Status { have: 2, downloaded: 4194304, uploaded: 1048576, ..a }
+    assert status_line(a, b, 2 * SECOND, "") == "25%  2/8 pieces  2 peers  down 2048 KiB/s  up 512 KiB/s"
+    assert status_line(b, bt.engine.Status { bytes_left: 0, ..b }, 0, "timed out").ends_with("seeding  2/8 pieces  2 peers  down 0 KiB/s  up 0 KiB/s  tracker: timed out")
+}

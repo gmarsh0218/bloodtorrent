@@ -1,0 +1,49 @@
+/// Non-blocking socket calls on descriptors the engine keeps as raw numbers.
+///
+/// `std.os.Fd` is linear, so it cannot sit in a table whose rows are edited in place. Each helper
+/// wraps the number for one call; [[bt.engine.fd_close]] is the only one that gives it up.
+namespace bt.engine
+
+@derive(Copy, Eq, Show)
+enum Moved { Blocked, Closed, Moved { bytes: u64 } }
+
+priv fn moved(r: Result<u64, std.sys.IoError>) -> Moved {
+    match r {
+        .Ok(bytes) => if bytes == 0 { Moved.Closed } else { Moved.Moved { bytes } },
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { Moved.Blocked } else { Moved.Closed },
+    }
+}
+
+priv fn fd_recv(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Moved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    moved(try std.sys.Net.recv_upto(fd, mut into, max))
+}
+
+priv fn fd_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    moved(try std.sys.Net.send_from(fd, tx, from))
+}
+
+/// The next waiting connection. Any error means none for now: the poller reports the listener again
+/// if one is still waiting.
+priv fn fd_accept(raw: i32) -> Option<i32> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    match (try std.sys.Net.accept_nonblocking(fd)) {
+        .Ok(peer) => .Some(std.os.into_raw(move peer)),
+        .Err(_) => .None,
+    }
+}
+
+/// Whether a connection started earlier has succeeded.
+priv fn fd_connected(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Net.connect_finish(fd)).is_ok()
+}
+
+priv fn fd_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(raw))
+}

@@ -1,0 +1,103 @@
+/// Tests for `bt.wire`: exact encodings, malformed frames, chunked framing and random input.
+namespace bt.wire
+
+priv fn hs() -> Handshake {
+    Handshake { reserved: [0u8; 8], info_hash: [7u8; 20], peer_id: [9u8; 20] }
+}
+
+test "handshake round-trips, waits for all 68 bytes and rejects another protocol early" {
+    let out = std.bytes.Bytes.new()
+    push_handshake(mut out, hs())
+    assert out.len() == HANDSHAKE_LEN
+    for n in 0..HANDSHAKE_LEN { assert decode_handshake(out.view_of()[..n])?.is_none() }
+    assert decode_handshake(out)? == Option.Some(hs())
+    assert (try decode_handshake("GET / HTTP/1.1")).is_err()
+    assert (try decode_handshake("\x13BitTorrenT")).is_err()
+}
+
+test "wrong body lengths and oversized frames fail before the body arrives" {
+    for id in [0u8, 1, 2, 3, 4, 6, 7, 8] {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(3)
+        out.push_bytes([id, 0u8, 0u8])
+        assert (try decode(out, 100)) == Result.Err(Error.Malformed { id })
+    }
+    assert (try decode([0u8, 0, 1, 0], 255)) == Result.Err(Error.FrameTooLarge { len: 256 })
+    assert (try decode([255u8, 255, 255, 255], MAX_BLOCK_LEN)).is_err()
+    assert decode([0u8, 0, 0, 2, 20, 0], 100)? == Decoded.Frame { msg: Msg.Unknown { id: 20 }, consumed: 6 }
+}
+
+priv fn push_random(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let req = BlockReq { piece: t.draw<u32>(), begin: t.draw<u32>(), len: t.draw<u32>() }
+    let data: Vec<u8> = []
+    for _ in 0..1 + t.pick(20) { data.push(t.draw<u8>()) }
+    match t.pick(10) {
+        0 => push_keep_alive(mut out),
+        1 => push_choke(mut out),
+        2 => push_unchoke(mut out),
+        3 => push_interested(mut out),
+        4 => push_not_interested(mut out),
+        5 => push_have(mut out, req.piece),
+        6 => push_bitfield(mut out, data),
+        7 => push_request(mut out, req),
+        8 => push_cancel(mut out, req),
+        _ => push_piece(mut out, req.piece, req.begin, data),
+    }
+}
+
+/// Re-encodes a decoded message, so equal bytes prove every field survived.
+priv fn push_msg(mut out: std.bytes.Bytes, frame: [u8], msg: Msg) {
+    match msg {
+        .KeepAlive => push_keep_alive(mut out),
+        .Choke => push_choke(mut out),
+        .Unchoke => push_unchoke(mut out),
+        .Interested => push_interested(mut out),
+        .NotInterested => push_not_interested(mut out),
+        .Have { piece } => push_have(mut out, piece),
+        .Bitfield { bits } => push_bitfield(mut out, frame[bits.start..bits.end]),
+        .Request { req } => push_request(mut out, req),
+        .Piece { piece, begin, data } => push_piece(mut out, piece, begin, frame[data.start..data.end]),
+        .Cancel { req } => push_cancel(mut out, req),
+        .Unknown { .. } => {}
+    }
+}
+
+test "a message stream decodes the same however it is chunked" {
+    verify.property(seed: 3, trials: 200) { mut t =>
+        let sent = std.bytes.Bytes.new()
+        for _ in 0..t.pick(8) { push_random(mut t, mut sent) }
+        let rx = std.bytes.Bytes.new()
+        let back = std.bytes.Bytes.new()
+        let fed: u64 = 0
+        let ok = true
+        while fed < sent.len() {
+            let n = std.num.min(1 + t.pick(30), sent.len() - fed)
+            rx.push_bytes(sent.view_of()[fed..fed + n])
+            fed += n
+            loop {
+                match (try decode(rx, 1000)) {
+                    .Ok(Decoded.Frame { msg, consumed }) => {
+                        push_msg(mut back, rx, msg)
+                        rx.consume(consumed)
+                    }
+                    .Ok(Decoded.NeedMore) => { break }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+        }
+        ok && rx.len() == 0 && back.view_of() == sent.view_of()
+    }
+}
+
+test "random bytes never trap" {
+    verify.property(seed: 4, trials: 1000) { mut t =>
+        let rx: Vec<u8> = [0u8, 0u8, 0u8, t.pick(20).to_u8(), t.pick(11).to_u8()]
+        for _ in 0..t.pick(24) { rx.push(t.draw<u8>()) }
+        let _ = try decode(rx, 1000)
+        let _ = try decode_handshake(rx)
+        true
+    }
+}

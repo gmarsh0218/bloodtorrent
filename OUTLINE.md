@@ -11,33 +11,33 @@ Tick an item only when it works and its tests pass. Phase details and exit gates
 ### Phase 0: Bootstrap
 - [x] Blood `v0.0.19` and Clang installed in the `bloodtorrent` WSL2 distro
 - [x] Throwaway project passes check, lint, test, build and run
-- [ ] `workspace.blood` and skeleton packages with strict `caps`
-- [ ] CI runs check, lint and test
-- [ ] **Gate:** empty workspace passes `blood check && blood lint && blood test`
+- [x] `workspace.blood` and skeleton packages with strict `caps` (`bt-tui` and `tls_ffi` wait for their own phases)
+- [ ] CI runs check, lint and test (workflow written; not run on GitHub yet)
+- [x] **Gate:** empty workspace passes `blood check && blood lint && blood test`
 
 ### Design fixes (before Phase 1)
-- [ ] Add missing caps: `.Process` for `tracker`, `.Stdio` for `storage`, both for `engine`
-- [ ] Keep `core`, `dht` and `utp` pure: pass in map keys, node IDs and time
-- [ ] Split `tracker` into a pure UDP state machine and an HTTP adapter
-- [ ] Set the HTTP client policy: allow plain HTTP; private addresses only by opt-in
-- [ ] Define the crash-safe order: write piece, sync, then commit resume data
-- [ ] Define what happens when magnet metadata reveals a private torrent
-- [ ] Add a basic choker to Phase 1, since its gate requires seeding
-- [ ] Have `core.step` write actions to a reusable buffer
+- [x] Add missing caps: `.Process` for `tracker`, `.Stdio` for `storage`, both for `engine`
+- [x] Keep `core`, `dht` and `utp` pure: pass in map keys, node IDs and time
+- [x] Split `tracker` into a pure UDP state machine and an HTTP adapter (split done; the UDP state machine itself is Phase 2)
+- [x] Set the HTTP client policy: allow plain HTTP; private addresses only by opt-in
+- [x] Define the crash-safe order: write piece, sync, then commit resume data (design only; code is Phase 2)
+- [x] Define what happens when magnet metadata reveals a private torrent (design only; code is Phase 2)
+- [x] Add a basic choker to Phase 1, since its gate requires seeding
+- [x] Have `core.step` write actions to a reusable buffer
 - [ ] Use `bsqlite`'s `*_with_key` constructors for peer-supplied data
-- [ ] Prove one reactor, one worker and one channel run under simulation
+- [x] Prove one reactor, one worker and one channel run under simulation (they can't; the fallback in §4, Tier 3 is adopted and tested)
 
 ### Phase 1: Core v1 MVP
-- [ ] Bencode
-- [ ] `.torrent` parsing, infohash and path sanitizing
-- [ ] Peer Wire protocol
-- [ ] Piece picker and endgame
-- [ ] Multi-file disk I/O and SHA-1 verification
-- [ ] HTTP tracker
-- [ ] Network reactor
-- [ ] Minimal CLI (`apps/bt`)
-- [ ] **Gate:** 3-peer simulated swarm test passes
-- [ ] **Gate:** download and seed a real Linux ISO with `libtorrent` or `transmission`
+- [x] Bencode
+- [x] `.torrent` parsing, infohash and path sanitizing
+- [x] Peer Wire protocol
+- [x] Piece picker and endgame
+- [x] Multi-file disk I/O and SHA-1 verification
+- [x] HTTP tracker
+- [x] Network reactor
+- [x] Minimal CLI (`apps/bt`)
+- [x] **Gate:** 3-peer simulated swarm test passes
+- [x] **Gate:** download and seed a real Linux ISO with `libtorrent` or `transmission`
 
 ### Phase 2: Modern Swarms
 - [ ] UDP trackers
@@ -97,7 +97,7 @@ Blood's type and effect system (`needs`, `fails`, `provide`, package-level `caps
 1. **Pure Sans-I/O Protocol Core (`caps: []`)** — Every codec, parser, and protocol state machine (Bencode, Metainfo, Peer Wire, Piece Picker, Choker, DHT, uTP) takes bytes/events in and returns typed actions out. Zero sockets, zero disk, zero clocks, zero randomness, enforced at compile time by `caps: []`. Time, node IDs, hash keys, seeds and secrets are always passed in by `pkg/engine`.
 2. **Single-Threaded (or Sharded) Network Reactor** — Drives hundreds of non-blocking TCP sockets and shared UDP sockets via `std.sys.Net` + `std.sys.Poll` + `std.sys.TimerHeap` (`Poll.wait_timers`), with an optional Linux `std.sys.Uring` (`io_uring`) fast path and `pkg/ratelimit` byte pacing.
 3. **Offloaded Disk & Hashing Worker Pool** — Runs positional file I/O (`std.sys.Fs.read_at`/`write_at`), read-only `mmap_ro_fd` seeding, SHA-1/SHA-256 piece verification, and `bsqlite` fast-resume persistence on `std.tasks.PoolTasks`, communicating with the reactor over bounded `std.sync.Channel` queues.
-4. **Deterministic Simulation & Formal Verification First** — Because the runtime depends only on Blood services (`Net`, `Poll`, `Fs`, `Clock`, `Random`, `Tasks`), the goal is for the *entire* engine to run unmodified under `std.sim.SimNet` + `SimPoll` + `SimFs` + `SimClock` + `Tasks.Deterministic` for reproducible swarm fault injection, alongside `pkg/verify` property tests and finite-state model checks. This is unproven until the Phase 0 simulation spike passes (see §4, Tier 3).
+4. **Deterministic Simulation & Formal Verification First** — Because the runtime depends only on Blood services (`Net`, `Poll`, `Fs`, `Clock`, `Random`, `Tasks`), the goal is for the *entire* engine to run unmodified under `std.sim.SimNet` + `SimPoll` + `SimFs` + `SimClock` + `Tasks.Deterministic` for reproducible swarm fault injection, alongside `pkg/verify` property tests and finite-state model checks. The Phase 0 spike showed one exception: disk and tracker workers can't be simulated as forks, so simulation runs their queued jobs on the reactor (see §4, Tier 3).
 
 ```mermaid
 flowchart LR
@@ -514,7 +514,9 @@ impl verify.Model<PickerState, PickerAction> for PickerModel {
 
 The spike is one reactor, one worker and one bounded channel: submit a job, wake the poller on completion, and assert that it finishes before a longer timer fires. If it fails, put job execution behind a small service: pooled workers in production, and in simulation an explicit step that runs queued jobs before each poll wait.
 
-Once it passes, wire the **same `pkg/engine` reactor code** against Blood's in-memory deterministic layers:
+**Result:** it failed under simulation. Native `Tasks.Deterministic` hangs on the worker loop, and the VM refuses `Poller.waker` as a host effect. The fallback is adopted: simulation runs queued jobs on the reactor before each poll wait, and production uses pooled workers. `pkg/engine/spike_tests.blood` covers both.
+
+With that fallback, wire the **same `pkg/engine` reactor code** against Blood's in-memory deterministic layers:
 
 ```blood
 test "3-peer swarm completes download under packet loss and resets" (seed: u64) {

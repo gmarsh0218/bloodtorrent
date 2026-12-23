@@ -1,0 +1,98 @@
+/// Work the reactor hands off because it blocks: hashing, disk I/O and tracker requests.
+///
+/// Production runs [[bt.engine.disk_worker]] and [[bt.engine.announce_worker]] on pooled threads.
+/// Simulation cannot fork (see `spike_tests.blood`), so it calls [[bt.engine.run_disk_jobs]] between
+/// turns instead. Both take the same jobs from the same queues.
+namespace bt.engine
+
+pub enum Job {
+    /// Hash a whole piece and, only if it matches, write it.
+    Commit { piece: u64, data: Vec<u8> },
+    Read { peer: u64, req: bt.wire.BlockReq },
+}
+
+pub struct AnnounceJob { pub url: str, pub req: bt.tracker.AnnounceRequest }
+
+pub enum Done {
+    Committed { piece: u64, ok: bool },
+    Read { peer: u64, req: bt.wire.BlockReq, data: Vec<u8> },
+    /// The disk refused an operation; the torrent cannot go on.
+    DiskFailed { detail: str },
+    Announced { response: bt.tracker.AnnounceResponse },
+    AnnounceFailed { detail: str },
+}
+
+/// The channels between the reactor and its workers. The engine bounds how much it has outstanding
+/// below their capacity, so neither side ever blocks on a send.
+pub linear struct Queues {
+    pub jobs: std.sync.Channel<Job>,
+    pub announces: std.sync.Channel<AnnounceJob>,
+    pub done: std.sync.Channel<Done>,
+}
+
+/// Block reads outstanding at once, over all peers.
+const MAX_READS: u64 = 256
+
+/// Files each worker keeps open.
+const OPEN_FILES: u64 = 64
+
+/// Queues for a torrent of `pieces` pieces.
+pub fn Queues.new(pieces: u64, options: Options) -> Queues {
+    let commits = std.num.min(pieces, options.max_buffered / bt.wire.BLOCK_LEN + 1)
+    Queues {
+        jobs: std.sync.Channel.new(commits + MAX_READS),
+        announces: std.sync.Channel.new(1),
+        done: std.sync.Channel.new(commits + MAX_READS + 1),
+    }
+}
+
+/// Tells the workers to finish what is queued and stop.
+pub fn Queues.close(q: Queues) {
+    std.sync.Channel.close(q.jobs)
+    std.sync.Channel.close(q.announces)
+}
+
+pub fn Queues.release(move q: Queues) {
+    let Queues { jobs, announces, done } = move q
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move announces)
+    std.sync.Channel.release(move done)
+}
+
+/// Runs every queued disk job on this thread.
+pub fn run_disk_jobs(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, q: Queues) needs { std.sys.Fs } {
+    while q.jobs.try_recv() is .Ok(job) {
+        let _ = q.done.send(run_job(layout, mut cache, move job))
+    }
+}
+
+/// Runs disk jobs until the queues close, waking the reactor after each, then syncs what it wrote.
+pub fn disk_worker(layout: bt.storage.Layout, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) needs { std.sys.Fs } {
+    let cache = bt.storage.FileCache.new(OPEN_FILES)
+    loop {
+        let next: Option<Job> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(job) = move next else { break }
+        let _ = done.send(run_job(layout, mut cache, move job))
+        waker.wake()
+    }
+    try { bt.storage.sync_written(mut cache)? } catch { e => { let _ = done.send(Done.DiskFailed { detail: io_text(e) }) } }
+    cache.close()
+}
+
+priv fn run_job(layout: bt.storage.Layout, mut cache: bt.storage.FileCache, move job: Job) -> Done needs { std.sys.Fs } {
+    try {
+        match move job {
+            .Commit { piece, data } => {
+                let ok = bt.storage.write_piece(layout, mut cache, piece, data)?
+                Done.Committed { piece, ok }
+            }
+            .Read { peer, req } => {
+                let out = std.bytes.Bytes.with_capacity(req.len.to_u64())
+                bt.storage.read_block(layout, mut cache, req.piece.to_u64(), req.begin.to_u64(), req.len.to_u64(), mut out)?
+                Done.Read { peer, req, data: out.into_vec() }
+            }
+        }
+    } catch { e => Done.DiskFailed { detail: io_text(e) } }
+}
+
+priv fn io_text(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }

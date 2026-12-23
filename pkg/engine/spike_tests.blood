@@ -1,0 +1,74 @@
+/// Phase 0 simulation spike: one reactor, one worker and one bounded channel.
+///
+/// A forked worker cannot run under simulation in Blood v0.0.19: native `Tasks.Deterministic` runs
+/// the fork inline, so its blocking `recv` hangs, and the BIR VM refuses `Poller.waker` as a host
+/// effect. So simulation drains the queue on the reactor before each poll wait, and only production
+/// uses pooled workers. Both paths share the same job and result channels.
+namespace bt.engine
+
+const SPIKE_WAKE: std.sys.Token = std.sys.Token { raw: 7 }
+
+priv fn spike_drain(jobs: std.sync.Channel<u64>, done: std.sync.Channel<u64>) {
+    while jobs.try_recv() is .Ok(job) {
+        done.send(job * 2)
+    }
+}
+
+priv fn spike_worker(jobs: std.sync.Channel<u64>, done: std.sync.Channel<u64>, waker: std.sys.Waker) {
+    loop {
+        let next: Option<u64> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(job) = next else { break }
+        done.send(job * 2)
+        waker.wake()
+    }
+}
+
+/// Polls until the job's result arrives, or answers 0 if the one-second timer fires first.
+priv fn spike_reactor(mut poller: std.sys.Poller, jobs: std.sync.Channel<u64>, done: std.sync.Channel<u64>, inline_jobs: bool) -> u64 needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let timers = std.sys.TimerHeap.new()
+    timers.set(0, .Some(std.sys.Clock.now() + 1000000000))
+    let events: Vec<std.sys.PollEvent> = []
+    jobs.send(21)
+    loop {
+        if inline_jobs { spike_drain(jobs, done) }
+        if done.try_recv() is .Ok(v) { return v }
+        let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut events, .None)?
+        for ev in events {
+            if ev.token.timer_slot() is .Some(_) { return 0 }
+        }
+    }
+}
+
+test "spike: a queued job finishes before a longer timer under simulation" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let jobs: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move jobs)
+        let done: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move done)
+        let poller = std.sys.Poll.open()?
+        assert spike_reactor(mut poller, jobs, done, true)? == 42
+        assert std.sys.Clock.now() < 1000000000
+        std.sys.Poll.close(mut poller)?
+    }
+}
+
+test "spike: a pooled worker wakes a real poller before a longer timer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let jobs: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move jobs)
+        let done: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move done)
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(SPIKE_WAKE)?
+        defer std.sys.Waker.release(move waker)
+        let result: u64 = 0
+        scope {
+            let w = fork { spike_worker(jobs, done, waker) }
+            result = spike_reactor(mut poller, jobs, done, false) ?? 0
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move w)
+        }
+        std.sys.Poll.close(mut poller)?
+        assert result == 42
+    }
+}
