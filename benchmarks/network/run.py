@@ -45,9 +45,11 @@ def fixture(payload, path):
 
 
 class Peer:
-    def __init__(self, index, count, sources, data, digest):
+    def __init__(self, index, count, sources, data, digest, leaves_after=None):
         self.index, self.count, self.sources = index, count, sources
         self.data, self.digest = data, digest
+        # Blocks to send before going away for good.
+        self.leaves_after = leaves_after
         self.accepted = self.first = self.last = None
         self.sent = []
         self.errors = []
@@ -60,7 +62,13 @@ class Peer:
     def owns(self, piece):
         return (self.index - piece) % self.count < self.sources
 
+    def gone(self):
+        return self.leaves_after is not None and len(self.sent) >= self.leaves_after
+
     async def serve(self, reader, writer):
+        if self.gone():
+            writer.close()
+            return
         if self.accepted is None:
             self.accepted = time.monotonic()
         try:
@@ -88,6 +96,8 @@ class Peer:
                 await writer.drain()
                 self.last = time.monotonic()
                 self.sent.append((self.last, piece, offset, length))
+                if self.gone():
+                    break
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         except Exception as exc:
@@ -97,13 +107,14 @@ class Peer:
 
 
 BLOOD = {"bloodtorrent"}
+UTP = False
 
 
 def command(name, torrent, dest, endpoints):
     if name in BLOOD:
         peers = [arg for endpoint in endpoints for arg in ("--peer", endpoint)]
-        # The peers here speak only TCP, and nothing may outlive a trial or leave this machine.
-        alone = ["--no-utp", "--no-dht", "--no-lan", "--no-map", "--no-resume"]
+        # Nothing may outlive a trial or leave this machine. The peers here speak only TCP.
+        alone = [*([] if UTP else ["--no-utp"]), "--no-dht", "--no-lan", "--no-map", "--no-resume"]
         return [*CLIENTS[name], *alone, "--no-seed", "-p", "0", "-o", dest, *peers, torrent]
     return [*CLIENTS[name], torrent, dest, *endpoints]
 
@@ -140,8 +151,10 @@ def milestones(peers, size, start):
     return max(accepted) - start, first, p90, repeat / MIB
 
 
-async def trial(name, count, sources, dead, payload, torrent, digest, timeout):
-    peers = [Peer(i, count, sources, payload, digest) for i in range(count)]
+async def trial(name, count, sources, dead, depart, payload, torrent, digest, timeout):
+    # Every fourth peer leaves halfway through its share, so its neighbours must have those pieces too.
+    half = max(1, len(payload) // 16384 // count // 2)
+    peers = [Peer(i, count, sources, payload, digest, half if depart and i % 4 == 0 else None) for i in range(count)]
     async with AsyncExitStack() as stack:
         endpoints = []
         for peer in peers:
@@ -219,7 +232,7 @@ async def main(args):
                         before = counters()
                     row = {"profile": args.profile, "round": i, "client": name, "peers": n, "ok": 0}
                     try:
-                        result, times = await trial(name, n, min(args.sources, n), args.dead, payload, torrent,
+                        result, times = await trial(name, n, min(args.sources, n), args.dead, args.depart, payload, torrent,
                                                     digest, args.timeout)
                     except (RuntimeError, asyncio.TimeoutError) as exc:
                         if not args.trials:
@@ -251,6 +264,8 @@ if __name__ == "__main__":
     parser.add_argument("--clients", nargs="+", default=list(CLIENTS))
     parser.add_argument("--sources", type=int, default=1, help="peers holding each piece")
     parser.add_argument("--dead", type=int, default=0, help="unreachable addresses listed first (swarm.sh only)")
+    parser.add_argument("--depart", action="store_true", help="every fourth peer leaves halfway through (needs --sources 2)")
+    parser.add_argument("--utp", action="store_true", help="leave uTP on in Bloodtorrent, though no peer answers it")
     parser.add_argument("--trials", type=Path, help="append every trial to this CSV")
     parser.add_argument("--profile", default="loopback", help="label for --trials")
     parser.add_argument("--peers", type=int, nargs="+", default=[1, 4, 16])
@@ -258,6 +273,9 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
+    UTP = args.utp
+    if args.depart and args.sources < 2:
+        parser.error("--depart needs --sources 2 or more")
     for build in args.build:
         name, _, path = build.partition("=")
         CLIENTS[name] = [Path(path).resolve()]

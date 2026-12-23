@@ -206,25 +206,27 @@ priv fn dialing(e: Engine) -> u64 {
 }
 
 test "every slot is dialed without waiting for the next tick, within the limits" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
-        std.sim.Env.seed(5)
-        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20000000, ..std.sim.NetFaults.none() })
-        let tracker: Vec<std.sys.SocketAddr> = []
-        let n = node("/n", meta(payload()), .None, false, false, Encryption.Accept)?
-        defer Node.close(move n)
-        let fds = listeners(100)?
-        defer close_all(fds)
-        for fd in fds {
-            n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fd)?), Source.User)
-            // The same address twice is one candidate.
-            n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fd)?), Source.User)
-        }
-        assert n.engine.candidates.len() == 100
-        let start = std.sys.Clock.now()
-        while n.engine.conns.len() < 80 || dialing(n.engine) > 0 {
-            n.turn(mut tracker)?
-            assert dialing(n.engine) <= MAX_DIALING && n.engine.conns.len() <= 80
-            assert std.sys.Clock.now() - start < SECOND
+    for utp in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.seed(5)
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20000000, ..std.sim.NetFaults.none() })
+            let tracker: Vec<std.sys.SocketAddr> = []
+            let n = node("/n", meta(payload()), .None, false, utp, Encryption.Accept)?
+            defer Node.close(move n)
+            let fds = listeners(100)?
+            defer close_all(fds)
+            for fd in fds {
+                n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fd)?), Source.User)
+                // The same address twice is one candidate.
+                n.engine.add_peer(std.sys.SocketAddr.localhost(port_of(fd)?), Source.User)
+            }
+            assert n.engine.candidates.len() == 100
+            let start = std.sys.Clock.now()
+            while n.engine.conns.len() < 80 || dialing(n.engine) > 0 {
+                n.turn(mut tracker)?
+                assert dialing(n.engine) <= MAX_DIALING && n.engine.conns.len() <= 80
+                assert std.sys.Clock.now() - start < SECOND
+            }
         }
     }
 }

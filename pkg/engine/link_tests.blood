@@ -37,10 +37,53 @@ test "every pair of encryption settings that can talk does, over TCP and uTP" {
     }
 }
 
-test "a peer without uTP is reached over TCP after a short wait" {
+test "a peer without uTP is reached over TCP without a wait" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
         std.sim.Env.seed(22)
-        assert transfer_between(with(false, Encryption.Accept), with(true, Encryption.Accept), Orders {}, 3000)?.is_some()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20000000, ..std.sim.NetFaults.none() })
+        let m = bare_torrent(false)?
+        let seed = client_with("/seed", m, true, false, with(false, Encryption.Accept))?
+        defer Client.close(move seed)
+        let leech = client_with("/leech", m, false, false, with(true, Encryption.Accept))?
+        defer Client.close(move leech)
+        leech.engine.add_peer(seed.addr(), Source.User)
+        let start = std.sys.Clock.now()
+        while leech.engine.status().peers == 0 {
+            seed.turn()?
+            leech.turn()?
+            assert std.sys.Clock.now() - start < SECOND / 2
+        }
+        // The race is over, and nothing is left of the loser.
+        assert leech.engine.conns.len() == 1 && leech.engine.conns[0].fd != NO_FD && leech.engine.utps.is_empty()
+    }
+}
+
+/// Transfers from a seed that never lets a TCP connection past `accept`, as Transmission does when it
+/// has heard our uTP first. Answers whether the leecher finished, and whether it had to dial twice.
+priv fn past_a_shut_door(encryption: Encryption) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, bt.metainfo.MetaError } {
+    let m = bare_torrent(false)?
+    let seed = client_with("/seed", m, true, false, with(true, encryption))?
+    defer Client.close(move seed)
+    let leech = client_with("/leech", m, false, false, with(true, encryption))?
+    defer Client.close(move leech)
+    leech.engine.add_peer(seed.addr(), Source.User)
+    for _ in 0..3000 {
+        while fd_accept(seed.engine.listener) is .Some(fd) { fd_close(fd) }
+        seed.turn()?
+        leech.turn()?
+        if leech.is_complete() { return (true, leech.engine.candidates[0].tries > 1) }
+    }
+    (false, false)
+}
+
+test "uTP takes over when the peer hangs up on TCP" {
+    for encryption in [Encryption.Accept, Encryption.Require] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.seed(25)
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 20000000, ..std.sim.NetFaults.none() })
+            let (done, redialed) = past_a_shut_door(encryption)?
+            assert done && !redialed
+        }
     }
 }
 
@@ -67,7 +110,9 @@ test "pausing drops everyone and resuming finishes the job" {
         defer Client.close(move leech)
         leech.engine.add_peer(seed.addr(), Source.User)
         leech.engine.obey(leech.q, Orders { max_down: 40000 })
-        for _ in 0..150 {
+        // Two of the five seconds the limit makes it take.
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < 2 * SECOND {
             seed.turn()?
             leech.turn()?
         }

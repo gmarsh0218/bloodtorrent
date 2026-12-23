@@ -33,6 +33,8 @@ python3 benchmarks/network/compare.py target/bench/trials.csv bloodtorrent rqbit
 # Another build, unreachable addresses, several sources per piece
 benchmarks/network/swarm.sh --only 40 0 --build old=path/to/bt --clients old bloodtorrent --peers 32 --dead 40
 benchmarks/network/swarm.sh --only 40 0.5 --sources 4
+# uTP left on, as by default, and every fourth peer leaving halfway through its share
+benchmarks/network/swarm.sh --only 40 0 --utp --sources 2 --depart
 ```
 
 ## What changes

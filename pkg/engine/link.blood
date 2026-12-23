@@ -4,7 +4,7 @@ namespace bt.engine
 
 /// Marks a connection carried by uTP, which has no descriptor of its own.
 const NO_FD: i32 = -1
-/// How long a peer has to answer over uTP before we try TCP.
+/// How long a peer has to answer over uTP once TCP is out of the running.
 const UTP_TIMEOUT: u64 = 3 * SECOND
 /// How often traffic held back by a limit is let through.
 const PACE_NS: u64 = 25000000
@@ -103,8 +103,9 @@ priv fn Engine.draw_pad(mut e: Engine) -> Vec<u8> {
     pad
 }
 
-/// Queues our half of the greeting to a peer we dialed.
-fn Engine.speak_first(mut e: Engine, i: u64, veiled: bool) {
+/// Queues our half of the greeting to the peer we dialed at `addr`.
+fn Engine.speak_first(mut e: Engine, i: u64, addr: std.sys.SocketAddr) {
+    let veiled = for c in e.candidates { if c.addr == addr { break c.veiled } } else { false }
     let hello = std.bytes.Bytes.new()
     e.push_greeting(mut hello)
     if !veiled {
@@ -246,14 +247,63 @@ fn Engine.open_udp(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-/// Starts a uTP connection to `addr`.
-fn Engine.dial_utp(mut e: Engine, addr: std.sys.SocketAddr, now: u64) needs { std.sys.Net, std.sys.Poll } {
+/// Starts a uTP link to `addr` for connection `i`, beside its socket if it has one.
+fn Engine.dial_utp(mut e: Engine, i: u64, addr: std.sys.SocketAddr, now: u64) {
     let recv_id = e.draw_u16()
     while e.utp_id_taken(addr, recv_id) { recv_id = e.draw_u16() }
     let seq = e.draw_u16()
-    let id = e.next_id
+    let id = e.conns[i].id
     e.utps.push(UtpLink { id, to: addr, conn: bt.utp.Conn.connect(recv_id, now, seq) })
-    let _ = e.add_conn(NO_FD, .Some(addr), Phase.Connecting, now)
+}
+
+/// Ends the uTP link of connection `id`, if it has one.
+fn Engine.drop_utp(mut e: Engine, id: u64) {
+    let .Some(k) = e.utp_index(id) else { return }
+    if e.utps[k].conn.state() is .Connecting {
+        // Nobody to say goodbye to. A late answer gets a reset, like any stray packet.
+        let last = e.utps.len() - 1
+        e.utps.swap(k, last)
+        e.utps.truncate(last)
+        return
+    }
+    e.utps[k].conn.close()
+    e.utps[k].id = 0
+}
+
+/// Closes the socket of connection `i`, leaving it to its uTP link.
+fn Engine.drop_tcp(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = e.conns[i].fd
+    if fd != NO_FD {
+        let _ = std.sys.Poll.deregister(mut e.poller, fd) ?? ()
+        fd_close(fd)
+    }
+    e.conns[i].fd = NO_FD
+    e.conns[i].read_armed = true
+    e.conns[i].write_armed = false
+}
+
+/// Drops a connection that failed, unless its uTP link can take over from its socket.
+///
+/// Transmission allows an address one handshake at a time. Having heard our uTP first, it hangs up on
+/// the TCP connection that beat it here, and is still waiting for us to speak over uTP.
+fn Engine.give_up(mut e: Engine, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = e.find(id) else { return }
+    let ready = !e.conns[i].greeted && e.conns[i].fd != NO_FD && e.utp_index(id) is .Some(k) && e.utps[k].conn.state() is .Connected
+    let .Some(addr) = e.conns[i].dialed else { return e.drop_conn(id, false) }
+    if !ready { return e.drop_conn(id, false) }
+    e.drop_tcp(i)
+    e.conns[i].phase = Phase.Greeting
+    e.conns[i].since_ns = now
+    e.conns[i].starved = false
+    e.conns[i].rx.clear()
+    e.conns[i].tx.clear()
+    e.conns[i].sent = 0
+    e.conns[i].sealed = 0
+    e.conns[i].veil = Veil.Undecided
+    e.conns[i].shake = .None
+    e.conns[i].send = bt.mse.Cipher.none()
+    e.conns[i].receive = bt.mse.Cipher.none()
+    e.speak_first(i, addr)
 }
 
 /// Whether either id of a new connection would be mistaken for one in use with that address.
@@ -302,12 +352,19 @@ fn Engine.pump_utp(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.s
         let .Some(k) = e.utp_index(id) else { return }
         let state = e.utps[k].conn.state()
         if state is .Connecting { return }
-        if !(state is .Connected) { return e.drop_conn(id, false) }
+        if !(state is .Connected) { return e.lose_utp(id) }
+        e.drop_tcp(i)
         e.dial_due = true
         e.conns[i].phase = Phase.Greeting
         e.conns[i].since_ns = std.sys.Clock.now()
     }
-    e.read_from(q, id)
+    // While the socket leads, the link only stands by.
+    if e.conns[i].fd == NO_FD { e.read_from(q, id) }
+}
+
+/// Deals with a uTP link that has ended: the end of its connection too, unless that has a socket.
+priv fn Engine.lose_utp(mut e: Engine, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    if e.find(id) is .Some(i) && e.conns[i].fd != NO_FD { e.drop_utp(id) } else { e.drop_conn(id, false) }
 }
 
 /// Sends every datagram that is due and buries connections that have ended.
@@ -332,7 +389,7 @@ fn Engine.drive_utp(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll,
         k += 1
     }
     e.packet = packet
-    for id in dead { e.drop_conn(id, false) }
+    for id in dead { e.lose_utp(id) }
     e.report_left(q)
 }
 
