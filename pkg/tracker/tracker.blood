@@ -289,9 +289,12 @@ pub fn parse_response(body: [u8]) -> AnnounceResponse fails { Error } {
     }
 }
 
-priv fn is_http_or_https(url: str) -> bool {
+priv fn is_usable(url: str) -> bool {
     let bs: [u8] = url
     if bs.len() > 7 && std.bytes.eq_ignore_ascii_case(bs, 0, 7, "http://") {
+        return true
+    }
+    if bs.len() > 6 && std.bytes.eq_ignore_ascii_case(bs, 0, 6, "udp://") {
         return true
     }
     if bs.len() > 8 && std.bytes.eq_ignore_ascii_case(bs, 0, 8, "https://") {
@@ -300,14 +303,14 @@ priv fn is_http_or_https(url: str) -> bool {
     false
 }
 
-/// BEP 12 multi-tracker tier list keeping only `http://` and `https://` URLs.
+/// BEP 12 multi-tracker tier list keeping only `http://`, `https://` and `udp://` URLs.
 pub struct TierList {
     priv tiers: Vec<Vec<str>>,
     priv tier_idx: u64,
     priv url_idx: u64,
 }
 
-/// Builds a BEP 12 tier list keeping only `http://` and `https://` URLs, dropping empty tiers,
+/// Builds a BEP 12 tier list keeping only `http://`, `https://` and `udp://` URLs, dropping empty tiers,
 /// and shuffling each tier deterministically from `seed`.
 pub fn TierList.new(move tiers: Vec<Vec<str>>, seed: u64) -> TierList {
     let rng = std.rand.seeded(seed)
@@ -315,7 +318,7 @@ pub fn TierList.new(move tiers: Vec<Vec<str>>, seed: u64) -> TierList {
     for tier in move tiers {
         let kept: Vec<str> = []
         for url in move tier {
-            if is_http_or_https(url) {
+            if is_usable(url) {
                 kept.push(move url)
             }
         }
@@ -333,7 +336,7 @@ pub fn TierList.new(move tiers: Vec<Vec<str>>, seed: u64) -> TierList {
     }
 }
 
-/// The active tracker URL, or `None` when no `http://`/`https://` URLs remain.
+/// The active tracker URL, or `None` when no usable URLs remain.
 pub fn TierList.current(tl: TierList) -> Option<str> {
     if tl.tiers.len() == 0 {
         return .None

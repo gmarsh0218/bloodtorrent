@@ -1,0 +1,463 @@
+/// Pure BEP 15 IPv4 UDP tracker state machine, demultiplexer, and `udp://` URL parser.
+///
+/// Covers `udp://host:port/...` validation, `looks_like_reply` demultiplexing, connect
+/// (60-second connection ID lifetime) and announce exchanges, `15 * 2^n` retransmit timing, and
+/// transaction ID generation from an injected `std.crypto.SipKey`.
+namespace bt.tracker
+
+pub const bt.tracker.UDP_MAX_RETRANSMITS: u32 = 8u32
+priv const UDP_CONNECT_MAGIC: u64 = 0x0000_0417_2710_1980u64
+priv const UDP_ACTION_CONNECT: u32 = 0u32
+priv const UDP_ACTION_ANNOUNCE: u32 = 1u32
+priv const UDP_ACTION_ERROR: u32 = 3u32
+priv const UDP_CONNECT_PACKET_LEN: u64 = 16
+priv const UDP_ANNOUNCE_PACKET_LEN: u64 = 98
+priv const UDP_SECOND_NS: u64 = 1_000_000_000u64
+priv const UDP_BASE_TIMEOUT_NS: u64 = 15u64 * UDP_SECOND_NS
+priv const UDP_CONN_LIFETIME_NS: u64 = 60u64 * UDP_SECOND_NS
+
+/// Parsed `udp://host:port/...` tracker endpoint.
+@derive(Eq, Show)
+pub struct UdpEndpoint {
+    pub host: str,
+    pub port: u16,
+}
+
+/// Failures from parsing a BEP 15 UDP tracker URL.
+@derive(Copy, Eq, Show)
+pub enum UdpUrlError {
+    ControlChar,
+    UnsupportedScheme,
+    MissingAuthority,
+    HasUserinfo,
+    EmptyHost,
+    MissingPort,
+    InvalidPort,
+    Malformed,
+}
+
+/// Outcome of polling a [[UdpAnnounce]] state machine at `now_ns`.
+@derive(Copy, Eq, Show)
+pub enum UdpStep {
+    /// `out` holds a packet to transmit; call `poll` again at or after `retry_at_ns`.
+    Send { retry_at_ns: u64 },
+    /// No packet is due yet; call `poll` again at or after `until_ns`.
+    Wait { until_ns: u64 },
+    /// Retransmissions were exhausted or the announce exchange already ended.
+    GaveUp,
+}
+
+/// Terminal outcome returned by [[UdpAnnounce.receive]].
+@derive(Eq)
+pub enum UdpOutcome {
+    Announced { response: AnnounceResponse },
+    Error { message: str },
+}
+
+@derive(Copy)
+priv enum UdpPhase {
+    NeedConnect,
+    WaitConnect { n: u32, tx_id: u32, deadline_ns: u64 },
+    NeedAnnounce { conn_id: u64, conn_expires_at_ns: u64 },
+    WaitAnnounce { conn_id: u64, conn_expires_at_ns: u64, n: u32, tx_id: u32, deadline_ns: u64 },
+    Done,
+}
+
+/// Pure BEP 15 state machine driving one IPv4 or IPv6 UDP tracker announce.
+pub struct UdpAnnounce {
+    priv info_hash: [u8; 20],
+    priv peer_id: [u8; 20],
+    priv port: u16,
+    priv uploaded: u64,
+    priv downloaded: u64,
+    priv left: u64,
+    priv event: Event,
+    priv numwant: u64,
+    priv key: u32,
+    priv tx_key: std.crypto.SipKey,
+    priv max_retransmits: u32,
+    priv ipv6: bool,
+    priv tx_seq: u64,
+    priv last_tx_id: Option<u32>,
+    priv announce_n: u32,
+    priv phase: UdpPhase,
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn retry_timeout_ns(n: u32) -> u64 {
+    let shift: u32 = if n > UDP_MAX_RETRANSMITS { UDP_MAX_RETRANSMITS } else { n }
+    UDP_BASE_TIMEOUT_NS << shift
+}
+
+priv fn event_code(event: Event) -> u32 {
+    match event {
+        .None => 0u32,
+        .Completed => 1u32,
+        .Started => 2u32,
+        .Stopped => 3u32,
+    }
+}
+
+priv fn encode_numwant(numwant: u64) -> u32 {
+    if numwant == 0u64 {
+        0xffff_ffffu32
+    } else if numwant > 0x7fff_ffffu64 {
+        0x7fff_ffffu32
+    } else {
+        numwant.to_u32()
+    }
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}
+
+/// Fast demultiplexing filter for UDP tracker replies: true when `packet` is at least 8 bytes and
+/// starts with a BEP 15 action in `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn looks_like_reply(packet: [u8]) -> bool {
+    if packet.len() < 8 { return false }
+    be32(packet, 0) <= 3u32
+}
+
+priv fn is_scheme_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '+'
+        || b == '-'
+        || b == '.'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn parse_port_strict(bs: [u8], from: u64, to: u64) -> u16 fails { UdpUrlError } {
+    if from >= to { fail UdpUrlError.MissingPort }
+    let val: u64 = 0
+    for i in from..to {
+        let b = bs[i]
+        if b < '0' || b > '9' { fail UdpUrlError.InvalidPort }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65535 { fail UdpUrlError.InvalidPort }
+    }
+    if val == 0 { fail UdpUrlError.InvalidPort }
+    val.to_u16()
+}
+
+/// Parses a BEP 15 `udp://host:port/...` tracker URL into host and port.
+///
+/// Accepts uppercase/mixed-case `udp` schemes and requires a non-empty host and a non-zero
+/// `u16` port. Rejects userinfo (including bare `@`), missing port, port `0`, non-`udp` schemes,
+/// missing `//` authority, and C0/DEL/C1 control characters.
+pub fn parse_udp_url(url: str) -> UdpEndpoint fails { UdpUrlError } {
+    for c: u32 in url.chars() {
+        if c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) {
+            fail UdpUrlError.ControlChar
+        }
+    }
+
+    let bs: [u8] = url
+    let n = bs.len()
+    let colon = std.bytes.find_byte(bs, 0, n, ':')
+    if colon == 0 || colon == n || !is_ascii_alpha(bs[0]) {
+        fail UdpUrlError.Malformed
+    }
+    for i in 1..colon {
+        if !is_scheme_byte(bs[i]) { fail UdpUrlError.Malformed }
+    }
+    if colon != 3 || !std.bytes.eq_ignore_ascii_case(bs, 0, 3, "udp") {
+        fail UdpUrlError.UnsupportedScheme
+    }
+    if colon + 3 > n || bs[colon + 1] != '/' || bs[colon + 2] != '/' {
+        fail UdpUrlError.MissingAuthority
+    }
+
+    let auth_start = colon + 3
+    let auth_end = n
+    for i in auth_start..n {
+        let b = bs[i]
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_start == auth_end { fail UdpUrlError.EmptyHost }
+    if std.bytes.find_byte(bs, auth_start, auth_end, '@') < auth_end {
+        fail UdpUrlError.HasUserinfo
+    }
+
+    let host_end: u64 = auth_start
+    let port_start: u64 = auth_end
+    if bs[auth_start] == '[' {
+        let close = std.bytes.find_byte(bs, auth_start + 1, auth_end, ']')
+        if close == auth_end { fail UdpUrlError.Malformed }
+        if close == auth_start + 1 { fail UdpUrlError.EmptyHost }
+        host_end = close + 1
+        if host_end == auth_end { fail UdpUrlError.MissingPort }
+        if bs[host_end] != ':' { fail UdpUrlError.Malformed }
+        port_start = host_end + 1
+    } else {
+        let host_colon = std.bytes.find_byte(bs, auth_start, auth_end, ':')
+        if host_colon == auth_end { fail UdpUrlError.MissingPort }
+        if host_colon == auth_start { fail UdpUrlError.EmptyHost }
+        host_end = host_colon
+        port_start = host_colon + 1
+    }
+
+    let port = parse_port_strict(bs, port_start, auth_end)?
+    let view = try {
+        std.url.parse_view(url)?
+    } catch {
+        std.Malformed { .. } => fail UdpUrlError.Malformed,
+    }
+    if view.userinfo.len() > 0 { fail UdpUrlError.HasUserinfo }
+    if view.host.len() == 0 { fail UdpUrlError.EmptyHost }
+    let host_view: view str = url[auth_start..host_end]
+    UdpEndpoint { host: host_view.to_owned(), port }
+}
+
+/// Starts a BEP 15 UDP announce state machine.
+///
+/// `tx_key` generates unpredictable 32-bit transaction IDs for each outgoing packet.
+/// `max_retransmits` caps the backoff exponent `n` in `15 * 2^n` seconds and is clamped to
+/// `UDP_MAX_RETRANSMITS` (`8`). Set `ipv6: true` when reaching the tracker over IPv6 so
+/// announce replies decode 18-byte IPv6 peer entries instead of 6-byte IPv4 entries.
+pub fn UdpAnnounce.new(
+    req: AnnounceRequest,
+    tx_key: std.crypto.SipKey,
+    max_retransmits: u32,
+    ipv6: bool = false,
+) -> UdpAnnounce {
+    let clamped_n = if max_retransmits > UDP_MAX_RETRANSMITS {
+        UDP_MAX_RETRANSMITS
+    } else {
+        max_retransmits
+    }
+    UdpAnnounce {
+        info_hash: req.info_hash,
+        peer_id: req.peer_id,
+        port: req.port,
+        uploaded: req.uploaded,
+        downloaded: req.downloaded,
+        left: req.left,
+        event: req.event,
+        numwant: req.numwant,
+        key: req.key,
+        tx_key,
+        max_retransmits: clamped_n,
+        ipv6,
+        tx_seq: 0,
+        last_tx_id: .None,
+        announce_n: 0,
+        phase: UdpPhase.NeedConnect,
+    }
+}
+
+/// Returns the next timestamp at which [[UdpAnnounce.poll]] has work to do, or `None` once done.
+///
+/// Returns `Some(0)` immediately after construction or after receiving a valid connect reply.
+pub fn UdpAnnounce.next_poll_ns(a: UdpAnnounce) -> Option<u64> {
+    match a.phase {
+        .NeedConnect | .NeedAnnounce { .. } => .Some(0),
+        .WaitConnect { deadline_ns, .. } | .WaitAnnounce { deadline_ns, .. } => .Some(deadline_ns),
+        .Done => .None,
+    }
+}
+
+priv fn UdpAnnounce.next_tx_id(mut a: UdpAnnounce) -> u32 {
+    loop {
+        let seq = a.tx_seq
+        a.tx_seq = seq + 1
+        let cand = (a.tx_key.hash13_le(seq, 8) & 0xffff_ffffu64).to_u32()
+        if a.last_tx_id is .Some(prev) && cand == prev {
+            continue
+        }
+        a.last_tx_id = .Some(cand)
+        return cand
+    }
+}
+
+priv fn UdpAnnounce.send_connect(mut a: UdpAnnounce, now_ns: u64, n: u32, mut out: std.bytes.Bytes) -> UdpStep {
+    let tx_id = a.next_tx_id()
+    out.clear()
+    out.reserve(UDP_CONNECT_PACKET_LEN)
+    out.push_u64_be(UDP_CONNECT_MAGIC)
+    out.push_u32_be(UDP_ACTION_CONNECT)
+    out.push_u32_be(tx_id)
+    let deadline_ns = sat_add(now_ns, retry_timeout_ns(n))
+    a.phase = UdpPhase.WaitConnect { n, tx_id, deadline_ns }
+    UdpStep.Send { retry_at_ns: deadline_ns }
+}
+
+priv fn UdpAnnounce.send_announce(
+    mut a: UdpAnnounce,
+    now_ns: u64,
+    conn_id: u64,
+    conn_expires_at_ns: u64,
+    n: u32,
+    mut out: std.bytes.Bytes,
+) -> UdpStep {
+    let tx_id = a.next_tx_id()
+    out.clear()
+    out.reserve(UDP_ANNOUNCE_PACKET_LEN)
+    out.push_u64_be(conn_id)
+    out.push_u32_be(UDP_ACTION_ANNOUNCE)
+    out.push_u32_be(tx_id)
+    out.push_bytes(a.info_hash)
+    out.push_bytes(a.peer_id)
+    out.push_u64_be(a.downloaded)
+    out.push_u64_be(a.left)
+    out.push_u64_be(a.uploaded)
+    out.push_u32_be(event_code(a.event))
+    out.push_u32_be(0u32)
+    out.push_u32_be(a.key)
+    out.push_u32_be(encode_numwant(a.numwant))
+    out.push_u16_be(a.port)
+    let deadline_ns = sat_add(now_ns, retry_timeout_ns(n))
+    a.phase = UdpPhase.WaitAnnounce { conn_id, conn_expires_at_ns, n, tx_id, deadline_ns }
+    UdpStep.Send { retry_at_ns: deadline_ns }
+}
+
+/// Advances timers and writes the next due connect or announce packet into `out`.
+///
+/// Clears `out` only when returning [[UdpStep.Send]]. Reconnects automatically if an announce
+/// send or retry falls at or after the 60-second connection ID expiry.
+pub fn UdpAnnounce.poll(mut a: UdpAnnounce, now_ns: u64, mut out: std.bytes.Bytes) -> UdpStep {
+    match a.phase {
+        .NeedConnect => a.send_connect(now_ns, 0u32, mut out),
+        .WaitConnect { n, deadline_ns, .. } => {
+            if now_ns < deadline_ns {
+                return UdpStep.Wait { until_ns: deadline_ns }
+            }
+            let next_n = n + 1u32
+            if next_n > a.max_retransmits {
+                a.phase = UdpPhase.Done
+                return UdpStep.GaveUp
+            }
+            a.send_connect(now_ns, next_n, mut out)
+        },
+        .NeedAnnounce { conn_id, conn_expires_at_ns } => {
+            if now_ns >= conn_expires_at_ns {
+                let next_n = a.announce_n + 1u32
+                if next_n > a.max_retransmits {
+                    a.phase = UdpPhase.Done
+                    return UdpStep.GaveUp
+                }
+                a.announce_n = next_n
+                return a.send_connect(now_ns, 0u32, mut out)
+            }
+            a.send_announce(now_ns, conn_id, conn_expires_at_ns, a.announce_n, mut out)
+        },
+        .WaitAnnounce { conn_id, conn_expires_at_ns, n, deadline_ns, .. } => {
+            if now_ns < deadline_ns {
+                return UdpStep.Wait { until_ns: deadline_ns }
+            }
+            let next_n = n + 1u32
+            if next_n > a.max_retransmits {
+                a.phase = UdpPhase.Done
+                return UdpStep.GaveUp
+            }
+            a.announce_n = next_n
+            if now_ns >= conn_expires_at_ns {
+                return a.send_connect(now_ns, 0u32, mut out)
+            }
+            a.send_announce(now_ns, conn_id, conn_expires_at_ns, next_n, mut out)
+        },
+        .Done => UdpStep.GaveUp,
+    }
+}
+
+priv fn parse_announce_reply(packet: [u8], ipv6: bool) -> Option<AnnounceResponse> {
+    let r = std.bytes.Reader.new(packet)
+    let .Some(_) = r.u32_be() else { return .None }
+    let .Some(_) = r.u32_be() else { return .None }
+    let .Some(interval_raw) = r.i32_be() else { return .None }
+    let .Some(leechers_raw) = r.i32_be() else { return .None }
+    let .Some(seeders_raw) = r.i32_be() else { return .None }
+
+    let interval_s = clamp_interval(interval_raw.to_i64())
+    let leechers: Option<u64> = if leechers_raw < 0i32 { .None } else { .Some(leechers_raw.to_u64()) }
+    let seeders: Option<u64> = if seeders_raw < 0i32 { .None } else { .Some(seeders_raw.to_u64()) }
+
+    let peers: Vec<std.sys.SocketAddr> = []
+    let at: u64 = 20
+    if ipv6 {
+        while at + 18 <= packet.len() && peers.len() < MAX_PEERS {
+            let ip = std.sys.Ipv6Addr.from_octets([
+                packet[at], packet[at + 1], packet[at + 2], packet[at + 3],
+                packet[at + 4], packet[at + 5], packet[at + 6], packet[at + 7],
+                packet[at + 8], packet[at + 9], packet[at + 10], packet[at + 11],
+                packet[at + 12], packet[at + 13], packet[at + 14], packet[at + 15],
+            ])
+            let port: u16 = (packet[at + 16].to_u16() << 8u16) | packet[at + 17].to_u16()
+            at += 18
+            if port == 0u16 { continue }
+            peers.push(std.sys.SocketAddr.v6(ip, port))
+        }
+    } else {
+        while at + 6 <= packet.len() && peers.len() < MAX_PEERS {
+            let ip = std.sys.Ipv4Addr.from_octets([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]])
+            let port: u16 = (packet[at + 4].to_u16() << 8u16) | packet[at + 5].to_u16()
+            at += 6
+            if port == 0u16 { continue }
+            peers.push(std.sys.SocketAddr.v4(ip, port))
+        }
+    }
+
+    .Some(AnnounceResponse {
+        interval_s,
+        min_interval_s: 0,
+        peers,
+        seeders,
+        leechers,
+    })
+}
+
+/// Processes one UDP datagram from the tracker.
+///
+/// Returns `None` when the packet does not match the active transaction ID, has an unexpected
+/// action, is malformed/truncated, or was a valid connect reply (in which case the next
+/// [[UdpAnnounce.poll]] is immediately due to send the announce request).
+pub fn UdpAnnounce.receive(mut a: UdpAnnounce, now_ns: u64, packet: [u8]) -> Option<UdpOutcome> {
+    if packet.len() < 8 { return .None }
+    let r = std.bytes.Reader.new(packet)
+    let .Some(action) = r.u32_be() else { return .None }
+    let .Some(rx_tx_id) = r.u32_be() else { return .None }
+
+    match a.phase {
+        .WaitConnect { tx_id, .. } => {
+            if rx_tx_id != tx_id { return .None }
+            if action == UDP_ACTION_ERROR {
+                a.phase = UdpPhase.Done
+                return .Some(UdpOutcome.Error { message: sanitize_reason(packet[8..]) })
+            }
+            if action != UDP_ACTION_CONNECT { return .None }
+            let .Some(conn_id) = r.u64_be() else { return .None }
+            a.phase = UdpPhase.NeedAnnounce {
+                conn_id,
+                conn_expires_at_ns: sat_add(now_ns, UDP_CONN_LIFETIME_NS),
+            }
+            .None
+        },
+        .WaitAnnounce { tx_id, .. } => {
+            if rx_tx_id != tx_id { return .None }
+            if action == UDP_ACTION_ERROR {
+                a.phase = UdpPhase.Done
+                return .Some(UdpOutcome.Error { message: sanitize_reason(packet[8..]) })
+            }
+            if action != UDP_ACTION_ANNOUNCE { return .None }
+            let .Some(response) = parse_announce_reply(packet, a.ipv6) else { return .None }
+            a.phase = UdpPhase.Done
+            .Some(UdpOutcome.Announced { response })
+        },
+        .NeedConnect | .NeedAnnounce { .. } | .Done => .None,
+    }
+}

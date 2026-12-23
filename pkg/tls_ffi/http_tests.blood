@@ -1,0 +1,84 @@
+namespace bt.tls_ffi
+
+priv fn parse(bytes: [u8], limit: u64) -> Response fails { Error } {
+    let p = Parser { metadata: 512, limit }
+    feed(mut p, bytes)?
+    finish(move p)?
+}
+
+test "every incomplete prefix fails for fixed and chunked bodies" {
+    for s in [
+        "HTTP/1.1 200 OK\r\ncontent-LENGTH: 3\r\n\r\nabc",
+        "HTTP/1.1 103 Early\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1;ext=y\r\na\r\n2\r\nbc\r\n0\r\nFoo: bar\r\n\r\n",
+    ] {
+        let bytes = std.bytes.of_str(s)
+        for n in 0..bytes.len() { assert (try parse(bytes.view_of()[0..n], 3)).is_err() }
+        let r = parse(bytes, 3)?
+        assert r.status == 200 && r.body == std.bytes.of_str("abc")
+        assert (try parse(bytes, 2)).is_err()
+    }
+}
+
+test "redirects preserve Location and close-delimited bodies respect limits" {
+    let r = parse("HTTP/1.1 302 Found\r\nLocation: /new\r\n\r\nabc", 3)?
+    assert r.location == .Some("/new") && r.status == 302
+    assert r.body == std.bytes.of_str("abc")
+    assert (try parse("HTTP/1.1 200 OK\r\n\r\nabc", 2)).is_err()
+    let p = Parser { metadata: 18, limit: 0 }
+    assert (try feed(mut p, "HTTP/1.1 200 OK\r\n\r\n")).is_err()
+}
+
+test "ambiguous lengths and malformed chunks are refused" {
+    for s in [
+        "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+        "Content-Length: 0\r\nContent-Length: 1\r\n\r\na",
+        "Content-Length : 0\r\n\r\n",
+        "Content-Length: 18446744073709551616\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n0;bad=\r\n\r\n",
+        "Transfer-Encoding: gzip\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\naX\r\n0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 2\r\n\r\n",
+    ] {
+        assert (try parse("HTTP/1.1 200 OK\r\n$s", 100)).is_err()
+    }
+}
+
+test "arbitrary bytes after each kind of framing never trap" {
+    verify.property(seed: 73, trials: 2000) { mut t =>
+        let b = std.bytes.Bytes.new()
+        let prefixes = ["", "HTTP/1.1 200 OK\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: ", "HTTP/1.1 200 OK\r\n\r\n"]
+        b.push_str(prefixes[t.pick(prefixes.len())])
+        for _ in 0..t.pick(256) { b.push_byte(t.draw<u8>()) }
+        b.push_str("\r\n\r\n")
+        let _ = try parse(b, 128)
+        true
+    }
+}
+
+test "chunked binary data split at every byte" {
+    let p = Parser { metadata: 256, limit: 3 }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3 ; k=\"x;y\"\r\n")
+    wire.push_bytes([0, 255, 13])
+    wire.push_str("\r\n0\r\n\r\n")
+    for i in 0..wire.len() { feed(mut p, wire.view_of()[i..i + 1])? }
+    let r = finish(move p)?
+    assert r.body == [0, 255, 13]
+}
+
+test "content-range and retry-after headers are captured and Parser.new_range stops early on 3xx/5xx" {
+    let r = parse("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-12/100\r\nContent-Length: 3\r\n\r\nxyz", 3)?
+    assert r.status == 206 && r.content_range == .Some("bytes 10-12/100") && r.body == std.bytes.of_str("xyz")
+
+    // Duplicate Content-Range or Content-Range in trailers is refused.
+    assert (try parse("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\n\r\na", 1)).is_err()
+    assert (try parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Range: bytes 0-0/1\r\n\r\n", 1)).is_err()
+
+    let p = Parser.new_range(512, 2)
+    p.feed("HTTP/1.1 503 Busy\r\nRetry-After: 42\r\nContent-Length: 500\r\n\r\n")?
+    assert p.is_done()
+    let r503 = p.finish()?
+    assert r503.status == 503 && r503.retry_after == .Some("42") && r503.body.is_empty()
+}

@@ -1,0 +1,125 @@
+namespace bt.lan_net
+
+fn fake_socket() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = datagram()?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    move fd
+}
+
+fn answer(packet: [u8], method: Method, epoch: u32, external: u16) -> Vec<u8> {
+    let reply = std.bytes.Bytes.new()
+    if packet.len() == 60 && packet[0] == 2 {
+        reply.push_bytes([2u8, 129u8, 0u8, if method == .Pcp { 0u8 } else { 2u8 }])
+        reply.push_u32_be(2)
+        reply.push_u32_be(epoch)
+        reply.push_bytes([0u8; 12])
+        reply.push_bytes(packet[24..42])
+        reply.push_u16_be(external)
+        reply.push_bytes(bt.lan.ipv4_to_mapped_v6(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 9u8])))
+    } else if packet.len() == 2 || packet.len() == 12 {
+        reply.push_byte(0)
+        reply.push_byte(packet[1] | 128u8)
+        reply.push_u16_be(if method == .NatPmp { 0u16 } else { 2u16 })
+        reply.push_u32_be(epoch)
+        if packet.len() == 2 { reply.push_bytes([203u8, 0u8, 113u8, 9u8]) }
+        else {
+            reply.push_bytes(packet[4..6])
+            reply.push_u16_be(external)
+            reply.push_u32_be(2)
+        }
+    }
+    reply.into_vec()
+}
+
+priv fn exercise_udp(method: Method, reboot: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = fake_socket()?
+    defer std.sys.Net.close_quiet(move fd)
+    let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    let options = Options { gateway: .Some(to), ssdp: .Some(to) }
+    let ch: std.sync.Channel<Status> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move ch)
+    let poller = std.sys.Poll.open()?
+    let wake = poller.waker(std.sys.Token { raw: 5 })?
+    defer std.sys.Waker.release(move wake)
+    let deleted: u64 = 0
+    let mapped = false
+    let first = false
+    let reset = false
+    let packet = std.bytes.Bytes.new()
+    scope {
+        let worker = fork { map_ports(6881, options, ch, wake) }
+        let until = std.sys.Clock.now() + 4 * SECOND
+        while std.sys.Clock.now() < until && deleted < 2 {
+            if ch.try_recv() is .Ok(status) {
+                match status {
+                    .Unavailable { reason } => reset = first && reason == "Gateway epoch reset",
+                    .Mapped { method: used, tcp, udp } => {
+                        let expected = if reset { 4568u16 } else { 4567u16 }
+                        let good = used == method && tcp.port() == expected && udp.port() == expected && tcp.ip().text() == "203.0.113.9"
+                        if reboot && !first { first = good }
+                        else {
+                            mapped = good && (!reboot || reset)
+                            ch.close()
+                        }
+                    },
+                }
+            }
+            packet.clear()
+            let .Ok(info) = try std.sys.Net.recv_from(fd, mut packet, 1500) else {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+            let p = packet.view_of()
+            if (p.len() == 60 && p[7] == 0 && p[6] == 0) || (p.len() == 12 && p[11] == 0 && p[10] == 0) {
+                if mapped { deleted += 1 }
+            } else {
+                let epoch = if first { 1u32 } else { 17u32 }
+                let port = if first { 4568u16 } else { 4567u16 }
+                let _ = std.sys.Net.send_to(fd, info.addr, answer(p, method, epoch, port)) ?? 0
+            }
+        }
+        ch.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sys.Poll.close(mut poller)?
+    mapped && deleted == 2
+}
+
+test "PCP worker publishes both endpoints and deletes both on close" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert exercise_udp(.Pcp, false)? }
+}
+
+test "NAT-PMP fallback obtains public address, maps and deletes both protocols" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert exercise_udp(.NatPmp, false)? }
+}
+
+test "worker withdraws stale endpoints on reboot and reports the new public port" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert exercise_udp(.Pcp, true)? }
+}
+
+test "renew at half-life, adopt a changed port, and remap on epoch rollback" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            for method in [Method.Pcp, Method.NatPmp] {
+                let l = lease(method, std.sys.Ipv4Addr.from_bits(0x7f000001), .Tcp, 6881)?
+                let out = std.bytes.Bytes.new()
+                let _ = l.step(std.sys.Clock.now(), [], mut out, false)
+                let first = answer(out, method, 500, 4567)
+                let _ = l.step(std.sys.Clock.now(), first, mut out, false)
+                std.sys.Clock.Test.advance(std.time.millis(999))
+                let _ = l.step(std.sys.Clock.now(), [], mut out, false)
+                assert out.is_empty()
+                std.sys.Clock.Test.advance(std.time.millis(1))
+                let _ = l.step(std.sys.Clock.now(), [], mut out, false)
+                assert !out.is_empty()
+                let changed = answer(out, method, 501, 4568)
+                let _ = l.step(std.sys.Clock.now(), changed, mut out, false)
+                let .Some(addr) = l.external else { assert false; continue }
+                assert addr.port() == 4568
+                assert l.step(std.sys.Clock.now(), first, mut out, false) is .Reset
+                assert !out.is_empty()
+            }
+        }
+    }
+}

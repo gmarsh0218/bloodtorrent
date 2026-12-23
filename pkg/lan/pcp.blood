@@ -1,0 +1,438 @@
+/// Port Control Protocol (RFC 6887) MAP opcode wire codec and state machine.
+///
+/// Shares UDP port `5351` with NAT-PMP using protocol version `2` and 60-byte MAP packets
+/// carrying a 12-byte mapping nonce, IANA protocol number, and IPv6/IPv4-mapped addresses.
+namespace bt.lan
+
+pub const PCP_PORT: u16 = 5351u16
+pub const PCP_VERSION: u8 = 2u8
+pub const PCP_OPCODE_MAP: u8 = 1u8
+pub const PCP_MAP_LEN: u64 = 60
+pub const PCP_HEADER_LEN: u64 = 24
+pub const PCP_DEFAULT_LIFETIME_S: u32 = 7200u32
+pub const PCP_BASE_RETRY_NS: u64 = 250_000_000u64
+pub const PCP_MAX_RETRIES: u32 = 9u32
+
+priv const PCP_RESP_BIT: u8 = 0x80u8
+priv const PCP_NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// PCP result codes (RFC 6887 §7.4).
+@derive(Copy, Eq, Show)
+pub enum PcpResultCode {
+    Success,
+    UnsuppVersion,
+    NotAuthorized,
+    MalformedRequest,
+    UnsuppOpcode,
+    UnsuppOption,
+    MalformedOption,
+    NetworkFailure,
+    NoResources,
+    UnsuppProtocol,
+    UserExQuota,
+    CannotProvideExternal,
+    AddressMismatch,
+    ExcessiveRemotePeers,
+    Other { code: u8 },
+}
+
+pub fn PcpResultCode.from_u8(code: u8) -> PcpResultCode {
+    match code {
+        0u8 => PcpResultCode.Success,
+        1u8 => PcpResultCode.UnsuppVersion,
+        2u8 => PcpResultCode.NotAuthorized,
+        3u8 => PcpResultCode.MalformedRequest,
+        4u8 => PcpResultCode.UnsuppOpcode,
+        5u8 => PcpResultCode.UnsuppOption,
+        6u8 => PcpResultCode.MalformedOption,
+        7u8 => PcpResultCode.NetworkFailure,
+        8u8 => PcpResultCode.NoResources,
+        9u8 => PcpResultCode.UnsuppProtocol,
+        10u8 => PcpResultCode.UserExQuota,
+        11u8 => PcpResultCode.CannotProvideExternal,
+        12u8 => PcpResultCode.AddressMismatch,
+        13u8 => PcpResultCode.ExcessiveRemotePeers,
+        _ => PcpResultCode.Other { code },
+    }
+}
+
+/// Converts an IPv4 address to an RFC 4291 IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+pub fn ipv4_to_mapped_v6(ip: std.sys.Ipv4Addr) -> [u8; 16] {
+    let o = ip.octets()
+    [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8,
+        o[0], o[1], o[2], o[3],
+    ]
+}
+
+/// Parameters for encoding one PCP MAP request.
+@derive(Copy, Eq, Show)
+pub struct PcpMapRequest {
+    pub client_ip: [u8; 16],
+    pub lifetime_s: u32,
+    pub nonce: [u8; 12],
+    pub proto: TransportProto,
+    pub internal_port: u16,
+    pub suggested_external_port: u16,
+    pub suggested_external_ip: [u8; 16],
+}
+
+/// Decoded PCP MAP response.
+@derive(Copy, Eq, Show)
+pub struct PcpMapResponse {
+    pub result: PcpResultCode,
+    pub lifetime_s: u32,
+    pub epoch: u32,
+    pub nonce: [u8; 12],
+    pub proto: u8,
+    pub internal_port: u16,
+    pub external_port: u16,
+    pub external_ip: [u8; 16],
+}
+
+/// Errors returned while decoding a PCP MAP response.
+@derive(Copy, Eq, Show)
+pub enum PcpError {
+    BadLength { got: u64 },
+    InvalidVersion { got: u8 },
+    NotResponse,
+    InvalidOpcode { got: u8 },
+}
+
+/// Next action from [[PcpMapper.poll]].
+@derive(Copy, Eq, Show)
+pub enum PcpStep {
+    Send { retry_at_ns: u64 },
+    Wait { until_ns: u64 },
+    Done,
+    Failed { result: PcpResultCode },
+}
+
+/// Events emitted by [[PcpMapper.receive]].
+@derive(Copy, Eq, Show)
+pub enum PcpEvent {
+    Mapped {
+        external_ip: [u8; 16],
+        external_port: u16,
+        lifetime_s: u32,
+        epoch: u32,
+    },
+    Unmapped,
+    EpochReset {
+        old_epoch: u32,
+        new_epoch: u32,
+    },
+    Error {
+        result: PcpResultCode,
+    },
+}
+
+@derive(Copy)
+priv enum PcpPhase {
+    NeedMap { n: u32 },
+    WaitMap { n: u32, deadline_ns: u64 },
+    Mapped { external_ip: [u8; 16], external_port: u16, lifetime_s: u32, renew_at_ns: u64 },
+    NeedDelete { n: u32 },
+    WaitDelete { n: u32, deadline_ns: u64 },
+    Done,
+    Failed { result: PcpResultCode },
+}
+
+/// Pure RFC 6887 MAP state machine managing one UDP or TCP mapping.
+pub struct PcpMapper {
+    priv client_ip: [u8; 16],
+    priv nonce: [u8; 12],
+    priv proto: TransportProto,
+    priv internal_port: u16,
+    priv suggested_external_port: u16,
+    priv suggested_external_ip: [u8; 16],
+    priv desired_lifetime_s: u32,
+    priv max_retries: u32,
+    priv phase: PcpPhase,
+    priv last_epoch: Option<u32>,
+    priv has_mapped: bool,
+}
+
+priv fn pcp_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn pcp_be16(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1].to_u16()
+}
+
+priv fn pcp_be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}
+
+priv fn pcp_iana_proto(p: TransportProto) -> u8 {
+    match p {
+        .Tcp => 6u8,
+        .Udp => 17u8,
+    }
+}
+
+priv fn pcp_retry_delay_ns(n: u32) -> u64 {
+    let shift: u32 = if n >= PCP_MAX_RETRIES { PCP_MAX_RETRIES - 1u32 } else { n }
+    PCP_BASE_RETRY_NS << shift
+}
+
+/// Encodes a 60-byte PCP MAP request.
+pub fn encode_pcp_map_request(req: PcpMapRequest, mut out: std.bytes.Bytes) {
+    out.push_byte(PCP_VERSION)
+    out.push_byte(PCP_OPCODE_MAP)
+    out.push_u16_be(0u16)
+    out.push_u32_be(req.lifetime_s)
+    out.push_bytes(req.client_ip)
+    out.push_bytes(req.nonce)
+    out.push_byte(pcp_iana_proto(req.proto))
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_be(req.internal_port)
+    out.push_u16_be(req.suggested_external_port)
+    out.push_bytes(req.suggested_external_ip)
+}
+
+/// Decodes a PCP MAP response (requires at least `60` bytes and multiple-of-4 length).
+pub fn decode_pcp_map_response(pkt: [u8]) -> PcpMapResponse fails { PcpError } {
+    if pkt.len() < PCP_MAP_LEN || pkt.len() % 4 != 0 {
+        fail PcpError.BadLength { got: pkt.len() }
+    }
+    if pkt[0] != PCP_VERSION {
+        fail PcpError.InvalidVersion { got: pkt[0] }
+    }
+    if (pkt[1] & PCP_RESP_BIT) == 0u8 {
+        fail PcpError.NotResponse
+    }
+    let op = pkt[1] & 0x7fu8
+    if op != PCP_OPCODE_MAP {
+        fail PcpError.InvalidOpcode { got: op }
+    }
+
+    let result = PcpResultCode.from_u8(pkt[3])
+    let lifetime_s = pcp_be32(pkt, 4)
+    let epoch = pcp_be32(pkt, 8)
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 { nonce[i] = pkt[24 + i] }
+    let proto = pkt[36]
+    let internal_port = pcp_be16(pkt, 40)
+    let external_port = pcp_be16(pkt, 42)
+    let external_ip: [u8; 16] = [0u8; 16]
+    for i in 0..16 { external_ip[i] = pkt[44 + i] }
+
+    PcpMapResponse {
+        result,
+        lifetime_s,
+        epoch,
+        nonce,
+        proto,
+        internal_port,
+        external_port,
+        external_ip,
+    }
+}
+
+/// Starts a PCP MAP state machine using caller-supplied `client_ip` and 12-byte `nonce`.
+pub fn PcpMapper.new(
+    client_ip: [u8; 16],
+    nonce: [u8; 12],
+    proto: TransportProto,
+    internal_port: u16,
+    suggested_external_port: u16,
+    lifetime_s: u32,
+    max_retries: u32,
+) -> PcpMapper {
+    let clamped_retries = if max_retries == 0u32 {
+        1u32
+    } else if max_retries > PCP_MAX_RETRIES {
+        PCP_MAX_RETRIES
+    } else {
+        max_retries
+    }
+    let valid_lifetime = if lifetime_s == 0u32 { PCP_DEFAULT_LIFETIME_S } else { lifetime_s }
+    let phase = if internal_port == 0u16 {
+        PcpPhase.Failed { result: PcpResultCode.MalformedRequest }
+    } else {
+        PcpPhase.NeedMap { n: 0u32 }
+    }
+    PcpMapper {
+        client_ip,
+        nonce,
+        proto,
+        internal_port,
+        suggested_external_port,
+        suggested_external_ip: [0u8; 16],
+        desired_lifetime_s: valid_lifetime,
+        max_retries: clamped_retries,
+        phase,
+        last_epoch: .None,
+        has_mapped: false,
+    }
+}
+
+/// Earliest `now_ns` when `poll` has work to do.
+pub fn PcpMapper.next_poll_ns(m: PcpMapper) -> Option<u64> {
+    match m.phase {
+        .NeedMap { .. } | .NeedDelete { .. } => .Some(0u64),
+        .WaitMap { deadline_ns, .. } | .WaitDelete { deadline_ns, .. } => .Some(deadline_ns),
+        .Mapped { renew_at_ns, .. } => .Some(renew_at_ns),
+        .Done | .Failed { .. } => .None,
+    }
+}
+
+priv fn build_req(m: PcpMapper, lifetime_s: u32, ext_port: u16, ext_ip: [u8; 16]) -> PcpMapRequest {
+    PcpMapRequest {
+        client_ip: m.client_ip,
+        lifetime_s,
+        nonce: m.nonce,
+        proto: m.proto,
+        internal_port: m.internal_port,
+        suggested_external_port: ext_port,
+        suggested_external_ip: ext_ip,
+    }
+}
+
+/// Advances the PCP MAP state machine at `now_ns`.
+pub fn PcpMapper.poll(mut m: PcpMapper, now_ns: u64, mut out: std.bytes.Bytes) -> PcpStep {
+    match m.phase {
+        .NeedMap { n } => {
+            out.clear()
+            encode_pcp_map_request(build_req(m, m.desired_lifetime_s, m.suggested_external_port, m.suggested_external_ip), mut out)
+            let deadline_ns = pcp_sat_add(now_ns, pcp_retry_delay_ns(n))
+            m.phase = .WaitMap { n, deadline_ns }
+            PcpStep.Send { retry_at_ns: deadline_ns }
+        },
+        .WaitMap { n, deadline_ns } => {
+            if now_ns < deadline_ns { return PcpStep.Wait { until_ns: deadline_ns } }
+            let next_n = n + 1u32
+            if next_n >= m.max_retries {
+                m.phase = .Failed { result: PcpResultCode.NetworkFailure }
+                return PcpStep.Failed { result: PcpResultCode.NetworkFailure }
+            }
+            out.clear()
+            encode_pcp_map_request(build_req(m, m.desired_lifetime_s, m.suggested_external_port, m.suggested_external_ip), mut out)
+            let next_deadline = pcp_sat_add(now_ns, pcp_retry_delay_ns(next_n))
+            m.phase = .WaitMap { n: next_n, deadline_ns: next_deadline }
+            PcpStep.Send { retry_at_ns: next_deadline }
+        },
+        .Mapped { renew_at_ns, .. } => {
+            if now_ns < renew_at_ns { return PcpStep.Wait { until_ns: renew_at_ns } }
+            out.clear()
+            encode_pcp_map_request(build_req(m, m.desired_lifetime_s, m.suggested_external_port, m.suggested_external_ip), mut out)
+            let deadline_ns = pcp_sat_add(now_ns, pcp_retry_delay_ns(0u32))
+            m.phase = .WaitMap { n: 0u32, deadline_ns }
+            PcpStep.Send { retry_at_ns: deadline_ns }
+        },
+        .NeedDelete { n } => {
+            out.clear()
+            encode_pcp_map_request(build_req(m, 0u32, 0u16, [0u8; 16]), mut out)
+            let deadline_ns = pcp_sat_add(now_ns, pcp_retry_delay_ns(n))
+            m.phase = .WaitDelete { n, deadline_ns }
+            PcpStep.Send { retry_at_ns: deadline_ns }
+        },
+        .WaitDelete { n, deadline_ns } => {
+            if now_ns < deadline_ns { return PcpStep.Wait { until_ns: deadline_ns } }
+            let next_n = n + 1u32
+            if next_n >= m.max_retries {
+                m.phase = .Done
+                return PcpStep.Done
+            }
+            out.clear()
+            encode_pcp_map_request(build_req(m, 0u32, 0u16, [0u8; 16]), mut out)
+            let next_deadline = pcp_sat_add(now_ns, pcp_retry_delay_ns(next_n))
+            m.phase = .WaitDelete { n: next_n, deadline_ns: next_deadline }
+            PcpStep.Send { retry_at_ns: next_deadline }
+        },
+        .Done => PcpStep.Done,
+        .Failed { result } => PcpStep.Failed { result },
+    }
+}
+
+/// Feeds an incoming PCP MAP response packet at `now_ns`.
+pub fn PcpMapper.receive(mut m: PcpMapper, now_ns: u64, pkt: [u8]) -> Option<PcpEvent> {
+    let resp = match (try decode_pcp_map_response(pkt)) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if resp.nonce != m.nonce || resp.proto != pcp_iana_proto(m.proto) || resp.internal_port != m.internal_port {
+        return .None
+    }
+
+    let prev_epoch = m.last_epoch
+    let backwards = if prev_epoch is .Some(prev) { resp.epoch < prev } else { false }
+    m.last_epoch = .Some(resp.epoch)
+
+    if m.phase is .Mapped { .. } {
+        if backwards {
+            let old_ep = prev_epoch ?? 0u32
+            m.phase = .NeedMap { n: 0u32 }
+            return .Some(PcpEvent.EpochReset { old_epoch: old_ep, new_epoch: resp.epoch })
+        }
+        return .None
+    }
+
+    if m.phase is .WaitDelete { .. } {
+        if resp.result == PcpResultCode.Success && resp.lifetime_s == 0u32 {
+            m.phase = .Done
+            m.has_mapped = false
+            return .Some(PcpEvent.Unmapped)
+        }
+        if resp.result != PcpResultCode.Success {
+            m.phase = .Done
+            return .Some(PcpEvent.Error { result: resp.result })
+        }
+        return .None
+    }
+
+    if !(m.phase is .WaitMap { .. }) { return .None }
+
+    if backwards {
+        let old_ep = prev_epoch ?? 0u32
+        m.phase = .NeedMap { n: 0u32 }
+        return .Some(PcpEvent.EpochReset { old_epoch: old_ep, new_epoch: resp.epoch })
+    }
+
+    if resp.result != PcpResultCode.Success {
+        m.phase = .Failed { result: resp.result }
+        return .Some(PcpEvent.Error { result: resp.result })
+    }
+    if resp.lifetime_s == 0u32 || resp.external_port == 0u16 {
+        m.phase = .Failed { result: PcpResultCode.NotAuthorized }
+        return .Some(PcpEvent.Error { result: PcpResultCode.NotAuthorized })
+    }
+
+    let half_life_ns = (resp.lifetime_s.to_u64() * PCP_NS_PER_SEC) / 2u64
+    let renew_at_ns = pcp_sat_add(now_ns, half_life_ns)
+    m.has_mapped = true
+    m.suggested_external_port = resp.external_port
+    m.suggested_external_ip = resp.external_ip
+    m.phase = .Mapped {
+        external_ip: resp.external_ip,
+        external_port: resp.external_port,
+        lifetime_s: resp.lifetime_s,
+        renew_at_ns,
+    }
+    .Some(PcpEvent.Mapped {
+        external_ip: resp.external_ip,
+        external_port: resp.external_port,
+        lifetime_s: resp.lifetime_s,
+        epoch: resp.epoch,
+    })
+}
+
+/// Initiates mapping deletion (`lifetime = 0`) on shutdown.
+pub fn PcpMapper.shutdown(mut m: PcpMapper) {
+    if m.has_mapped {
+        m.phase = .NeedDelete { n: 0u32 }
+    } else {
+        match m.phase {
+            .WaitMap { .. } => m.phase = .NeedDelete { n: 0u32 },
+            .NeedDelete { .. } | .WaitDelete { .. } => (),
+            _ => m.phase = .Done,
+        }
+    }
+}

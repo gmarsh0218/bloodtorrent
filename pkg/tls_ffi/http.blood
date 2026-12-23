@@ -1,0 +1,248 @@
+namespace bt.tls_ffi
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidInput, Io, Timeout, Verify, Malformed, TooLarge, Truncated }
+
+pub struct Response {
+    pub status: u16 = 0,
+    pub body: Vec<u8> = [],
+    pub location: Option<str> = .None,
+    pub content_range: Option<str> = .None,
+    pub retry_after: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Status, Headers, Fixed, Close, Size, Data, Separator, Trailers, Done }
+
+/// Charge interim headers, chunk framing and trailers to the same metadata budget.
+pub struct Parser {
+    phase: Phase = .Status,
+    response: Response = Response {},
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    metadata: u64,
+    limit: u64,
+    length: Option<u64> = .None,
+    chunked: bool = false,
+    remaining: u64 = 0,
+    ignore_non_2xx_body: bool = false,
+}
+
+/// Creates an incremental HTTP/1.x response parser bounded by header metadata and body limits.
+pub fn Parser.new(max_header_bytes: u64 = 65536, max_body_bytes: u64 = 1048576) -> Parser {
+    Parser { metadata: max_header_bytes, limit: max_body_bytes }
+}
+
+/// Creates a response parser that stops immediately after headers for statuses other than 200/206.
+pub fn Parser.new_range(max_header_bytes: u64, max_body_bytes: u64) -> Parser {
+    Parser { metadata: max_header_bytes, limit: max_body_bytes, ignore_non_2xx_body: true }
+}
+
+/// True once the response (including its body framing) is complete.
+pub fn Parser.is_done(p: Parser) -> bool {
+    p.phase == .Done
+}
+
+/// Feeds response wire bytes into the parser.
+pub fn Parser.feed(mut p: Parser, data: [u8]) fails { Error } {
+    feed_bytes(mut p, data)?
+}
+
+/// Completes parsing at EOF and returns the validated response.
+pub fn Parser.finish(move p: Parser) -> Response fails { Error } {
+    finish_parser(move p)?
+}
+
+priv fn number(s: str, base: u64) -> u64 fails { Error } {
+    if s.is_empty() { fail .Malformed }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d = if b >= 48 && b <= 57 { b - 48 }
+            else if b >= 65 && b <= 70 { b - 55 }
+            else if b >= 97 && b <= 102 { b - 87 }
+            else { fail .Malformed }
+        if d.to_u64() >= base { fail .Malformed }
+        if n > (std.u64.MAX - d.to_u64()) / base { fail .TooLarge }
+        n = n * base + d.to_u64()
+    }
+    n
+}
+
+priv fn token(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    let symbols: str = "!#$%&'*+-.^_~|`"
+    for i in 0..symbols.len() {
+        if symbols.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i
+}
+
+/// Validate ignored extensions so a malformed size line cannot terminate the body.
+priv fn chunk_size(s: str) -> u64 fails { Error } {
+    let end = s.find(";") ?? s.len()
+    let digits = s[0..end].clone().trim()
+    if !s.starts_with(digits) || (end == s.len() && digits.len() != end) { fail .Malformed }
+    let size = number(digits, 16)?
+    let i = end
+    while i < s.len() {
+        if s.byte(i) != 59 { fail .Malformed }
+        i = skip_ws(s, i + 1)
+        let start = i
+        while i < s.len() && token(s.byte(i)) { i += 1 }
+        if i == start { fail .Malformed }
+        i = skip_ws(s, i)
+        if i < s.len() && s.byte(i) == 61 {
+            i = skip_ws(s, i + 1)
+            if i < s.len() && s.byte(i) == 34 {
+                i += 1
+                while i < s.len() && s.byte(i) != 34 {
+                    if s.byte(i) == 92 { i += 1 }
+                    i += 1
+                }
+                if i >= s.len() { fail .Malformed }
+                i += 1
+            } else {
+                let value = i
+                while i < s.len() && token(s.byte(i)) { i += 1 }
+                if i == value { fail .Malformed }
+            }
+            i = skip_ws(s, i)
+        }
+    }
+    size
+}
+
+priv fn field(mut p: Parser, s: str) fails { Error } {
+    let colon = s.find(":") ?? 0
+    if colon == 0 { fail .Malformed }
+    for i in 0..colon {
+        if !token(s.byte(i)) { fail .Malformed }
+    }
+    let name = std.text.ascii_lower_str(s[0..colon].clone())
+    let value = s[colon + 1..].clone().trim()
+    if name == "content-length" || name == "transfer-encoding" {
+        if p.phase == .Trailers || p.chunked || p.length.is_some() { fail .Malformed }
+        if name == "content-length" {
+            p.length = .Some(number(value, 10)?)
+        } else {
+            if !std.text.eq_ignore_ascii_case(value, "chunked") { fail .Malformed }
+            p.chunked = true
+        }
+    } else if name == "location" {
+        if p.phase == .Trailers || p.response.location.is_some() { fail .Malformed }
+        p.response.location = .Some(move value)
+    } else if name == "content-range" {
+        if p.phase == .Trailers || p.response.content_range.is_some() { fail .Malformed }
+        p.response.content_range = .Some(move value)
+    } else if name == "retry-after" {
+        if p.phase != .Trailers && p.response.retry_after.is_none() {
+            p.response.retry_after = .Some(move value)
+        }
+    }
+}
+
+priv fn headers_end(mut p: Parser) fails { Error } {
+    let code = p.response.status
+    if code < 200 || code == 204 {
+        if code == 101 || p.chunked || p.length.is_some() { fail .Malformed }
+        if code == 204 { p.phase = .Done } else {
+            p.response = Response {}
+            p.phase = .Status
+        }
+    } else if code == 304 {
+        p.phase = .Done
+    } else if p.ignore_non_2xx_body && code != 200 && code != 206 {
+        p.phase = .Done
+    } else if p.chunked {
+        p.phase = .Size
+    } else if p.length is .Some(n) {
+        if n > p.limit { fail .TooLarge }
+        p.remaining = n
+        p.phase = if n == 0 { .Done } else { .Fixed }
+    } else {
+        p.phase = .Close
+    }
+}
+
+priv fn line_end(mut p: Parser, s: str) fails { Error } {
+    match p.phase {
+        .Status => {
+            if s.len() < 13 || !(s.starts_with("HTTP/1.1 ") || s.starts_with("HTTP/1.0 ")) || s.byte(12) != 32 {
+                fail .Malformed
+            }
+            let code = number(s[9..12], 10)?
+            if code < 100 || code > 599 { fail .Malformed }
+            p.response.status = code.to_u16()
+            p.phase = .Headers
+        }
+        .Headers | .Trailers => {
+            if !s.is_empty() { field(mut p, s)? }
+            else if p.phase == .Headers { headers_end(mut p)? }
+            else { p.phase = .Done }
+        }
+        .Size => {
+            let n = chunk_size(s)?
+            if n > p.limit - p.response.body.len() { fail .TooLarge }
+            p.remaining = n
+            p.phase = if n == 0 { .Trailers } else { .Data }
+        }
+        .Separator => {
+            if !s.is_empty() { fail .Malformed }
+            p.phase = .Size
+        }
+        _ => fail .Malformed,
+    }
+}
+
+/// One pass even when every TLS record contains just one byte.
+priv fn feed_bytes(mut p: Parser, data: [u8]) fails { Error } {
+    for b in data {
+        if p.phase == .Done { return }
+        if p.phase == .Fixed || p.phase == .Data || p.phase == .Close {
+            if p.response.body.len() >= p.limit { fail .TooLarge }
+            p.response.body.push(b)
+            if p.phase != .Close {
+                p.remaining -= 1
+                if p.remaining == 0 {
+                    p.phase = if p.phase == .Data { .Separator } else { .Done }
+                }
+            }
+        } else {
+            if p.metadata == 0 { fail .TooLarge }
+            p.metadata -= 1
+            let n = p.line.len()
+            if b == 10 {
+                if n == 0 || p.line.view_of()[n - 1] != 13 { fail .Malformed }
+                let s = std.text.from_utf8_slice(p.line.view_of()[0..n - 1]) catch {
+                    std.Malformed { .. } => fail .Malformed,
+                }
+                p.line.clear()
+                line_end(mut p, s)?
+            } else {
+                if (n > 0 && p.line.view_of()[n - 1] == 13) || (b < 32 && b != 9 && b != 13) || b >= 127 {
+                    fail .Malformed
+                }
+                p.line.push_byte(b)
+            }
+        }
+    }
+}
+
+priv fn finish_parser(move p: Parser) -> Response fails { Error } {
+    if p.phase != .Done && p.phase != .Close { fail .Truncated }
+    p.response
+}
+
+priv fn feed(mut p: Parser, data: [u8]) fails { Error } {
+    feed_bytes(mut p, data)?
+}
+
+priv fn finish(move p: Parser) -> Response fails { Error } {
+    finish_parser(move p)?
+}

@@ -1,0 +1,69 @@
+namespace bt.hashtree
+
+priv fn blocks(n: u64) -> Vec<u8> {
+    let data = Vec.zeroed_u8(n * BLOCK_SIZE)
+    for i in 0..data.len() { data[i] = (i / BLOCK_SIZE).to_u8() }
+    data
+}
+
+test "zero, one, two, three and 37 block roots agree with Python hashlib" {
+    assert file_root("").is_none()
+    for (n, hex) in [
+        (1u64, "4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe"),
+        (2u64, "bb3d7ed87517034230008512a51a4bdc428c7cc128ef619425e01d124030c7b6"),
+        (3u64, "3a399668ed9c3bb00bde9e1d7cde44b39b39867155793bbc0a879cbc4ca9dd1e"),
+        (37u64, "826e71c6b57a8098ea073638f717cfc7f57a02b32aee66a5140076a68a66adc0"),
+    ] {
+        let root = file_root(blocks(n)) ?? [0u8; 32]
+        assert std.enc.hex_32(root) == hex
+    }
+}
+
+test "short blocks are hashed at actual length and tail pieces pad at leaf level" {
+    let hash = std.crypto.sha256("hello")
+    assert verify_block("hello", 1, BLOCK_SIZE + 5, hash)
+    assert !verify_block("hello", 0, BLOCK_SIZE + 5, hash)
+    assert !verify_block("hell!", 1, BLOCK_SIZE + 5, hash)
+    assert !verify_block("hello", std.u64.MAX, 0, hash)
+    assert piece_root("hello", 65536, 5) == .Some(hash)
+    let data = blocks(4)
+    let layer = std.bytes.Bytes.new()
+    layer.push_bytes(piece_root(data, 65536, 65541) ?? [0u8; 32])
+    layer.push_bytes(piece_root("hello", 65536, 65541) ?? [0u8; 32])
+    data.push_bytes("hello")
+    let root = file_root(data) ?? [0u8; 32]
+    assert verify_piece_layer(layer, 65536, 65541, root)
+    assert !verify_piece_layer(layer, 32768, 65541, root)
+    assert !verify_piece_layer(layer, 0, 65541, root)
+}
+
+test "proofs authenticate both sides and a padded range, omitting redundant uncles" {
+    let data = blocks(37)
+    let root = file_root(data) ?? [0u8; 32]
+    let raw = std.bytes.Bytes.new()
+    for i in 0..37 { raw.push_bytes(std.crypto.sha256(data.view_range(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE))) }
+    for index in [0u64, 4, 12, 36] {
+        let proof = prove(raw, 0, index, 4, 5) ?? []
+        assert proof.len() == 8 * 32
+        assert verify_proof(proof, index, 4, 6, root)
+        assert !verify_proof(proof, index ^ 4, 4, 6, root)
+        for n in 0..proof.len() { assert !verify_proof(proof.view_range(0, n), index, 4, 6, root) }
+        proof[proof.len() - 1] ^= 1
+        assert !verify_proof(proof, index, 4, 6, root)
+    }
+    assert prove(raw, 0, 1, 4, 5).is_none()
+    assert prove(raw, 0, 0, 4, 6).is_none()
+}
+
+test "arbitrary proof sizes and layer counts never trap" {
+    verify.property(seed: 5252, trials: 1000) { mut t =>
+        let data = Vec.zeroed_u8(t.pick(700))
+        let i = t.draw<u64>()
+        let n = t.draw<u64>()
+        let h = t.draw<u64>()
+        let _ = prove(data, h, i, n, h)
+        let _ = verify_proof(data, i, n, h, [0u8; 32])
+        let _ = verify_piece_layer(data, n, i, [0u8; 32])
+        true
+    }
+}

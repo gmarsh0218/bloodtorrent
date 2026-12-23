@@ -1,0 +1,89 @@
+/// Round-trip and corruption tests for torrent list persistence.
+namespace bt.tui
+
+priv fn sample_torrent_bytes() -> Vec<u8> {
+    let info = "d6:lengthi16384e4:name9:hello.bin12:piece lengthi16384e6:pieces20:01234567890123456789e"
+    let full = "d8:announce20:http://127.0.0.1/ann4:info${info}e"
+    std.bytes.of_str(full)
+}
+
+test "list_path_for_state places list file beside resume database" {
+    assert list_path_for_state("") == ""
+    assert list_path_for_state("/tmp/bt/resume.db") == "/tmp/bt/resume.db.torrents"
+}
+
+test "persistence round-trips torrent bytes, magnet URI, out_dir, paused, priority, and file priorities" {
+    provide { std.sys.MemFs } {
+        let path = "/state/resume.db.torrents"
+        let raw = sample_torrent_bytes()
+        let list = PersistedList {
+            version: PERSIST_VERSION,
+            max_down: 512000,
+            max_up: 128000,
+            torrents: [
+                PersistedTorrent {
+                    is_magnet: false,
+                    torrent_hex: encode_torrent_hex(raw),
+                    out_dir: "/downloads/a",
+                    paused: true,
+                    priority: Priority.High.to_u8(),
+                    file_priorities: [3],
+                },
+                PersistedTorrent {
+                    is_magnet: true,
+                    magnet_uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu",
+                    out_dir: "/downloads/b",
+                    paused: false,
+                    priority: Priority.Low.to_u8(),
+                    file_priorities: [],
+                },
+            ],
+        }
+        save_list(path, list)?
+        let (loaded, note) = load_list(path)
+        assert note.is_none()
+        assert loaded == list
+    }
+}
+
+test "persistence tolerates missing, empty, truncated, invalid UTF-8, wrong version, and partially corrupt entries" {
+    provide { std.sys.MemFs } {
+        let (missing, n0) = load_list("/nope/resume.db.torrents")
+        assert n0.is_none() && missing.torrents.is_empty()
+
+        let p = "/state/corrupt.torrents"
+        std.sys.Fs.make_dir_all("/state")?
+
+        // Empty / truncated JSON
+        std.sys.Fs.write(p, std.bytes.of_str("{\"version\":1,\"torrents\":["))?
+        let (l1, n1) = load_list(p)
+        assert n1.is_some() && l1.torrents.is_empty()
+
+        // Invalid UTF-8 bytes
+        std.sys.Fs.write(p, [0xffu8, 0xfeu8, 0x80u8])?
+        let (l2, n2) = load_list(p)
+        assert n2.is_some() && l2.torrents.is_empty()
+
+        // Unsupported version
+        let bad_ver = PersistedList { version: 99, torrents: [] }
+        std.sys.Fs.write(p, std.bytes.of_str(std.json.encode(bad_ver)))?
+        let (l3, n3) = load_list(p)
+        assert n3.is_some() && l3.torrents.is_empty()
+
+        // Mix of valid + corrupt entries keeps valid ones and reports skipped count
+        let raw = sample_torrent_bytes()
+        let mixed = PersistedList {
+            version: PERSIST_VERSION,
+            torrents: [
+                PersistedTorrent { is_magnet: true, magnet_uri: "not-a-magnet", out_dir: "/dl" },
+                PersistedTorrent { is_magnet: false, torrent_hex: "zzzz", out_dir: "/dl" },
+                PersistedTorrent { is_magnet: false, torrent_hex: encode_torrent_hex(raw), out_dir: "/dl", paused: false, priority: 2 },
+            ],
+        }
+        save_list(p, mixed)?
+        let (l4, n4) = load_list(p)
+        assert n4.is_some()
+        assert l4.torrents.len() == 1
+        assert l4.torrents[0].priority == 2
+    }
+}

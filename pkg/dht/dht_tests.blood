@@ -1,0 +1,359 @@
+namespace bt.dht
+
+const OUR: [u8; 20] = b"0123456789abcdefghij"
+const OTHER: [u8; 20] = b"abcdefghij0123456789"
+const HASH: [u8; 20] = b"mnopqrstuvwxyz123456"
+const PING: str = "d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe"
+const FIND: str = "d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz123456e1:q9:find_node1:t2:aa1:y1:qe"
+const GET: str = "d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz123456e1:q9:get_peers1:t2:aa1:y1:qe"
+const ANNOUNCE: str = "d1:ad2:id20:abcdefghij012345678912:implied_porti1e9:info_hash20:mnopqrstuvwxyz1234564:porti6881e5:token8:aoeusnthe1:q13:announce_peer1:t2:aa1:y1:qe"
+
+priv fn address(i: u64) -> Addr { Addr { ip: [10u8, 1u8, 2u8, i.to_u8()], port: 49000 } }
+
+priv fn make_node(id: [u8; 20]) -> Node {
+    Node.new(id, std.crypto.SipKey.from_bytes([1u8; 16]))
+}
+
+priv fn first(out: [Action]) -> Vec<u8> {
+    for a in out {
+        if a is .Send { packet, .. } { return packet.clone() }
+    }
+    []
+}
+
+priv fn ask(mut n: Node, now: u64, addr: Addr, msg: [u8]) -> Vec<u8> {
+    let out: Vec<Action> = []
+    n.receive(now, addr, msg, mut out)
+    first(out)
+}
+
+test "BEP 5 queries echo the transaction and reject the example's foreign token" {
+    let n = make_node(OUR)
+    let a = address(1)
+    assert ask(mut n, 0, a, PING).view_of() == b"d1:rd2:id20:0123456789abcdefghije1:t2:aa1:y1:re"
+    assert ask(mut n, 0, a, FIND).view_of() == b"d1:rd2:id20:0123456789abcdefghij5:nodes0:e1:t2:aa1:y1:re"
+    let response = ask(mut n, 0, a, GET)
+    let d = bt.bencode.decode(response, bt.bencode.DecodeLimits {})?
+    assert field(d, response, 2, "token").len() == 20
+    assert ask(mut n, 0, a, ANNOUNCE).view_of() == b"d1:eli203e14:Protocol Errore1:t2:aa1:y1:ee"
+    assert n.node_count() == 1
+    assert n.good_nodes(0).is_empty()
+}
+
+test "compact IPv4 codecs require exact lengths and a nonzero port" {
+    let b = std.bytes.Bytes.new()
+    let c = Contact { id: OTHER, addr: address(4) }
+    push_node(mut b, c)
+    assert b.view_of() == b"abcdefghij0123456789\x0a\x01\x02\x04\xbf\x68"
+    assert decode_node(b) == Option.Some(c)
+    assert decode_peer(b.view_of()[20..]) == Option.Some(c.addr)
+    for i in 0..26 { assert decode_node(b.view_of()[..i]).is_none() }
+    for i in 0..6 { assert decode_peer(b.view_of()[..i]).is_none() }
+    assert decode_peer(b"aaaa\x00\x00").is_none()
+    b.push_byte(0)
+    assert decode_node(b).is_none()
+}
+
+test "read-only, unsorted, malformed and unknown requests" {
+    let n = make_node(OUR)
+    let a = address(2)
+    let ro = "d1:y1:q2:roi1e1:t2:aa1:q4:ping1:ad2:id20:abcdefghij0123456789ee"
+    assert !ask(mut n, 0, a, ro).is_empty()
+    assert n.node_count() == 0
+    let unknown = PING.replace("ping", "pong")
+    assert ask(mut n, 0, a, unknown).view_of() == b"d1:eli204e14:Method Unknowne1:t2:aa1:y1:ee"
+    let invalid = FIND.replace("target", "absent")
+    let error = ask(mut n, 0, a, invalid)
+    assert error.view_of() == b"d1:eli203e14:Protocol Errore1:t2:aa1:y1:ee"
+    assert ask(mut n, 0, a, error).is_empty()
+    for msg in [PING, GET, FIND, ANNOUNCE] {
+        let bytes: [u8] = msg
+        for i in 0..bytes.len() { assert ask(mut n, 0, a, bytes[..i]).is_empty() }
+    }
+}
+
+priv fn write_query(token: [u8], implied: bool, port: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:ad2:id20:abcdefghij0123456789")
+    if implied { b.push_str("12:implied_porti1e") }
+    b.push_str("9:info_hash20:mnopqrstuvwxyz1234564:port")
+    bt.bencode.push_int(mut b, port.to_i64())
+    b.push_str("5:token")
+    bt.bencode.push_string(mut b, token)
+    b.push_str("e1:q13:announce_peer1:t2:aa1:y1:qe")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "write tokens follow IP across ports and survive only one rotation" {
+    let n = make_node(OUR)
+    let a = address(4)
+    let reply = ask(mut n, 0, a, GET)
+    let doc = bt.bencode.decode(reply, bt.bencode.DecodeLimits {})?
+    let token = field(doc, reply, 2, "token")
+    let write = write_query(token, true, 6881)
+    let bad = ask(mut n, 0, a, ANNOUNCE)
+    assert ask(mut n, 0, address(5), write) == bad
+    assert ask(mut n, 0, a, write_query(token, false, 0)) == bad
+    let changed = Addr { ip: a.ip, port: 1234 }
+    assert ask(mut n, ROTATE, changed, write) != bad
+    assert n.swarms[0].peers[0].addr == changed
+    let told: Vec<Action> = []
+    n.receive(ROTATE, changed, write, mut told)
+    let heard = for a in told { if a is .Peers { peers, .. } { break peers.len() == 1 && peers[0] == changed } } else { false }
+    assert heard
+    assert ask(mut n, 2 * ROTATE, a, write) == bad
+    let out: Vec<Action> = []
+    n.tick(ROTATE + PEER_TTL, mut out)
+    assert n.swarms.is_empty()
+}
+
+test "reply source, transaction, id, lifetime and cancellation" {
+    let n = make_node(OUR)
+    let remote = make_node(OTHER)
+    let out: Vec<Action> = []
+    n.bootstrap(0, [address(2)], mut out)
+    let reply = ask(mut remote, 0, address(1), first(out))
+    out.clear()
+    n.receive(1, address(3), reply, mut out)
+    assert n.node_count() == 0 && n.pending.len() == 1
+    let wrong = reply.clone()
+    wrong[wrong.len() - 8] ^= 1
+    n.receive(2, address(2), wrong, mut out)
+    assert n.node_count() == 0 && n.pending.len() == 1
+    n.receive(3, address(2), reply, mut out)
+    assert n.good_nodes(3).len() == 1 && out.is_empty()
+    n.lookup(4, HASH, .Some(6881), mut out)
+    let answer = ask(mut remote, 4, address(1), first(out))
+    out.clear()
+    let impostor = answer.clone()
+    impostor[12] ^= 1
+    n.receive(5, address(2), impostor, mut out)
+    assert n.pending.len() == 1 && out.is_empty()
+    n.cancel(HASH)
+    n.receive(6, address(2), answer, mut out)
+    assert n.pending.is_empty() && n.searches.is_empty() && out.is_empty()
+    n.lookup(7, HASH, .None, mut out)
+    out.clear()
+    n.tick(7 + TIMEOUT, mut out)
+    assert out.len() == 1 && out[0] is .LookupDone { .. }
+    assert n.pending.is_empty()
+}
+
+test "a full distant bucket preserves good contacts and probes twice before replacing" {
+    let n = make_node([0u8; 20])
+    let out: Vec<Action> = []
+    for i in 0..9 {
+        let id = [0u8; 20]
+        id[0] = 128 + i.to_u8()
+        learn(mut n, Contact { id, addr: address(i) }, true, i, mut out)
+    }
+    assert n.node_count() == K && n.table.len() == 2 && out.is_empty()
+    let fresh = Contact { id: [255u8; 20], addr: address(10) }
+    learn(mut n, fresh, true, STALE, mut out)
+    assert n.pending.len() == 1 && n.pending[0].to == address(0)
+    n.tick(STALE + TIMEOUT, mut out)
+    assert n.table[0].entries[0].contact.addr == address(0)
+    n.tick(STALE + TIMEOUT * 2, mut out)
+    assert n.table[0].entries[0].contact == fresh
+}
+
+test "random contacts preserve the prefix partition and unique ids" {
+    verify.property(seed: 22, trials: 40) { mut t =>
+        let n = make_node(OUR)
+        let out: Vec<Action> = []
+        for i in 0..180 {
+            let id = [0u8; 20]
+            id[0] = t.draw<u8>()
+            id[1] = t.pick(4).to_u8()
+            learn(mut n, Contact { id, addr: address(i) }, t.pick(2) == 1, i, mut out)
+        }
+        let ok = n.table.len() <= 160
+        for i in 0..n.table.len() {
+            let seen: Vec<[u8; 20]> = []
+            if n.table[i].entries.len() > K { ok = false }
+            for e in n.table[i].entries {
+                if std.num.min(prefix(n.id, e.contact.id), n.table.len() - 1) != i || seen.contains(e.contact.id) { ok = false }
+                seen.push(e.contact.id)
+            }
+        }
+        ok
+    }
+}
+
+test "arbitrary datagrams and mutated queries never trap" {
+    verify.property(seed: 11, trials: 1000) { mut t =>
+        let n = make_node(OUR)
+        let msg = std.bytes.of_str(GET)
+        if t.pick(2) == 0 { msg.clear() }
+        for _ in 0..t.pick(64) { msg.push(t.draw<u8>()) }
+        if !msg.is_empty() { msg[t.pick(msg.len())] = t.draw<u8>() }
+        ask(mut n, t.draw<u64>(), address(1), msg).len() < 1200
+    }
+}
+
+priv struct Datagram { sender: u64, dest: u64, bytes: Vec<u8> }
+
+priv struct Network {
+    nodes: Vec<Node>
+    packets: Vec<Datagram>
+    now: u64 = 0
+    sent: u64 = 0
+    lost: u64 = 0
+    found: bool = false
+    done: u64 = 0
+}
+
+priv fn Network.enqueue(mut net: Network, sender: u64, out: [Action]) {
+    for a in out {
+        match a {
+            .Send { to, packet } => {
+                net.sent += 1
+                net.packets.push(Datagram { sender, dest: to.ip[3].to_u64(), bytes: packet.clone() })
+            }
+            .Peers { info_hash, peers } => {
+                if sender == 32 && info_hash == HASH && peers.contains(Addr { ip: address(0).ip, port: 6881 }) {
+                    net.found = true
+                }
+            }
+            .LookupDone { info_hash } => { if info_hash == HASH { net.done += 1 } }
+        }
+    }
+}
+
+priv fn Network.run(mut net: Network, loss: bool) {
+    let out: Vec<Action> = []
+    for step in 0..80 {
+        let at: u64 = 0
+        while at < net.packets.len() && at < 10000 {
+            let p = net.packets[at]
+            at += 1
+            if loss && (at + step) % 7 == 0 {
+                net.lost += 1
+                continue
+            }
+            out.clear()
+            net.nodes[p.dest].receive(net.now, address(p.sender), p.bytes, mut out)
+            net.enqueue(p.dest, out)
+        }
+        net.packets.clear()
+        net.now += TIMEOUT
+        let idle = true
+        for i in 0..net.nodes.len() {
+            out.clear()
+            net.nodes[i].tick(net.now, mut out)
+            net.enqueue(i, out)
+            if !net.nodes[i].pending.is_empty() { idle = false }
+        }
+        if idle && net.packets.is_empty() { break }
+    }
+}
+
+test "64 nodes bootstrap, announce and discover across the network with and without loss" {
+    for loss in [false, true] {
+        let net = Network { nodes: [], packets: [] }
+        let out: Vec<Action> = []
+        for i in 0..64 {
+            let id = std.crypto.sha1([i.to_u8()])
+            net.nodes.push(Node.new(id, std.crypto.SipKey.from_bytes([i.to_u8(); 16])))
+        }
+        // Announcer and seeker are in opposite halves of the id space and are not seed neighbours.
+        assert prefix(net.nodes[0].id, net.nodes[32].id) == 0
+        for i in 0..64 {
+            out.clear()
+            let seeds: Vec<Addr> = []
+            for distance in [1u64, 7u64, 17u64] { seeds.push(address((i + distance) % 64)) }
+            net.nodes[i].bootstrap(net.now, seeds, mut out)
+            net.enqueue(i, out)
+        }
+        net.run(loss)
+        let before = net.sent
+        for i in 0..64 {
+            out.clear()
+            net.nodes[i].bootstrap(net.now, [], mut out)
+            net.enqueue(i, out)
+        }
+        net.run(loss)
+        assert net.sent > before + 3 * 64
+        assert net.nodes[32].good_nodes(net.now).len() >= 3
+        out.clear()
+        net.nodes[0].lookup(net.now, HASH, .Some(6881), mut out)
+        net.enqueue(0, out)
+        net.run(loss)
+        assert net.done == 1
+        out.clear()
+        net.nodes[32].lookup(net.now, HASH, .None, mut out)
+        net.enqueue(32, out)
+        net.run(loss)
+        assert net.done == 2
+        assert net.found
+        assert (net.lost > 0) == loss
+    }
+}
+
+test "bounds on stored peers, searches, datagrams and outstanding transactions" {
+    let n = make_node(OUR)
+    let out: Vec<Action> = []
+    for i in 0..120 {
+        let a = address(i)
+        let resp = ask(mut n, 0, a, GET)
+        let doc = bt.bencode.decode(resp, bt.bencode.DecodeLimits {})?
+        let token = field(doc, resp, 2, "token")
+        let _ = ask(mut n, 0, a, write_query(token, true, 0))
+        learn(mut n, Contact { id: std.crypto.sha1([i.to_u8()]), addr: a }, true, 0, mut out)
+    }
+    assert n.swarms[0].peers.len() == MAX_PEERS
+    let response = ask(mut n, 0, address(1), GET)
+    assert response.len() < 1200
+    let d = bt.bencode.decode(response, bt.bencode.DecodeLimits {})?
+    assert d.get(response, 2, "values").is_some()
+    for i in 0..64 {
+        n.lookup(1, std.crypto.sha1([i.to_u8()]), .None, mut out)
+    }
+    assert n.searches.len() == MAX_SEARCHES
+    assert n.pending.len() <= MAX_PENDING
+    for s in n.searches {
+        assert s.active <= ALPHA && s.candidates.len() <= MAX_CANDIDATES
+    }
+}
+
+test "a cold lookup waits for bootstrap and cancellation discards pending announcements" {
+    let n = make_node(OUR)
+    let remote = make_node(OTHER)
+    let out: Vec<Action> = []
+    n.bootstrap(0, [address(2)], mut out)
+    n.lookup(0, HASH, .Some(6881), mut out)
+    assert out.len() == 1 && n.searches.len() == 2
+    let reply = ask(mut remote, 1, address(1), first(out))
+    out.clear()
+    n.receive(2, address(2), reply, mut out)
+    n.tick(3, mut out)
+    assert out.len() == 1
+    let peers = ask(mut remote, 4, address(1), first(out))
+    out.clear()
+    n.receive(5, address(2), peers, mut out)
+    assert out.len() == 2 && n.pending.len() == 1
+    assert out[1] is .LookupDone { info_hash } && info_hash == HASH
+    n.cancel(HASH)
+    assert n.pending.is_empty()
+}
+
+test "hash capacity, bounded referrals and bucket refresh" {
+    let n = make_node(OUR)
+    let out: Vec<Action> = []
+    let s = Search { goal: Goal { target: HASH, peers: true }, port: .None, seeds: [], candidates: [] }
+    for i in 0..300 {
+        let id = std.crypto.sha1([(i / 256).to_u8(), (i % 256).to_u8()])
+        let addr = Addr { ip: address(1).ip, port: (i + 1).to_u16() }
+        remember(mut n, id, addr, 0)
+        add_candidate(mut s, Contact { id, addr }, OUR)
+    }
+    assert n.swarms.len() == MAX_HASHES && s.candidates.len() == MAX_CANDIDATES
+    for i in 1..MAX_CANDIDATES {
+        assert nearer(s.candidates[i - 1].node.id, s.candidates[i].node.id, HASH)
+    }
+    for i in 0..32 { learn(mut n, s.candidates[i].node, true, 0, mut out) }
+    out.clear()
+    n.tick(STALE, mut out)
+    assert !out.is_empty() && n.searches.len() == 1
+    assert !n.searches[0].goal.peers && prefix(n.id, n.searches[0].goal.target) == 0
+}

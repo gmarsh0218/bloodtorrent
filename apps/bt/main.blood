@@ -19,7 +19,27 @@ priv struct Args {
     no_seed: bool,
     @cli.Command(help: "Let trackers be on private and loopback addresses")
     allow_private_trackers: bool,
-    @cli.Command(positional: true, help: "The .torrent file")
+    @cli.Command(default: "0", help: "Download limit in KiB/s (0 for none)")
+    max_down: u64,
+    @cli.Command(default: "0", help: "Upload limit in KiB/s (0 for none)")
+    max_up: u64,
+    @cli.Command(help: "Use TCP only, without uTP")
+    no_utp: bool,
+    @cli.Command(default: "accept", help: "Protocol obfuscation: off, accept, prefer or require")
+    encryption: str,
+    @cli.Command(help: "Do not join the DHT; rely on trackers and peers alone")
+    no_dht: bool,
+    @cli.Command(help: "Do not look for peers on the local network")
+    no_lan: bool,
+    @cli.Command(help: "Do not ask the router to forward the port")
+    no_map: bool,
+    @cli.Command(help: "Also join the DHT through this ip:port (repeatable)")
+    dht_node: Vec<str>,
+    @cli.Command(default: "", help: "File that remembers progress between runs (default: bloodtorrent/resume.db in the user's state directory)")
+    state: str,
+    @cli.Command(help: "Neither read nor write remembered progress")
+    no_resume: bool,
+    @cli.Command(positional: true, help: "The .torrent file or magnet link")
     torrent: str,
 }
 
@@ -28,7 +48,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live,
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks,
+        std.tasks.PoolTasks, std.os.Libc, bt.tls_ffi.Native,
     } {
         let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
         match start(args) {
@@ -42,42 +62,96 @@ pub fn main() -> u8 {
 }
 
 /// Runs to the end and answers what went wrong, if anything.
-priv fn start(args: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn start(args: Args) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, bt.tls_ffi.Native } {
     if args.port > 65535 { return .Some("--port must be at most 65535") }
     if args.slots == 0 { return .Some("--slots must be at least 1") }
-    let peers: Vec<std.sys.SocketAddr> = []
-    for p in args.peer {
-        match (try std.sys.SocketAddr.parse(p)) {
-            .Ok(addr) => peers.push(addr),
-            .Err(_) => { return .Some("--peer $p is not an ip:port address") }
-        }
+    if args.max_down > 1 << 30 || args.max_up > 1 << 30 { return .Some("limits must be at most ${1u64 << 30} KiB/s") }
+    let encryption = match args.encryption {
+        "off" => bt.engine.Encryption.Off,
+        "accept" => bt.engine.Encryption.Accept,
+        "prefer" => bt.engine.Encryption.Prefer,
+        "require" => bt.engine.Encryption.Require,
+        _ => { return .Some("--encryption must be off, accept, prefer or require") }
     }
-    let raw = std.sys.Fs.read(args.torrent) catch { e => return .Some("${args.torrent}: ${e.kind.message()}") }
-    let meta = bt.metainfo.parse(raw) catch { e => return .Some("${args.torrent} is not a usable torrent: ${std.text.show(e)}") }
+    let peers: Vec<std.sys.SocketAddr> = []
+    if add_addresses("--peer", args.peer, mut peers) is .Some(problem) { return .Some(problem) }
+    let dht_nodes: Vec<std.sys.SocketAddr> = []
+    if add_addresses("--dht-node", args.dht_node, mut dht_nodes) is .Some(problem) { return .Some(problem) }
+    let want = match find(args.torrent) {
+        .Ok(w) => w,
+        .Err(problem) => { return .Some(problem) }
+    }
     // Before any worker starts, so they inherit the blocked signals.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => return .Some("cannot watch for signals: ${e.kind.message()}") }
     defer { let _ = std.sys.Signals.close(move signals) ?? () }
 
-    std.sys.Stdio.eprintln("${meta.name}: ${mib(meta.total_length)} MiB in ${meta.files.len()} file(s), checking what is already here")
-    let options = bt.engine.Options { listen: std.sys.SocketAddr.unspecified(args.port.to_u16()), upload_slots: args.slots }
-    let http = bt.tracker_http.HttpOptions { allow_private_ips: args.allow_private_trackers }
+    match want {
+        .Torrent { meta } => std.sys.Stdio.eprintln("${meta.name}: ${mib(meta.total_length)} MiB in ${meta.files.len()} file(s), checking what is already here"),
+        .Magnet { link } => std.sys.Stdio.eprintln("${link.name ?? "magnet link"}: looking for peers that know this torrent"),
+    }
+    let setup = bt.engine.Setup {
+        root: args.out.clone(),
+        options: bt.engine.Options { listen: std.sys.SocketAddr.unspecified(args.port.to_u16()), upload_slots: args.slots, dht: !args.no_dht, utp: !args.no_utp, encryption },
+        peers,
+        dht_nodes,
+        lan: !args.no_lan,
+        map_port: !args.no_map,
+        http: bt.tracker_http.HttpOptions { allow_private_ips: args.allow_private_trackers },
+        state: if args.no_resume { "" } else if !args.state.is_empty() { args.state.clone() } else { default_state() },
+    }
     let printed_ns: u64 = 0
     let last: Option<bt.engine.Status> = .None
-    let result = try bt.engine.run(meta, args.out, options, peers, http, std.sys.Signals.poll_fd(signals), { now, note =>
+    let result = try bt.engine.run(move want, setup, std.sys.Signals.poll_fd(signals), { move report =>
+        let now = report.status
         let t = std.sys.Clock.now()
-        let finished = now.bytes_left == 0
+        let finished = !now.fetching && now.wanted_left == 0
         if last.is_none() || t - printed_ns >= SECOND || (finished && args.no_seed) {
-            std.sys.Stdio.eprintln(status_line(last ?? now, now, t - printed_ns, note))
+            std.sys.Stdio.eprintln(status_line(last ?? now, now, t - printed_ns, report.note))
             last = .Some(now)
             printed_ns = t
         }
-        !(finished && args.no_seed)
+        bt.engine.Orders { stop: finished && args.no_seed, max_down: args.max_down * 1024, max_up: args.max_up * 1024 }
     })
     match result {
         .Ok(_) => .None,
         .Err(.Disk { detail }) => .Some("disk error: $detail"),
         .Err(.Network { detail }) => .Some("network error: $detail"),
+        .Err(.Torrent { detail }) => .Some("unusable torrent: $detail"),
+        .Err(.State { detail }) => {
+            // The data itself is safe; the next start only has more to check.
+            std.sys.Stdio.eprintln("bt: warning: progress was not saved: $detail")
+            .None
+        }
     }
+}
+
+/// Reads a .torrent file, or understands a magnet link.
+priv fn find(torrent: str) -> Result<bt.engine.Want, str> needs { std.sys.Fs } {
+    if std.bytes.eq_ignore_ascii_case(torrent, 0, std.num.min(torrent.len(), 7), "magnet:") {
+        let link = bt.metainfo.parse_magnet(torrent) catch { e => return .Err("not a usable magnet link: ${std.text.show(e)}") }
+        return .Ok(bt.engine.Want.Magnet { link })
+    }
+    let raw = std.sys.Fs.read(torrent) catch { e => return .Err("$torrent: ${e.kind.message()}") }
+    let meta = bt.metainfo.parse(raw) catch { e => return .Err("$torrent is not a usable torrent: ${std.text.show(e)}") }
+    .Ok(bt.engine.Want.Torrent { meta })
+}
+
+/// Parses each ip:port in `texts` onto `out`, or answers what is wrong with one.
+priv fn add_addresses(flag: str, texts: [str], mut out: Vec<std.sys.SocketAddr>) -> Option<str> {
+    for t in texts {
+        match (try std.sys.SocketAddr.parse(t)) {
+            .Ok(addr) => out.push(addr),
+            .Err(_) => { return .Some("$flag $t is not an ip:port address") }
+        }
+    }
+    .None
+}
+
+/// Where progress is remembered by default, or empty when there is no home directory.
+priv fn default_state() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(dir) { if dir.starts_with("/") { return "$dir/bloodtorrent/resume.db" } }
+    if std.sys.Env.var("HOME") is .Some(dir) { if !dir.is_empty() { return "$dir/.local/state/bloodtorrent/resume.db" } }
+    ""
 }
 
 priv fn mib(bytes: u64) -> u64 { bytes / 1048576 }
@@ -87,8 +161,9 @@ priv fn status_line(before: bt.engine.Status, now: bt.engine.Status, elapsed_ns:
     let ms = std.num.max(elapsed_ns / 1000000, 1)
     let down = (now.downloaded - before.downloaded) * 1000 / ms / 1024
     let up = (now.uploaded - before.uploaded) * 1000 / ms / 1024
+    let tail = if note.is_empty() { "" } else { "  $note" }
+    if now.fetching { return "fetching metadata  ${now.peers} peers$tail" }
     let state = if now.bytes_left == 0 { "seeding" } else { "${now.have * 100 / now.pieces}%" }
-    let tail = if note.is_empty() { "" } else { "  tracker: $note" }
     "$state  ${now.have}/${now.pieces} pieces  ${now.peers} peers  down $down KiB/s  up $up KiB/s$tail"
 }
 
@@ -96,5 +171,6 @@ test "the status line shows progress, rates and tracker trouble" {
     let a = bt.engine.Status { pieces: 8, have: 1, peers: 2, downloaded: 0, uploaded: 0, bytes_left: 7 }
     let b = bt.engine.Status { have: 2, downloaded: 4194304, uploaded: 1048576, ..a }
     assert status_line(a, b, 2 * SECOND, "") == "25%  2/8 pieces  2 peers  down 2048 KiB/s  up 512 KiB/s"
-    assert status_line(b, bt.engine.Status { bytes_left: 0, ..b }, 0, "timed out").ends_with("seeding  2/8 pieces  2 peers  down 0 KiB/s  up 0 KiB/s  tracker: timed out")
+    assert status_line(b, bt.engine.Status { bytes_left: 0, ..b }, 0, "tracker: timed out").ends_with("seeding  2/8 pieces  2 peers  down 0 KiB/s  up 0 KiB/s  tracker: timed out")
+    assert status_line(a, bt.engine.Status { fetching: true, ..a }, SECOND, "") == "fetching metadata  2 peers"
 }

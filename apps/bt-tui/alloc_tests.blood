@@ -1,0 +1,136 @@
+/// Tests for priority weights, demand estimation, and water-filling global limit allocation.
+namespace bt.tui
+
+test "priority and file priority round trips and weights" {
+    assert Priority.Low.weight() == 1
+    assert Priority.Normal.weight() == 2
+    assert Priority.High.weight() == 4
+    assert Priority.from_u8(Priority.Low.to_u8()) == Priority.Low
+    assert Priority.from_u8(Priority.Normal.to_u8()) == Priority.Normal
+    assert Priority.from_u8(Priority.High.to_u8()) == Priority.High
+    assert Priority.from_u8(99) == Priority.Normal
+    assert Priority.Low.next() == Priority.Normal
+    assert Priority.Normal.next() == Priority.High
+    assert Priority.High.next() == Priority.Low
+
+    assert FilePriority.from_u8(0) == FilePriority.Skip
+    assert FilePriority.from_u8(1) == FilePriority.Low
+    assert FilePriority.from_u8(2) == FilePriority.Normal
+    assert FilePriority.from_u8(3) == FilePriority.High
+    assert FilePriority.from_u8(255) == FilePriority.Normal
+    assert FilePriority.Skip.next().next().next().next() == FilePriority.Skip
+}
+
+test "global limit 0 gives unlimited (0) to every torrent" {
+    let inputs = [
+        AllocInput { active: true, weight: 1, cap: .None },
+        AllocInput { active: true, weight: 4, cap: .Some(500) },
+        AllocInput { active: false, weight: 2, cap: .None },
+    ]
+    assert allocate_limits(0, inputs) == [0u64, 0u64, 0u64]
+    assert allocate_limits(1000, []) == []
+}
+
+test "proportional 1:2:4 split across unconstrained active torrents" {
+    let inputs = [
+        AllocInput { active: true, weight: Priority.Low.weight(), cap: .None },
+        AllocInput { active: true, weight: Priority.Normal.weight(), cap: .None },
+        AllocInput { active: true, weight: Priority.High.weight(), cap: .None },
+    ]
+    // 7000 split 1 : 2 : 4 -> 1000, 2000, 4000
+    assert allocate_limits(7000, inputs) == [1000u64, 2000u64, 4000u64]
+}
+
+test "inactive and zero-demand torrents get 0 and share goes to active ones" {
+    let inputs = [
+        AllocInput { active: false, weight: 4, cap: .None },
+        AllocInput { active: true, weight: 1, cap: .None },
+        AllocInput { active: true, weight: 2, cap: .None },
+        AllocInput { active: true, weight: 4, cap: .Some(0) },
+    ]
+    assert allocate_limits(3000, inputs) == [0u64, 1000u64, 2000u64, 0u64]
+}
+
+test "unused share from capped torrents redistributes proportionally (1:2:4)" {
+    // Total 7000: nominal 1:2:4 would be 1000, 2000, 4000.
+    // High (weight 4) can only use 1000; remaining 6000 splits 1:2 -> 2000, 4000.
+    let inputs = [
+        AllocInput { active: true, weight: 1, cap: .None },
+        AllocInput { active: true, weight: 2, cap: .None },
+        AllocInput { active: true, weight: 4, cap: .Some(1000) },
+    ]
+    assert allocate_limits(7000, inputs) == [2000u64, 4000u64, 1000u64]
+}
+
+test "cascading caps redistribute unused bandwidth over multiple rounds" {
+    // Total 10000 across weights [1, 2, 4, 4]:
+    // Round 1 nominal: [909, 1818, 3636, 3636]. Entry 3 capped at 500 -> rem 9500 over [1, 2, 4].
+    // Round 2 nominal: [1357, 2714, 5428]. Entry 2 capped at 2500 -> rem 7000 over [1, 2].
+    // Round 3 nominal: [2333, 4666] + 1 remainder -> [2333, 4667].
+    let inputs = [
+        AllocInput { active: true, weight: 1, cap: .None },
+        AllocInput { active: true, weight: 2, cap: .None },
+        AllocInput { active: true, weight: 4, cap: .Some(2500) },
+        AllocInput { active: true, weight: 4, cap: .Some(500) },
+    ]
+    let got = allocate_limits(10000, inputs)
+    assert got == [2333u64, 4667u64, 2500u64, 500u64]
+    let sum: u64 = 0
+    for v in got { sum += v }
+    assert sum == 10000
+}
+
+test "all torrents capped below global limit never exceed their caps or global limit" {
+    let inputs = [
+        AllocInput { active: true, weight: 1, cap: .Some(100) },
+        AllocInput { active: true, weight: 2, cap: .Some(250) },
+        AllocInput { active: true, weight: 4, cap: .Some(400) },
+    ]
+    assert allocate_limits(5000, inputs) == [100u64, 250u64, 400u64]
+}
+
+test "estimate_demand detects saturation vs spare capacity" {
+    assert estimate_demand(1000, 0).is_none()
+    // >= 85% of 100_000 -> unbounded
+    assert estimate_demand(85000, 100000).is_none()
+    assert estimate_demand(100000, 100000).is_none()
+    // < 85% -> observed + headroom
+    assert estimate_demand(40000, 100000) == .Some(56384)
+    assert estimate_demand(0, 100000) == .Some(DEMAND_HEADROOM_MIN)
+}
+
+test "property: allocation never overflows, never exceeds global limit or caps, and conserves budget" {
+    verify.property(seed: 713, trials: 200) { mut t =>
+        let global = 1 + t.pick(100000000)
+        let n = 1 + t.pick(24)
+        let inputs: Vec<AllocInput> = []
+        for _ in 0..n {
+            let active = t.pick(2) == 1
+            let p_idx = t.pick(3)
+            let weight = if p_idx == 0 { 1u64 } else if p_idx == 1 { 2u64 } else { 4u64 }
+            let cap: Option<u64> = if t.pick(2) == 0 { .None } else { .Some(t.pick(20000000)) }
+            inputs.push(AllocInput { active, weight, cap })
+        }
+        let out = allocate_limits(global, inputs.view_of())
+        if out.len() != n { return false }
+        let sum: u64 = 0
+        let unbounded = false
+        let cap_sum: u64 = 0
+        for i in 0..n {
+            sum += out[i]
+            if !inputs[i].active {
+                if out[i] != 0 { return false }
+            } else {
+                match inputs[i].cap {
+                    .None => unbounded = true,
+                    .Some(c) => {
+                        if out[i] > c { return false }
+                        cap_sum = cap_sum.saturating_add(c)
+                    }
+                }
+            }
+        }
+        if sum > global { return false }
+        if unbounded { sum == global } else { sum == std.num.min(global, cap_sum) }
+    }
+}

@@ -1,0 +1,679 @@
+/// UPnP Internet Gateway Device (IGD): SSDP discovery, device description XML, and SOAP control.
+///
+/// Security: both SSDP `LOCATION` and the resolved XML `controlURL` must use `http`/`https`
+/// without userinfo and have an IP literal host strictly matching the SSDP packet's `source_ip`,
+/// preventing a hostile LAN responder from redirecting the client to arbitrary hosts. XML input
+/// size, nesting depth, and token counts are strictly bounded.
+namespace bt.lan
+
+pub const SSDP_MULTICAST_V4: [u8; 4] = [239u8, 255u8, 255u8, 250u8]
+pub const SSDP_MULTICAST_V4_STR: str = "239.255.255.250:1900"
+pub const SSDP_PORT: u16 = 1900u16
+
+pub const UPNP_ST_IGD1: str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+pub const UPNP_ST_IGD2: str = "urn:schemas-upnp-org:device:InternetGatewayDevice:2"
+pub const UPNP_ST_WANIP1: str = "urn:schemas-upnp-org:service:WANIPConnection:1"
+pub const UPNP_ST_WANIP2: str = "urn:schemas-upnp-org:service:WANIPConnection:2"
+pub const UPNP_ST_WANPPP1: str = "urn:schemas-upnp-org:service:WANPPPConnection:1"
+
+pub const UPNP_MAX_SSDP_BYTES: u64 = 8192
+pub const UPNP_MAX_XML_BYTES: u64 = 262144
+pub const UPNP_MAX_XML_DEPTH: u64 = 32
+pub const UPNP_MAX_XML_TOKENS: u64 = 16384
+priv const UPNP_MAX_HEADERS: u64 = 128
+
+/// Parsed SSDP `200 OK` unicast discovery response.
+@derive(Eq, Show)
+pub struct SsdpResponse {
+    pub location: str,
+    pub st: str,
+    pub usn: Option<str>,
+}
+
+/// Discovered UPnP IGD WAN connection service and validated control URL.
+@derive(Eq, Show)
+pub struct UpnpService {
+    pub service_type: str,
+    pub control_url: str,
+}
+
+/// SOAP 1.1 POST request metadata and XML body ready for an HTTP client.
+@derive(Eq, Show)
+pub struct SoapRequest {
+    pub soap_action: str,
+    pub content_type: str,
+    pub body: str,
+}
+
+/// Standard UPnP IGD SOAP error codes.
+@derive(Copy, Eq, Show)
+pub enum UpnpFaultCode {
+    InvalidArgs,
+    ActionFailed,
+    NoSuchEntry,
+    ConflictInMappingEntry,
+    OnlyPermanentLeases,
+    RemoteHostOnlyWildcard,
+    ExternalPortOnlyWildcard,
+    Other { code: u16 },
+}
+
+pub fn UpnpFaultCode.from_u16(code: u16) -> UpnpFaultCode {
+    match code {
+        402u16 => UpnpFaultCode.InvalidArgs,
+        501u16 => UpnpFaultCode.ActionFailed,
+        714u16 => UpnpFaultCode.NoSuchEntry,
+        718u16 => UpnpFaultCode.ConflictInMappingEntry,
+        725u16 => UpnpFaultCode.OnlyPermanentLeases,
+        726u16 => UpnpFaultCode.RemoteHostOnlyWildcard,
+        727u16 => UpnpFaultCode.ExternalPortOnlyWildcard,
+        _ => UpnpFaultCode.Other { code },
+    }
+}
+
+pub fn UpnpFaultCode.code(c: UpnpFaultCode) -> u16 {
+    match c {
+        .InvalidArgs => 402u16,
+        .ActionFailed => 501u16,
+        .NoSuchEntry => 714u16,
+        .ConflictInMappingEntry => 718u16,
+        .OnlyPermanentLeases => 725u16,
+        .RemoteHostOnlyWildcard => 726u16,
+        .ExternalPortOnlyWildcard => 727u16,
+        .Other { code } => code,
+    }
+}
+
+/// Parsed SOAP reply from a UPnP IGD router.
+@derive(Eq, Show)
+pub enum UpnpSoapReply {
+    AddPortMappingOk,
+    DeletePortMappingOk,
+    ExternalIp { ip: std.sys.IpAddr },
+    Fault { code: UpnpFaultCode, description: str },
+}
+
+/// Errors from SSDP, device description XML, URL safety checks, or SOAP reply parsing.
+@derive(Copy, Eq, Show)
+pub enum UpnpError {
+    TooLarge,
+    BadLineEnding,
+    BadStatusLine,
+    BadHeader,
+    TooManyHeaders,
+    MissingLocation,
+    MissingSt,
+    UnsafeUrl,
+    HostMismatch,
+    XmlMalformed,
+    XmlDepthExceeded,
+    ServiceNotFound,
+    InvalidResponse,
+}
+
+priv fn has_ctrl(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn has_ctrl_bytes(bs: [u8]) -> bool {
+    for b in bs {
+        if (b < 0x20u8 && b != '\t') || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+/// Builds an SSDP `M-SEARCH` multicast request for `st` with `MX` clamped to `1..=5`.
+pub fn build_msearch(st: str, mx_s: u8) -> str fails { UpnpError } {
+    if st.is_empty() || has_ctrl(st) { fail UpnpError.BadHeader }
+    let mx: u8 = if mx_s == 0u8 { 1u8 } else if mx_s > 5u8 { 5u8 } else { mx_s }
+    let out = std.bytes.Bytes.with_capacity(160 + st.len())
+    out.push_str("M-SEARCH * HTTP/1.1\r\n")
+    out.push_str("HOST: 239.255.255.250:1900\r\n")
+    out.push_str("MAN: \"ssdp:discover\"\r\n")
+    out.push_str("MX: ")
+    out.push_u64(mx.to_u64())
+    out.push_str("\r\nST: ")
+    out.push_str(st)
+    out.push_str("\r\n\r\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail UpnpError.BadHeader,
+    }
+}
+
+priv fn upnp_next_line(bs: [u8], at: u64) -> ([u8], u64) from { bs } fails { UpnpError } {
+    let lf = std.bytes.find_byte(bs, at, bs.len(), '\n')
+    if lf == bs.len() { fail UpnpError.BadLineEnding }
+    if lf == at || bs[lf - 1] != '\r' { fail UpnpError.BadLineEnding }
+    let cr = std.bytes.find_byte(bs, at, lf - 1, '\r')
+    if cr < lf - 1 { fail UpnpError.BadLineEnding }
+    (bs[at..(lf - 1)], lf + 1)
+}
+
+priv fn upnp_trim_ows(bs: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b: u64 = bs.len()
+    while a < b && (bs[a] == ' ' || bs[a] == '\t') { a += 1 }
+    while b > a && (bs[b - 1] == ' ' || bs[b - 1] == '\t') { b -= 1 }
+    bs[a..b]
+}
+
+priv fn upnp_valid_header_name(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for b in name {
+        if b <= 0x20u8 || b >= 0x7fu8 || b == ':' { return false }
+    }
+    true
+}
+
+priv fn check_lan_authority(raw_url: str) fails { UpnpError } {
+    let bs: [u8] = raw_url
+    let colon = std.bytes.find_byte(bs, 0, bs.len(), ':')
+    if colon == 0 || colon + 3 > bs.len() || bs[colon + 1] != '/' || bs[colon + 2] != '/' {
+        fail UpnpError.UnsafeUrl
+    }
+    let auth_start = colon + 3
+    if auth_start >= bs.len() || bs[auth_start] == '/' || bs[auth_start] == '?' || bs[auth_start] == '#' {
+        fail UpnpError.UnsafeUrl
+    }
+    let auth_end = bs.len()
+    for i in auth_start..bs.len() {
+        let c = bs[i]
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if std.bytes.find_byte(bs, auth_start, auth_end, '@') < auth_end {
+        fail UpnpError.UnsafeUrl
+    }
+}
+
+/// Validates that `raw_url` is `http`/`https`, has no userinfo or fragment, and has an IP
+/// literal host matching `expected_ip`. Returns the canonical URL string.
+pub fn validate_lan_url(raw_url: str, expected_ip: std.sys.IpAddr) -> str fails { UpnpError } {
+    if raw_url.is_empty() || has_ctrl(raw_url) { fail UpnpError.UnsafeUrl }
+    check_lan_authority(raw_url)?
+    let parsed = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => fail UpnpError.UnsafeUrl,
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail UpnpError.UnsafeUrl
+    }
+    if parsed.userinfo.len() > 0 || parsed.fragment.is_some() {
+        fail UpnpError.UnsafeUrl
+    }
+    let h = parsed.host
+    if h.is_empty() { fail UpnpError.UnsafeUrl }
+    let bare_host: str = if h.len() >= 2 && h.byte(0) == '[' && h.byte(h.len() - 1) == ']' {
+        h[1..(h.len() - 1)]
+    } else {
+        h
+    }
+    let parsed_ip = try {
+        std.sys.IpAddr.parse(bare_host)?
+    } catch {
+        std.Malformed { .. } => fail UpnpError.HostMismatch,
+    }
+    if parsed_ip != expected_ip {
+        fail UpnpError.HostMismatch
+    }
+    parsed.href()
+}
+
+/// Parses an SSDP unicast response (`200 OK`), validating `LOCATION` against `source_ip`.
+pub fn parse_ssdp_response(pkt: [u8], source_ip: std.sys.IpAddr) -> SsdpResponse fails { UpnpError } {
+    if pkt.len() > UPNP_MAX_SSDP_BYTES { fail UpnpError.TooLarge }
+    let (status_line, pos) = upnp_next_line(pkt, 0)?
+    let ok11: [u8] = "HTTP/1.1 200"
+    let ok10: [u8] = "HTTP/1.0 200"
+    let status_ok = (status_line.len() >= 12 && std.bytes.eq_ignore_ascii_case(status_line, 0, 12, "HTTP/1.1 200"))
+        || (status_line.len() >= 12 && std.bytes.eq_ignore_ascii_case(status_line, 0, 12, "HTTP/1.0 200"))
+    let _ = ok11
+    let _ = ok10
+    if !status_ok || (status_line.len() > 12 && status_line[12] != ' ') {
+        fail UpnpError.BadStatusLine
+    }
+
+    let location: Option<str> = .None
+    let st: Option<str> = .None
+    let usn: Option<str> = .None
+    let header_count: u64 = 0
+
+    loop {
+        if pos >= pkt.len() { fail UpnpError.BadLineEnding }
+        let (line, next_pos) = upnp_next_line(pkt, pos)?
+        pos = next_pos
+        if line.len() == 0 { break }
+
+        header_count += 1
+        if header_count > UPNP_MAX_HEADERS { fail UpnpError.TooManyHeaders }
+
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon == line.len() { fail UpnpError.BadHeader }
+        let name = line[0..colon]
+        if !upnp_valid_header_name(name) { fail UpnpError.BadHeader }
+        let val = upnp_trim_ows(line[(colon + 1)..line.len()])
+        if has_ctrl_bytes(val) { fail UpnpError.BadHeader }
+
+        let val_str = try {
+            std.text.from_utf8_slice(val)?
+        } catch {
+            std.Malformed { .. } => fail UpnpError.BadHeader,
+        }
+
+        if name.len() == 8 && std.bytes.eq_ignore_ascii_case(name, 0, 8, "location") {
+            if location.is_none() { location = .Some(val_str) }
+        } else if name.len() == 2 && std.bytes.eq_ignore_ascii_case(name, 0, 2, "st") {
+            if st.is_none() { st = .Some(val_str) }
+        } else if name.len() == 3 && std.bytes.eq_ignore_ascii_case(name, 0, 3, "usn") {
+            if usn.is_none() { usn = .Some(val_str) }
+        }
+    }
+
+    let .Some(raw_loc) = location else { fail UpnpError.MissingLocation }
+    let .Some(st_val) = st else { fail UpnpError.MissingSt }
+    let safe_loc = validate_lan_url(raw_loc, source_ip)?
+
+    SsdpResponse {
+        location: safe_loc,
+        st: st_val,
+        usn,
+    }
+}
+
+priv fn service_priority(st: str) -> u8 {
+    if st == UPNP_ST_WANIP2 { 3u8 }
+    else if st == UPNP_ST_WANIP1 { 2u8 }
+    else if st == UPNP_ST_WANPPP1 { 1u8 }
+    else { 0u8 }
+}
+
+priv fn xml_scanner_new() -> xml.Scanner {
+    xml.Scanner.with_options(xml.Options {
+        max_token_bytes: 65536,
+        max_attributes: 256,
+        max_buffer_bytes: UPNP_MAX_XML_BYTES,
+        reject_duplicate_attrs: true,
+    })
+}
+
+priv fn resolve_control_url(base_url: str, raw_ctrl: str, source_ip: std.sys.IpAddr) -> str fails { UpnpError } {
+    if raw_ctrl.is_empty() || has_ctrl(raw_ctrl) { fail UpnpError.UnsafeUrl }
+    let resolved = try {
+        std.url.resolve(base_url, raw_ctrl)?
+    } catch {
+        std.Malformed { .. } => fail UpnpError.UnsafeUrl,
+    }
+    validate_lan_url(resolved.href(), source_ip)?
+}
+
+priv fn resolve_service_control_url(
+    url_base: Option<str>,
+    safe_loc: str,
+    raw_ctrl: str,
+    source_ip: std.sys.IpAddr,
+) -> str fails { UpnpError } {
+    if url_base is .Some(ub) {
+        let resolved_base = try {
+            std.url.resolve(safe_loc, ub)?
+        } catch {
+            std.Malformed { .. } => fail UpnpError.UnsafeUrl,
+        }
+        return resolve_control_url(resolved_base.href(), raw_ctrl, source_ip)?
+    }
+    resolve_control_url(safe_loc, raw_ctrl, source_ip)?
+}
+
+/// Parses a UPnP IGD device description XML document, finding the best WAN connection service
+/// (`WANIPConnection:2`, `WANIPConnection:1`, or `WANPPPConnection:1`), resolving its
+/// `controlURL` against `<URLBase>` or `location_url`, and rejecting any URL whose host does
+/// not equal `source_ip`.
+pub fn parse_device_description(
+    xml_bytes: [u8],
+    location_url: str,
+    source_ip: std.sys.IpAddr,
+) -> UpnpService fails { UpnpError } {
+    if xml_bytes.len() > UPNP_MAX_XML_BYTES { fail UpnpError.TooLarge }
+    let safe_loc = validate_lan_url(location_url, source_ip)?
+
+    let s = xml_scanner_new()
+    try {
+        s.try_push(xml_bytes)?
+    } catch {
+        xml.Error.TooLarge { .. } => fail UpnpError.TooLarge,
+        _ => fail UpnpError.XmlMalformed,
+    }
+    s.finish()
+
+    let depth: u64 = 0
+    let tokens: u64 = 0
+    let url_base: Option<str> = .None
+    let in_service = false
+    let service_depth: u64 = 0
+    let capture: u8 = 0u8 // 1 = URLBase, 2 = serviceType, 3 = controlURL
+    let text_acc = std.bytes.Bytes.new()
+    let cur_st: Option<str> = .None
+    let cur_ctrl: Option<str> = .None
+
+    let best_prio: u8 = 0u8
+    let best_st: Option<str> = .None
+    let best_ctrl: Option<str> = .None
+
+    loop {
+        let step = try {
+            s.next()?
+        } catch {
+            xml.Error.TooLarge { .. } => fail UpnpError.TooLarge,
+            _ => fail UpnpError.XmlMalformed,
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                tokens += 1
+                if tokens > UPNP_MAX_XML_TOKENS { fail UpnpError.TooLarge }
+                let buf = s.buffer()
+
+                match token.kind {
+                    .StartTag => {
+                        depth += 1
+                        if depth > UPNP_MAX_XML_DEPTH { fail UpnpError.XmlDepthExceeded }
+                        if token.named(buf, "service") && !in_service {
+                            in_service = true
+                            service_depth = depth
+                            cur_st = .None
+                            cur_ctrl = .None
+                        } else if token.named(buf, "URLBase") && depth <= 2 && url_base.is_none() {
+                            capture = 1u8
+                            text_acc.clear()
+                        } else if in_service && depth == service_depth + 1 {
+                            if token.named(buf, "serviceType") {
+                                capture = 2u8
+                                text_acc.clear()
+                            } else if token.named(buf, "controlURL") {
+                                capture = 3u8
+                                text_acc.clear()
+                            }
+                        }
+                    },
+                    .EmptyTag => {
+                        if depth + 1 > UPNP_MAX_XML_DEPTH { fail UpnpError.XmlDepthExceeded }
+                    },
+                    .EndTag => {
+                        if depth == 0 { fail UpnpError.XmlMalformed }
+                        if capture == 1u8 && token.named(buf, "URLBase") {
+                            let val = xml.decode(text_acc.view_of()).trim()
+                            if !val.is_empty() { url_base = .Some(val) }
+                            capture = 0u8
+                        } else if capture == 2u8 && token.named(buf, "serviceType") {
+                            let val = xml.decode(text_acc.view_of()).trim()
+                            cur_st = .Some(val)
+                            capture = 0u8
+                        } else if capture == 3u8 && token.named(buf, "controlURL") {
+                            let val = xml.decode(text_acc.view_of()).trim()
+                            cur_ctrl = .Some(val)
+                            capture = 0u8
+                        } else if in_service && depth == service_depth && token.named(buf, "service") {
+                            in_service = false
+                            let st_opt = cur_st
+                            cur_st = .None
+                            if st_opt is .Some(st) {
+                                let prio = service_priority(st)
+                                if prio > 0u8 {
+                                    let .Some(raw_c) = cur_ctrl else { fail UpnpError.InvalidResponse }
+                                    let resolved_ctrl = resolve_service_control_url(url_base, safe_loc, raw_c, source_ip)?
+                                    if prio > best_prio {
+                                        best_prio = prio
+                                        best_st = .Some(move st)
+                                        best_ctrl = .Some(resolved_ctrl)
+                                    }
+                                }
+                            }
+                        }
+                        depth -= 1
+                    },
+                    .Text | .Cdata => {
+                        if capture != 0u8 {
+                            if text_acc.len() + token.content(buf).len() > 8192 {
+                                fail UpnpError.TooLarge
+                            }
+                            text_acc.push_bytes(token.content(buf))
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => (),
+                }
+            },
+        }
+    }
+
+    if depth != 0 { fail UpnpError.XmlMalformed }
+    let .Some(service_type) = best_st else { fail UpnpError.ServiceNotFound }
+    let .Some(control_url) = best_ctrl else { fail UpnpError.ServiceNotFound }
+    UpnpService { service_type, control_url }
+}
+
+priv fn proto_str(proto: TransportProto) -> str {
+    match proto {
+        .Tcp => "TCP",
+        .Udp => "UDP",
+    }
+}
+
+priv fn build_soap_envelope(service_type: str, action: str, inner_xml: str) -> SoapRequest {
+    let body = std.bytes.Bytes.with_capacity(320 + service_type.len() + inner_xml.len())
+    body.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n")
+    body.push_str("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">")
+    body.push_str("<s:Body><u:")
+    body.push_str(action)
+    body.push_str(" xmlns:u=\"")
+    xml.escape_attr(mut body, service_type)
+    body.push_str("\">")
+    body.push_str(inner_xml)
+    body.push_str("</u:")
+    body.push_str(action)
+    body.push_str("></s:Body></s:Envelope>")
+
+    let body_str = (try body.to_str()).ok() ?? ""
+    SoapRequest {
+        soap_action: "\"$service_type#$action\"",
+        content_type: "text/xml; charset=\"utf-8\"",
+        body: body_str,
+    }
+}
+
+/// Builds a SOAP `AddPortMapping` request with XML-escaped string arguments.
+pub fn build_add_port_mapping(
+    service_type: str,
+    external_port: u16,
+    internal_port: u16,
+    proto: TransportProto,
+    internal_client: str,
+    description: str,
+    lease_duration_s: u32,
+) -> SoapRequest {
+    let inner = std.bytes.Bytes.with_capacity(256 + internal_client.len() + description.len())
+    inner.push_str("<NewRemoteHost></NewRemoteHost>")
+    inner.push_str("<NewExternalPort>")
+    inner.push_u64(external_port.to_u64())
+    inner.push_str("</NewExternalPort><NewProtocol>")
+    inner.push_str(proto_str(proto))
+    inner.push_str("</NewProtocol><NewInternalPort>")
+    inner.push_u64(internal_port.to_u64())
+    inner.push_str("</NewInternalPort><NewInternalClient>")
+    xml.escape_text(mut inner, internal_client)
+    inner.push_str("</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>")
+    xml.escape_text(mut inner, description)
+    inner.push_str("</NewPortMappingDescription><NewLeaseDuration>")
+    inner.push_u64(lease_duration_s.to_u64())
+    inner.push_str("</NewLeaseDuration>")
+    let inner_str = (try inner.to_str()).ok() ?? ""
+    build_soap_envelope(service_type, "AddPortMapping", inner_str)
+}
+
+/// Builds a SOAP `DeletePortMapping` request.
+pub fn build_delete_port_mapping(
+    service_type: str,
+    external_port: u16,
+    proto: TransportProto,
+) -> SoapRequest {
+    let inner = std.bytes.Bytes.with_capacity(128)
+    inner.push_str("<NewRemoteHost></NewRemoteHost><NewExternalPort>")
+    inner.push_u64(external_port.to_u64())
+    inner.push_str("</NewExternalPort><NewProtocol>")
+    inner.push_str(proto_str(proto))
+    inner.push_str("</NewProtocol>")
+    let inner_str = (try inner.to_str()).ok() ?? ""
+    build_soap_envelope(service_type, "DeletePortMapping", inner_str)
+}
+
+/// Builds a SOAP `GetExternalIPAddress` request.
+pub fn build_get_external_ip_address(service_type: str) -> SoapRequest {
+    build_soap_envelope(service_type, "GetExternalIPAddress", "")
+}
+
+priv fn parse_u16_strict(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    if v > 65535 { .None } else { .Some(v.to_u16()) }
+}
+
+/// Parses a UPnP SOAP reply (`AddPortMappingResponse`, `DeletePortMappingResponse`,
+/// `GetExternalIPAddressResponse`, or `Fault` with `UPnPError`).
+pub fn parse_soap_reply(xml_bytes: [u8]) -> UpnpSoapReply fails { UpnpError } {
+    if xml_bytes.len() > UPNP_MAX_XML_BYTES { fail UpnpError.TooLarge }
+
+    let s = xml_scanner_new()
+    try {
+        s.try_push(xml_bytes)?
+    } catch {
+        xml.Error.TooLarge { .. } => fail UpnpError.TooLarge,
+        _ => fail UpnpError.XmlMalformed,
+    }
+    s.finish()
+
+    let depth: u64 = 0
+    let tokens: u64 = 0
+    let kind: u8 = 0u8 // 1 = AddOk, 2 = DeleteOk, 3 = GetExtIp, 4 = Fault
+    let capture: u8 = 0u8 // 1 = NewExternalIPAddress, 2 = errorCode, 3 = errorDescription, 4 = faultstring
+    let text_acc = std.bytes.Bytes.new()
+    let ext_ip_str: Option<str> = .None
+    let err_code: Option<u16> = .None
+    let err_desc: Option<str> = .None
+    let fault_str: Option<str> = .None
+
+    loop {
+        let step = try {
+            s.next()?
+        } catch {
+            xml.Error.TooLarge { .. } => fail UpnpError.TooLarge,
+            _ => fail UpnpError.XmlMalformed,
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                tokens += 1
+                if tokens > UPNP_MAX_XML_TOKENS { fail UpnpError.TooLarge }
+                let buf = s.buffer()
+
+                match token.kind {
+                    .StartTag => {
+                        depth += 1
+                        if depth > UPNP_MAX_XML_DEPTH { fail UpnpError.XmlDepthExceeded }
+                        if token.named(buf, "AddPortMappingResponse") {
+                            kind = 1u8
+                        } else if token.named(buf, "DeletePortMappingResponse") {
+                            kind = 2u8
+                        } else if token.named(buf, "GetExternalIPAddressResponse") {
+                            kind = 3u8
+                        } else if token.named(buf, "Fault") {
+                            kind = 4u8
+                        } else if token.named(buf, "NewExternalIPAddress") {
+                            capture = 1u8
+                            text_acc.clear()
+                        } else if token.named(buf, "errorCode") {
+                            capture = 2u8
+                            text_acc.clear()
+                        } else if token.named(buf, "errorDescription") {
+                            capture = 3u8
+                            text_acc.clear()
+                        } else if token.named(buf, "faultstring") {
+                            capture = 4u8
+                            text_acc.clear()
+                        }
+                    },
+                    .EmptyTag => {
+                        if depth + 1 > UPNP_MAX_XML_DEPTH { fail UpnpError.XmlDepthExceeded }
+                        if token.named(buf, "AddPortMappingResponse") { kind = 1u8 }
+                        else if token.named(buf, "DeletePortMappingResponse") { kind = 2u8 }
+                    },
+                    .EndTag => {
+                        if depth == 0 { fail UpnpError.XmlMalformed }
+                        if capture == 1u8 && token.named(buf, "NewExternalIPAddress") {
+                            ext_ip_str = .Some(xml.decode(text_acc.view_of()).trim())
+                            capture = 0u8
+                        } else if capture == 2u8 && token.named(buf, "errorCode") {
+                            let code_str = xml.decode(text_acc.view_of()).trim()
+                            err_code = parse_u16_strict(code_str)
+                            capture = 0u8
+                        } else if capture == 3u8 && token.named(buf, "errorDescription") {
+                            err_desc = .Some(xml.decode(text_acc.view_of()).trim())
+                            capture = 0u8
+                        } else if capture == 4u8 && token.named(buf, "faultstring") {
+                            fault_str = .Some(xml.decode(text_acc.view_of()).trim())
+                            capture = 0u8
+                        }
+                        depth -= 1
+                    },
+                    .Text | .Cdata => {
+                        if capture != 0u8 {
+                            if text_acc.len() + token.content(buf).len() > 4096 {
+                                fail UpnpError.TooLarge
+                            }
+                            text_acc.push_bytes(token.content(buf))
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => (),
+                }
+            },
+        }
+    }
+
+    if depth != 0 { fail UpnpError.XmlMalformed }
+
+    match kind {
+        1u8 => UpnpSoapReply.AddPortMappingOk,
+        2u8 => UpnpSoapReply.DeletePortMappingOk,
+        3u8 => {
+            let .Some(ip_s) = ext_ip_str else { fail UpnpError.InvalidResponse }
+            let ip = try {
+                std.sys.IpAddr.parse(ip_s)?
+            } catch {
+                std.Malformed { .. } => fail UpnpError.InvalidResponse,
+            }
+            UpnpSoapReply.ExternalIp { ip }
+        },
+        4u8 => {
+            let .Some(code_u16) = err_code else { fail UpnpError.InvalidResponse }
+            let desc = err_desc ?? (fault_str ?? "")
+            UpnpSoapReply.Fault {
+                code: UpnpFaultCode.from_u16(code_u16),
+                description: desc,
+            }
+        },
+        _ => fail UpnpError.InvalidResponse,
+    }
+}

@@ -1,0 +1,151 @@
+/// What one run leaves for the next: which pieces are good, the metadata of magnet links, and the
+/// DHT nodes that answered. All of it only saves time, so a database that cannot be read is
+/// ignored and the work done again.
+namespace bt.engine
+
+/// Everything needed to start moving a torrent's data.
+struct Plan {
+    meta: bt.metainfo.TorrentMeta,
+    layout: bt.storage.Layout,
+    have: Vec<bool>,
+    /// Totals from earlier runs.
+    uploaded: u64,
+    downloaded: u64,
+}
+
+/// One consistent picture of a running torrent, to be written by another thread.
+struct Snapshot {
+    info_hash: [u8; 20],
+    piece_count: u64,
+    bits: Vec<u8>,
+    /// Pieces finished since the last snapshot, which may not be durable yet.
+    fresh: Vec<u64>,
+    uploaded: u64,
+    downloaded: u64,
+    /// Sent only the first time; they never change.
+    raw_info: Option<Vec<u8>>,
+    trackers: Vec<str>,
+    dht: Option<bt.resume.Dht>,
+}
+
+/// Where the database is, and the key for its in-memory tables.
+struct Shelf { path: str, key: [u8; 16] }
+
+fn Shelf.new(path: str) -> Shelf needs { std.sys.Random } fails { std.sys.IoError } {
+    let entropy = random(16)?
+    let key = [0u8; 16]
+    for i in 0..16 { key[i] = entropy[i] }
+    Shelf { path: path.clone(), key }
+}
+
+/// Opened for each use, so several programs can share one database.
+priv fn Shelf.open(s: Shelf) -> bt.resume.Store needs { std.sys.Fs } fails { bt.resume.Error } {
+    bt.resume.Store.open(s.path, std.crypto.SipKey.from_bytes(s.key))?
+}
+
+fn Shelf.info(s: Shelf, info_hash: [u8; 20]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if s.path.is_empty() { return .None }
+    let found = try {
+        let store = s.open()?
+        defer bt.resume.Store.close(move store)
+        store.load_info(info_hash)?
+    }
+    if move found is .Ok(v) { v } else { .None }
+}
+
+fn Shelf.progress(s: Shelf, meta: bt.metainfo.TorrentMeta) -> Option<bt.resume.Saved> needs { std.sys.Fs } {
+    if s.path.is_empty() { return .None }
+    let found = try {
+        let store = s.open()?
+        defer bt.resume.Store.close(move store)
+        store.load(meta.info_hash, meta.piece_count())?
+    }
+    if move found is .Ok(v) { v } else { .None }
+}
+
+fn Shelf.dht(s: Shelf) -> Option<bt.resume.Dht> needs { std.sys.Fs } {
+    if s.path.is_empty() { return .None }
+    let found = try {
+        let store = s.open()?
+        defer bt.resume.Store.close(move store)
+        store.load_dht()?
+    }
+    if move found is .Ok(v) { v } else { .None }
+}
+
+/// Makes the fresh pieces durable, then records them. Answers what went wrong, if anything.
+fn Shelf.keep(s: Shelf, layout: bt.storage.Layout, move shot: Snapshot) -> Option<str> needs { std.sys.Fs } {
+    if s.path.is_empty() { return .None }
+    let ready = try {
+        bt.storage.sync_pieces(layout, shot.fresh)?
+        std.sys.Fs.make_dir_all(std.path.parent(s.path) catch { std.NotFound { .. } => "." })?
+    }
+    if ready is .Err(e) { return .Some(io_text(e)) }
+    // Taken after the sync. A write that lands later changes the file's time again, and the next
+    // start then checks that file instead of trusting us.
+    let stamps = [bt.resume.Stamp { length: 0, mtime: 0 } for _ in 0..0]
+    for f in bt.storage.stamps(layout) {
+        stamps.push(if f is .Some(st) { bt.resume.Stamp { length: st.length, mtime: st.mtime } } else { bt.resume.Stamp { length: std.u64.MAX, mtime: 0 } })
+    }
+    try {
+        let store = s.open()?
+        defer bt.resume.Store.close(move store)
+        if shot.dht is .Some(d) { store.save_dht(d)? }
+        if shot.raw_info is .Some(raw) {
+            store.save(shot.info_hash, bt.resume.Saved {
+                piece_count: shot.piece_count,
+                bits: shot.bits.clone(),
+                uploaded: shot.uploaded,
+                downloaded: shot.downloaded,
+                stamps,
+                raw_info: raw.clone(),
+                trackers: shot.trackers.clone(),
+            })?
+        } else {
+            store.save_progress(shot.info_hash, shot.bits, shot.uploaded, shot.downloaded, stamps)?
+        }
+        Option<str>.None
+    } catch { e => .Some("${s.path}: ${std.text.show(e)}") }
+}
+
+/// Works out what is on disk, reading only what changed since `shelf` was last written, and makes
+/// every file ready for writing.
+fn new_plan(move meta: bt.metainfo.TorrentMeta, root: str, shelf: Shelf) -> Plan needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let layout = new_layout(meta, root)
+    let count = layout.piece_count()
+    let have: Vec<bool> = [false for _ in 0..count]
+    let known: Vec<u8> = []
+    let uploaded: u64 = 0
+    let downloaded: u64 = 0
+    if shelf.progress(meta) is .Some(old) {
+        uploaded = old.uploaded
+        downloaded = old.downloaded
+        known = still_known(layout, meta, old)
+        for i in 0..count { have[i] = bit(known, i) && bit(old.bits, i) }
+    }
+    let suspect = [i for i in 0..count if known.is_empty() || !bit(known, i)]
+    let found = recheck(layout, suspect)?
+    for i in 0..suspect.len() { have[suspect[i]] = found[i] }
+    let cache = bt.storage.FileCache.new(8)
+    defer bt.storage.FileCache.close(move cache)
+    bt.storage.prepare(layout, mut cache)?
+    Plan { meta, layout, have, uploaded, downloaded }
+}
+
+/// A bit for each piece whose files are all exactly as `old` left them, or nothing at all.
+fn still_known(layout: bt.storage.Layout, meta: bt.metainfo.TorrentMeta, old: bt.resume.Saved) -> Vec<u8> needs { std.sys.Fs } {
+    let count = layout.piece_count()
+    let all: Vec<u8> = [255u8 for _ in 0..(count + 7) / 8]
+    if count % 8 != 0 { all[count / 8] = 255u8 << (8 - count % 8).to_u8() }
+    let current: Vec<Option<bt.resume.Stamp>> = []
+    for f in bt.storage.stamps(layout) {
+        current.push(if f is .Some(st) { .Some(bt.resume.Stamp { length: st.length, mtime: st.mtime }) } else { .None })
+    }
+    let starts = [f.offset for f in meta.files]
+    let lengths = [f.length for f in meta.files]
+    let known = try bt.resume.trusted_bits(all, old.stamps, current, starts, lengths, meta.piece_length)
+    known.unwrap_or([])
+}
+
+/// Bit `i` of a bitfield as BEP 3 orders it.
+fn bit(bits: [u8], i: u64) -> bool { bits[i / 8] & (128u8 >> (i % 8).to_u8()) != 0 }

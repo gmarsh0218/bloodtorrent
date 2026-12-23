@@ -1,0 +1,138 @@
+namespace bt.metainfo
+
+test "Python and libtorrent vectors agree on both swarms, aligned pieces and file roots" {
+    let v1 = parse(std.enc.hex_decode_vec(FIXTURE_V1)?)?
+    assert std.enc.hex_str(v1.info_hash) == FIXTURE_V1_SHA1
+    assert std.enc.hex_str(v1.pieces) == FIXTURE_SHA1_PIECES
+    assert v1.info_hash_v2.is_none()
+    for hex in [FIXTURE_V2, FIXTURE_HYBRID] {
+        let m = parse(std.enc.hex_decode_vec(hex)?)?
+        let .Some(hash) = m.info_hash_v2 else { fail MetaError.HashMismatch }
+        if hex == FIXTURE_V2 {
+            assert std.enc.hex_32(hash.bytes) == FIXTURE_V2_SHA256
+            assert m.info_hash == truncated_hash(hash.bytes)
+            assert m.piece_hash(0).len() == 0
+        } else {
+            assert std.enc.hex_32(hash.bytes) == FIXTURE_HYBRID_SHA256
+            assert std.enc.hex_str(m.info_hash) == FIXTURE_HYBRID_SHA1
+            assert std.enc.hex_str(m.pieces) == FIXTURE_SHA1_PIECES
+        }
+        assert m.files.len() == 4 && m.files[0].pieces_root.is_none()
+        let roots = ["", FIXTURE_ROOT_1, FIXTURE_ROOT_2, FIXTURE_ROOT_3]
+        for i in 1..4 {
+            let .Some(root) = m.files[i].pieces_root else { fail MetaError.MissingField }
+            assert std.enc.hex_32(root.bytes) == roots[i]
+        }
+        assert m.piece_count() == 5 && m.missing_layers().is_empty()
+        assert m.piece_size(0) == 5 && m.piece_size(1) == 32768
+        assert m.piece_location(4) == .Some(PieceLocation { file: 3, offset: 65536, size: 3489 })
+        assert m.piece_location(5).is_none() && m.piece_sha256(std.u64.MAX).is_none()
+        let actual = std.bytes.Bytes.new()
+        for i in 0..5 {
+            let .Some(digest) = m.piece_sha256(i) else { fail MetaError.MissingField }
+            actual.push_bytes(digest)
+        }
+        assert std.enc.hex_str(actual) == FIXTURE_SHA256_PIECES
+    }
+}
+
+test "file and piece hashing reproduce the independent five-block fixture including its short tail" {
+    let data: Vec<u8> = [(i % 251).to_u8() for i in 0..69025]
+    let root = bt.hashtree.file_root(data) ?? [0u8; 32]
+    assert std.enc.hex_32(root) == FIXTURE_ROOT_3
+    let m = parse(std.enc.hex_decode_vec(FIXTURE_V2)?)?
+    for i in 2..5 {
+        let .Some(p) = m.piece_location(i) else { fail MetaError.BadPieceCount }
+        let piece = data.view_range(p.offset, p.offset + p.size)
+        assert bt.hashtree.piece_root(piece, m.piece_length, data.len()) == m.piece_sha256(i)
+    }
+    let proof = bt.hashtree.prove(m.files[3].piece_layer, 1, 2, 2, 1) ?? []
+    assert bt.hashtree.verify_proof(proof, 2, 2, 2, root)
+    proof[0] ^= 1
+    assert !bt.hashtree.verify_proof(proof, 2, 2, 2, root)
+}
+
+test "a magnet authenticates the entire digest and piece layers arrive separately" {
+    let m = parse(std.enc.hex_decode_vec(FIXTURE_V2)?)?
+    let link = parse_magnet("magnet:?xt=urn:btmh:1220$FIXTURE_V2_SHA256")?
+    let .Some(hash) = link.info_hash_v2 else { fail MetaError.MissingField }
+    let f = MetadataFetch.from_magnet(link)
+    let n = m.raw_info.len()
+    assert f.offer(1, n) && f.next_request(1, 0) == .Some(0)
+    assert f.data(1, 0, n, m.raw_info, 1) is .Complete { .. }
+    let pending = link.parse_info(m.raw_info, [])?
+    assert pending.missing_layers() == [3u64]
+    assert pending.piece_sha256(2).is_none()
+    assert pending.piece_sha256(0) == m.piece_sha256(0)
+    assert (try pending.install_layer(3, "")).is_err()
+    pending.install_layer(3, m.files[3].piece_layer)?
+    assert pending == m
+    let bad = hash.bytes
+    bad[31] ^= 1
+    assert (try parse_info(m.raw_info, bad, [])) == .Err(MetaError.HashMismatch)
+    link.info_hash_v2 = .Some(Sha256Hash { bytes: bad })
+    let liar = MetadataFetch.from_magnet(link)
+    assert liar.offer(1, n) && liar.next_request(1, 0) == .Some(0)
+    assert liar.data(1, 0, n, m.raw_info, 1) is .Pending
+}
+
+test "hybrid descriptions cannot disagree on order, padding, file size or either digest" {
+    let m = parse(std.enc.hex_decode_vec(FIXTURE_HYBRID)?)?
+    let link = parse_magnet("magnet:?xt=urn:btmh:1220$FIXTURE_HYBRID_SHA256&xt=urn:btih:$FIXTURE_HYBRID_SHA1")?
+    for i in 0..2 {
+        assert (try link.parse_info(m.raw_info, [])).is_ok() == (i == 0)
+        let f = MetadataFetch.from_magnet(link)
+        let n = m.raw_info.len()
+        assert f.offer(1, n) && f.next_request(1, 0) == .Some(0)
+        let result = f.data(1, 0, n, m.raw_info, 1)
+        assert (result is .Complete { .. }) == (i == 0)
+        link.info_hash[0] ^= 1
+    }
+    for (original, changed) in [("4:attr1:p", "4:attr1:x"), ("i32763e", "i32762e"), ("4:pathl1:b", "4:pathl1:z"), ("i5e4:path", "i6e4:path")] {
+        let hex = FIXTURE_HYBRID.replace(std.enc.hex_str(original), std.enc.hex_str(changed))
+        assert hex != FIXTURE_HYBRID
+        assert (try parse(std.enc.hex_decode_vec(hex)?)).is_err()
+    }
+}
+
+test "hostile file trees, malformed piece lengths and missing or corrupt layers fail" {
+    let bytes = std.enc.hex_decode_vec(FIXTURE_V2)?
+    for n in 0..bytes.len() { assert (try parse(bytes.view_of()[..n])).is_err() }
+    bytes[bytes.len() - 3] ^= 1
+    assert (try parse(bytes)) == .Err(MetaError.BadPieceLayer)
+    for tree in ["d0:d6:lengthi0eee", "d1:adee", "d2:..d0:d6:lengthi0eeee",
+        "d1:ad0:d6:lengthi0ee1:bdeee", "d1:ad0:d6:lengthi1eeee",
+        "d1:ad0:d6:lengthi0e11:pieces root1:xeee", "d1:ad0:d6:lengthi-1eeee"] {
+        let raw = "d4:infod9:file tree${tree}12:meta versioni2e4:name1:x12:piece lengthi16384ee12:piece layersdee"
+        assert (try parse(raw)).is_err()
+    }
+    for size in [0u64, 8192, 16385, 536870912] {
+        let raw = "d4:infod9:file treed1:ad0:d6:lengthi0eeee12:meta versioni2e4:name1:x12:piece lengthi${size}ee12:piece layersdee"
+        assert (try parse(raw)) == .Err(MetaError.BadPieceLength)
+    }
+}
+
+test "single-file trees need an outer dictionary even without multi-piece files" {
+    let info = "d9:file treed1:ad0:d6:lengthi0eeee12:meta versioni2e4:name1:x12:piece lengthi16384ee"
+    let m = parse("d4:info${info}12:piece layersdee")?
+    assert m.files.len() == 1 && m.files[0].path == ["a"]
+    assert m.files[0].pieces_root.is_none() && m.piece_count() == 0
+    assert (try parse("d4:info${info}e")) == .Err(MetaError.BadPieceLayer)
+    assert (try parse("d4:info${info}12:piece layersd1:x1:yee")) == .Err(MetaError.BadPieceLayer)
+    let future = info.replace("versioni2e", "versioni3e")
+    assert (try parse("d4:info${future}e")) == .Err(MetaError.UnsupportedVersion)
+    let nested = "d0:d6:lengthi0eee"
+    for _ in 0..49 { nested = "d1:a${nested}e" }
+    let deep = "d4:infod9:file tree${nested}12:meta versioni2e4:name1:x12:piece lengthi16384ee12:piece layersdee"
+    assert (try parse(deep)) == .Err(MetaError.UnsafePath)
+}
+
+test "arbitrary mutations in v2 info and layers never trap" {
+    let sample = std.enc.hex_decode_vec(FIXTURE_HYBRID)?
+    verify.property(seed: 52, trials: 1000) { mut t =>
+        let raw = sample.clone()
+        for _ in 0..1 + t.pick(5) { raw[t.pick(raw.len())] = t.draw<u8>() }
+        let _ = try parse(raw)
+        true
+    }
+}

@@ -1,0 +1,138 @@
+namespace bt.lan_net
+
+/// Only the actual discovery responder may serve the description and SOAP endpoint.
+/// Never follow redirects, even back to the original host.
+priv fn request(url: str, source: std.sys.IpAddr, soap: Option<bt.lan.SoapRequest>, ms: u64) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let .Ok(safe) = try bt.lan.validate_lan_url(url, source) else { return .None }
+    if !safe.starts_with("http://") { return .None }
+    let req = http.ClientRequest.get(safe)
+    if soap is .Some(action) {
+        let .Ok(post) = try http.ClientRequest.post(safe).with_header("Content-Type", action.content_type) else { return .None }
+        let .Ok(headers) = try post.with_header("SOAPAction", action.soap_action) else { return .None }
+        req = headers.with_bytes_body(std.bytes.of_str(action.body))
+    }
+    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+    let bounded = req.with_timeout(timeout).with_max_response_bytes(bt.lan.UPNP_MAX_XML_BYTES)
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.LiteralLookup, http.ClientFetch(cfg) } {
+        (try http.Client.execute(bounded)).ok()
+    }
+}
+
+struct Igd {
+    service: bt.lan.UpnpService,
+    source: std.sys.IpAddr,
+    client: str,
+}
+
+priv fn Igd.call(d: Igd, action: bt.lan.SoapRequest, ms: u64) -> Option<bt.lan.UpnpSoapReply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let .Some(resp) = request(d.service.control_url, d.source, .Some(action.clone()), ms) else { return .None }
+    let .Ok(reply) = try bt.lan.parse_soap_reply(resp.bytes()) else { return .None }
+    if resp.status == 200 || reply is .Fault { .. } { return .Some(reply) }
+    .None
+}
+
+priv fn Igd.remove(d: Igd, port: u16, proto: bt.lan.TransportProto) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let _ = d.call(bt.lan.build_delete_port_mapping(d.service.service_type, port, proto), 175)
+}
+
+/// 725 means the IGD only accepts permanent leases. Refresh those too after a reboot.
+priv fn Igd.maintain(d: Igd, port: u16, ch: std.sync.Channel<Status>, wake: std.sys.Waker, mut last: Option<Status>) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let external = port
+    let duration = 3600u32
+    for _ in 0..4 {
+        let candidate = external
+        let tcp = false
+        let udp = false
+        let conflict = false
+        defer {
+            if tcp { d.remove(candidate, .Tcp) }
+            if udp { d.remove(candidate, .Udp) }
+        }
+        while !ch.is_closed() {
+            for proto in [bt.lan.TransportProto.Tcp, bt.lan.TransportProto.Udp] {
+                loop {
+                    if ch.is_closed() { return "Stopped" }
+                    let add = bt.lan.build_add_port_mapping(d.service.service_type, external, port, proto, d.client, "bloodtorrent", duration)
+                    match d.call(add, 500) {
+                        .Some(.AddPortMappingOk) => {
+                            if proto == .Tcp { tcp = true } else { udp = true }
+                            break
+                        },
+                        .Some(.Fault { code: .OnlyPermanentLeases, .. }) if duration != 0 => duration = 0,
+                        .Some(.Fault { code: .ConflictInMappingEntry, .. }) => {
+                            // The conflicting entry is someone else's, even during renewal.
+                            if proto == .Tcp { tcp = false } else { udp = false }
+                            conflict = true
+                            break
+                        },
+                        _ => return "UPnP AddPortMapping failed",
+                    }
+                }
+                if conflict { break }
+            }
+            if conflict { break }
+            if ch.is_closed() { return "Stopped" }
+            let get = bt.lan.build_get_external_ip_address(d.service.service_type)
+            let .Some(.ExternalIp { ip }) = d.call(get, 500) else { return "UPnP external address unavailable" }
+            let addr = std.sys.SocketAddr.from_ip(ip, external)
+            report(ch, wake, mut last, .Mapped { method: .Upnp, tcp: addr, udp: addr })
+            pause_until(ch, std.sys.Clock.now() + 900 * SECOND)
+        }
+        if !conflict { return "Stopped" }
+        if last is .Some(.Mapped { .. }) {
+            report(ch, wake, mut last, .Unavailable { reason: "UPnP port conflict (718)" })
+        }
+        external = if external == 65535 { 49152 } else { external + 1 }
+    }
+    "UPnP port conflict (718)"
+}
+
+fn local_responder(from: std.sys.SocketAddr, target: std.sys.SocketAddr) -> bool {
+    let .V4 { ip, .. } = from else { return false }
+    let b = ip.octets()
+    if b[0] == 127 { return from.ip() == target.ip() }
+    b[0] == 10 || (b[0] == 192 && b[1] == 168) || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+        || (b[0] == 169 && b[1] == 254)
+}
+
+fn run_upnp(target: std.sys.SocketAddr, port: u16, ch: std.sync.Channel<Status>, wake: std.sys.Waker, mut last: Option<Status>) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.os.Libc } fails { std.sys.IoError }
+{
+    let multicast = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(bt.lan.SSDP_MULTICAST_V4), bt.lan.SSDP_PORT)
+    if target != multicast && !local_responder(target, target) { return "Invalid SSDP target" }
+    let fd = datagram()?
+    defer std.sys.Net.close_quiet(move fd)
+    for st in [bt.lan.UPNP_ST_IGD1, bt.lan.UPNP_ST_IGD2, bt.lan.UPNP_ST_WANIP1] {
+        let search = bt.lan.build_msearch(st, 1) ?? ""
+        let _ = std.sys.Net.send_to(fd, target, search)?
+    }
+    let deadline = std.sys.Clock.now() + 2 * SECOND
+    let packet = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    while !ch.is_closed() && std.sys.Clock.now() < deadline && seen.len() < 4 {
+        packet.clear()
+        let .Ok(info) = try std.sys.Net.recv_from(fd, mut packet, bt.lan.UPNP_MAX_SSDP_BYTES + 1) else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        if !local_responder(info.addr, target) { continue }
+        let source = info.addr.ip()
+        let .Ok(ssdp) = try bt.lan.parse_ssdp_response(packet, source) else { continue }
+        if seen.contains(ssdp.location) { continue }
+        seen.push(ssdp.location.clone())
+        let .Some(resp) = request(ssdp.location, source, .None, 500) else { continue }
+        if resp.status != 200 { continue }
+        let .Ok(service) = try bt.lan.parse_device_description(resp.bytes(), ssdp.location, source) else { continue }
+        let client = local_ip(info.addr)?.text()
+        let d = Igd { service, source, client }
+        return d.maintain(port, ch, wake, mut last)
+    }
+    "No responding PCP, NAT-PMP or UPnP gateway"
+}

@@ -1,0 +1,796 @@
+/// Pure application state, update transition logic, formatting, and untrusted text sanitization.
+namespace bt.tui
+
+pub const RATE_HISTORY_CAP: u64 = 180
+
+/// Strips terminal control sequences, C0/C1 characters, and BiDi overrides from untrusted strings.
+pub fn sanitize_display(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut buf, s, false)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Formats byte counts cleanly (`0 B`, `512 B`, `12.3 K`, `4.5 M`, `1.2 G`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let kib = 1024u64
+    let mib = 1048576u64
+    let gib = 1073741824u64
+    let tib = 1099511627776u64
+    if bytes < mib { return format_scaled(bytes, kib, "K") }
+    if bytes < gib { return format_scaled(bytes, mib, "M") }
+    if bytes < tib { return format_scaled(bytes, gib, "G") }
+    format_scaled(bytes, tib, "T")
+}
+
+priv fn format_scaled(val: u64, unit: u64, suffix: str) -> str {
+    let whole = val / unit
+    if whole >= 100 { return "${whole} ${suffix}" }
+    let tenth = ((val % unit) * 10) / unit
+    "${whole}.${tenth} ${suffix}"
+}
+
+/// Formats a byte/s rate cleanly (`0 B/s`, `12.3 K/s`, `4.5 M/s`).
+pub fn format_rate(bps: u64) -> str {
+    "${format_bytes(bps)}/s"
+}
+
+/// Formats an upper-bound rate limit (`0` => `"unlimited"`).
+pub fn format_limit(bps: u64) -> str {
+    if bps == 0 { "unlimited" } else { format_rate(bps) }
+}
+
+/// Parses a human-entered rate limit (`0`, `unlimited`, `512K`, `2M`, `1G`, or plain bytes/s).
+pub fn parse_rate_limit(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("unlimited") || s.eq_ignore_ascii_case("inf") {
+        return .Ok(0)
+    }
+    let bs: [u8] = s
+    let n = bs.len()
+    // Strip optional trailing `/s` or `B/s` / `B`.
+    let end = n
+    if end >= 2 && (bs[end - 2] == '/' && (bs[end - 1] == 's' || bs[end - 1] == 'S')) {
+        end -= 2
+    }
+    if end >= 1 && (bs[end - 1] == 'b' || bs[end - 1] == 'B') {
+        end -= 1
+    }
+    if end == 0 { return .Err("expected a number like 0, 500K, or 2M") }
+    let mult: u64 = 1
+    let last = bs[end - 1]
+    if last == 'k' || last == 'K' {
+        mult = 1024
+        end -= 1
+    } else if last == 'm' || last == 'M' {
+        mult = 1048576
+        end -= 1
+    } else if last == 'g' || last == 'G' {
+        mult = 1073741824
+        end -= 1
+    }
+    if end == 0 { return .Err("expected digits before unit") }
+    let num_str = s[0..end].trim()
+    let val = std.num.parse_u64(num_str) catch {
+        _ => return .Err("invalid rate '$s' (use bytes/s, K, M, or G)")
+    }
+    if val > std.u64.MAX / mult { return .Err("rate limit is too large") }
+    .Ok(val * mult)
+}
+
+/// High-level state of a torrent displayed in the list.
+@derive(Copy, Eq, Show)
+pub enum TorrentStateKind {
+    Checking,
+    Fetching,
+    Downloading,
+    Seeding,
+    Paused,
+    Stopping,
+    Error,
+}
+
+pub fn TorrentStateKind.label(k: TorrentStateKind) -> str {
+    match k {
+        .Checking => "checking",
+        .Fetching => "metadata",
+        .Downloading => "down",
+        .Seeding => "seeding",
+        .Paused => "paused",
+        .Stopping => "stopping",
+        .Error => "error",
+    }
+}
+
+/// Formats estimated time remaining for downloading torrents.
+pub fn format_eta(wanted_left: u64, down_bps: u64, state: TorrentStateKind) -> str {
+    if !(state is .Downloading) || down_bps == 0 { return "--" }
+    if wanted_left == 0 { return "0s" }
+    let secs = std.num.max(1, wanted_left / down_bps)
+    if secs < 60 { return "${secs}s" }
+    if secs < 3600 {
+        let m = secs / 60
+        let s = secs % 60
+        return "${m}m${s}s"
+    }
+    if secs < 86400 {
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
+        return "${h}h${m}m"
+    }
+    let d = secs / 86400
+    let h = (secs % 86400) / 3600
+    "${d}d${h}h"
+}
+
+/// Fixed-capacity ring buffer of per-second download and upload rate samples.
+pub struct RateHistory {
+    down: Vec<u64>,
+    up: Vec<u64>,
+    head: u64 = 0,
+    count: u64 = 0,
+}
+
+pub fn RateHistory.new() -> RateHistory {
+    RateHistory {
+        down: [0u64 for _ in 0..RATE_HISTORY_CAP],
+        up: [0u64 for _ in 0..RATE_HISTORY_CAP],
+    }
+}
+
+pub fn RateHistory.push(mut h: RateHistory, down_bps: u64, up_bps: u64) {
+    let cap = h.down.len()
+    if cap == 0 { return }
+    if h.count < cap {
+        let idx = (h.head + h.count) % cap
+        h.down[idx] = down_bps
+        h.up[idx] = up_bps
+        h.count += 1
+    } else {
+        h.down[h.head] = down_bps
+        h.up[h.head] = up_bps
+        h.head = (h.head + 1) % cap
+    }
+}
+
+pub fn RateHistory.len(h: RateHistory) -> u64 { h.count }
+
+pub fn RateHistory.sample(h: RateHistory, i: u64) -> (u64, u64) {
+    if i >= h.count || h.down.is_empty() { return (0, 0) }
+    let idx = (h.head + i) % h.down.len()
+    (h.down[idx], h.up[idx])
+}
+
+pub fn RateHistory.peak(h: RateHistory) -> u64 {
+    let best: u64 = 0
+    for i in 0..h.count {
+        let (d, u) = h.sample(i)
+        if d > best { best = d }
+        if u > best { best = u }
+    }
+    best
+}
+
+/// One file inside a torrent with its sanitized path, byte length, and priority.
+@derive(Eq, Show)
+pub struct FileItem {
+    pub path: str,
+    pub length: u64,
+    pub priority: FilePriority = FilePriority.Normal,
+}
+
+/// Complete UI-side state for one torrent.
+pub struct TorrentEntry {
+    pub id: u64,
+    pub info_hash_hex: str,
+    pub name: str,
+    pub out_dir: str,
+    pub is_magnet: bool,
+    pub magnet_uri: str,
+    pub raw_torrent: Vec<u8>,
+    pub priority: Priority = Priority.Normal,
+    pub state: TorrentStateKind = TorrentStateKind.Checking,
+    pub status: bt.engine.Status = bt.engine.Status {},
+    pub note: str = "",
+    pub error: str = "",
+    pub files: Vec<FileItem> = [],
+    pub history: RateHistory = RateHistory.new(),
+    pub down_bps: u64 = 0,
+    pub up_bps: u64 = 0,
+    pub prev_tick_downloaded: u64 = 0,
+    pub prev_tick_uploaded: u64 = 0,
+    pub allocated_down: u64 = 0,
+    pub allocated_up: u64 = 0,
+    pub paused: bool = false,
+    pub stopping: bool = false,
+    pub running: bool = true,
+    pub seen_report: bool = false,
+}
+
+/// Derives `bt.engine.Orders` to send to this torrent's engine.
+pub fn TorrentEntry.to_orders(t: TorrentEntry) -> bt.engine.Orders {
+    let pris: Vec<u8> = [f.priority.to_u8() for f in t.files]
+    bt.engine.Orders {
+        stop: t.stopping,
+        paused: t.paused,
+        max_down: t.allocated_down,
+        max_up: t.allocated_up,
+        priorities: pris,
+    }
+}
+
+/// Progress in permille (`0..=1000`).
+pub fn TorrentEntry.progress_permille(t: TorrentEntry) -> u16 {
+    if t.status.fetching { return 0u16 }
+    if t.status.total_length == 0 {
+        return if t.status.pieces > 0 && t.status.have == t.status.pieces { 1000u16 } else { 0u16 }
+    }
+    let wanted_total = t.wanted_total()
+    if wanted_total == 0 { return 1000u16 }
+    let done = wanted_total.saturating_sub(t.status.wanted_left)
+    let pm = if done >= wanted_total {
+        1000u64
+    } else {
+        let q = done / wanted_total
+        let r = done % wanted_total
+        let v = q * 1000 + (r * 1000) / std.num.max(1, wanted_total)
+        std.num.min(1000, v)
+    }
+    pm.to_u16()
+}
+
+/// Total byte size of non-skipped files (or `status.total_length` before file list arrives).
+pub fn TorrentEntry.wanted_total(t: TorrentEntry) -> u64 {
+    if t.files.is_empty() { return t.status.total_length }
+    let sum: u64 = 0
+    for f in t.files {
+        if !(f.priority is .Skip) { sum = sum.saturating_add(f.length) }
+    }
+    sum
+}
+
+/// Which main pane currently handles list/priority keyboard actions.
+@derive(Copy, Eq, Show)
+pub enum FocusPane {
+    Torrents,
+    Files,
+}
+
+/// Active modal overlay, if any.
+pub enum Modal {
+    None,
+    AddTorrent { input: tui.TextInputState, error: str },
+    ConfirmRemove { torrent_id: u64, name: str },
+    Limits {
+        down_input: tui.TextInputState,
+        up_input: tui.TextInputState,
+        active_field: u8,
+        error: str,
+    },
+    Help,
+}
+
+/// Full UI application state.
+pub struct AppState {
+    pub torrents: Vec<TorrentEntry> = [],
+    pub selected: u64 = 0,
+    pub scroll_offset: u64 = 0,
+    pub file_selected: u64 = 0,
+    pub file_scroll: u64 = 0,
+    pub focus_pane: FocusPane = FocusPane.Torrents,
+    pub modal: Modal = Modal.None,
+    pub global_max_down: u64 = 0,
+    pub global_max_up: u64 = 0,
+    pub quitting: bool = false,
+    pub quit_notice: str = "",
+    pub status_notice: str = "",
+    pub alive_engines: u64 = 0,
+    pub stopping_total: u64 = 0,
+    pub default_out_dir: str = ".",
+}
+
+/// Returns the currently selected torrent, if any.
+pub fn AppState.current_torrent(s: AppState) -> Option<view TorrentEntry> {
+    s.torrents.get_view(s.selected)
+}
+
+/// Sums current download and upload rates across all listed torrents.
+pub fn AppState.total_rates(s: AppState) -> (u64, u64) {
+    let d: u64 = 0
+    let u: u64 = 0
+    for t in s.torrents {
+        d = d.saturating_add(t.down_bps)
+        u = u.saturating_add(t.up_bps)
+    }
+    (d, u)
+}
+
+/// Builds a `PersistedList` snapshot of the current torrents and global limits.
+pub fn AppState.to_persisted(s: AppState) -> PersistedList {
+    let items: Vec<PersistedTorrent> = []
+    for t in s.torrents {
+        let fp: Vec<u8> = [f.priority.to_u8() for f in t.files]
+        items.push(PersistedTorrent {
+            is_magnet: t.is_magnet,
+            magnet_uri: t.magnet_uri.clone(),
+            torrent_hex: if t.is_magnet { "" } else { encode_torrent_hex(t.raw_torrent) },
+            out_dir: t.out_dir.clone(),
+            paused: t.paused,
+            priority: t.priority.to_u8(),
+            file_priorities: fp,
+        })
+    }
+    PersistedList {
+        version: PERSIST_VERSION,
+        max_down: s.global_max_down,
+        max_up: s.global_max_up,
+        torrents: items,
+    }
+}
+
+/// Pure messages processed by `update`.
+pub enum AppMsg {
+    MoveSelection { delta: i64 },
+    SelectFirst,
+    SelectLast,
+    SwitchPane,
+    TogglePauseSelected,
+    CycleTorrentPriority { forward: bool },
+    CycleFilePriority { forward: bool },
+    SetFilePriority { priority: FilePriority },
+    OpenAddModal,
+    OpenRemoveModal,
+    OpenLimitsModal,
+    OpenHelpModal,
+    CloseModal,
+    AddKey { ev: tui.KeyEvent },
+    AddPaste { text: str },
+    SubmitAdd,
+    ConfirmRemove,
+    LimitsKey { ev: tui.KeyEvent },
+    LimitsPaste { text: str },
+    LimitsNextField,
+    SubmitLimits,
+    RequestQuit,
+    Tick1s,
+    EngineReported { id: u64, report: bt.engine.Report },
+    EngineFinished { id: u64, error: Option<bt.engine.RunError> },
+    TorrentAdded { entry: TorrentEntry },
+    AddFailed { detail: str },
+}
+
+/// Side effects requested by pure `update` for the runtime shell to execute.
+pub struct UpdateEffect {
+    pub push_orders: Vec<u64> = [],
+    pub add_source: Option<str> = .None,
+    pub stop_torrent: Option<u64> = .None,
+    pub stop_all: bool = false,
+    pub save_list: bool = false,
+    pub quit_now: bool = false,
+}
+
+priv fn find_torrent(torrents: [TorrentEntry], id: u64) -> Option<u64> {
+    for i in 0..torrents.len() {
+        if torrents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clamp_selection(mut s: AppState) {
+    if s.torrents.is_empty() {
+        s.selected = 0
+        s.scroll_offset = 0
+        s.file_selected = 0
+        s.file_scroll = 0
+        return
+    }
+    if s.selected >= s.torrents.len() {
+        s.selected = s.torrents.len() - 1
+    }
+    let fcount = s.torrents[s.selected].files.len()
+    if fcount == 0 {
+        s.file_selected = 0
+        s.file_scroll = 0
+    } else if s.file_selected >= fcount {
+        s.file_selected = fcount - 1
+    }
+}
+
+priv fn derive_state_kind(t: TorrentEntry) -> TorrentStateKind {
+    if !t.error.is_empty() { return .Error }
+    if t.stopping { return .Stopping }
+    if t.paused || t.status.paused { return .Paused }
+    if !t.seen_report { return .Checking }
+    if t.status.fetching { return .Fetching }
+    if t.status.wanted_left == 0 || (t.status.total_length > 0 && t.status.bytes_left == 0) {
+        return .Seeding
+    }
+    .Downloading
+}
+
+priv fn recompute_allocations(mut s: AppState, mut fx: UpdateEffect) {
+    let n = s.torrents.len()
+    if n == 0 { return }
+    let down_inputs: Vec<AllocInput> = []
+    let up_inputs: Vec<AllocInput> = []
+    for t in s.torrents {
+        let can_run = t.running && !t.paused && !t.stopping && !(t.state is .Error)
+        let active_down = can_run && !(t.state is .Seeding) && !t.status.fetching
+        let active_up = can_run && !t.status.fetching && t.status.peers > 0
+        let w = t.priority.weight()
+        down_inputs.push(AllocInput {
+            active: active_down,
+            weight: w,
+            cap: if active_down { estimate_demand(t.down_bps, t.allocated_down) } else { .Some(0) },
+        })
+        up_inputs.push(AllocInput {
+            active: active_up,
+            weight: w,
+            cap: if active_up { estimate_demand(t.up_bps, t.allocated_up) } else { .Some(0) },
+        })
+    }
+    let down_limits = allocate_limits(s.global_max_down, down_inputs.view_of())
+    let up_limits = allocate_limits(s.global_max_up, up_inputs.view_of())
+    for i in 0..n {
+        if s.torrents[i].allocated_down != down_limits[i] || s.torrents[i].allocated_up != up_limits[i] {
+            s.torrents[i].allocated_down = down_limits[i]
+            s.torrents[i].allocated_up = up_limits[i]
+            if s.torrents[i].running { fx.push_orders.push(s.torrents[i].id) }
+        }
+    }
+}
+
+/// Pure state transition function: updates `s` from `msg` and returns declarative `UpdateEffect`.
+pub fn update(mut s: AppState, move msg: AppMsg) -> UpdateEffect {
+    let fx = UpdateEffect {}
+    match move msg {
+        .MoveSelection { delta } => {
+            if s.focus_pane is .Torrents {
+                let n = s.torrents.len()
+                if n > 0 {
+                    let next = apply_delta(s.selected, delta, n)
+                    if next != s.selected {
+                        s.selected = next
+                        s.file_selected = 0
+                        s.file_scroll = 0
+                    }
+                }
+            } else if s.torrents.get_view(s.selected) is .Some(t) {
+                let fn_len = t.files.len()
+                if fn_len > 0 {
+                    s.file_selected = apply_delta(s.file_selected, delta, fn_len)
+                }
+            }
+        }
+        .SelectFirst => {
+            if s.focus_pane is .Torrents {
+                if s.selected != 0 {
+                    s.selected = 0
+                    s.file_selected = 0
+                    s.file_scroll = 0
+                }
+            } else {
+                s.file_selected = 0
+            }
+        }
+        .SelectLast => {
+            if s.focus_pane is .Torrents {
+                if !s.torrents.is_empty() {
+                    let last = s.torrents.len() - 1
+                    if s.selected != last {
+                        s.selected = last
+                        s.file_selected = 0
+                        s.file_scroll = 0
+                    }
+                }
+            } else if s.torrents.get_view(s.selected) is .Some(t) {
+                if !t.files.is_empty() { s.file_selected = t.files.len() - 1 }
+            }
+        }
+        .SwitchPane => {
+            s.focus_pane = if s.focus_pane is .Torrents { .Files } else { .Torrents }
+        }
+        .TogglePauseSelected => {
+            if !s.quitting && s.selected < s.torrents.len() {
+                let cur = s.torrents[s.selected].paused
+                s.torrents[s.selected].paused = !cur
+                s.torrents[s.selected].state = derive_state_kind(s.torrents[s.selected])
+                if s.torrents[s.selected].running { fx.push_orders.push(s.torrents[s.selected].id) }
+                recompute_allocations(mut s, mut fx)
+                fx.save_list = true
+            }
+        }
+        .CycleTorrentPriority { forward } => {
+            if !s.quitting && s.selected < s.torrents.len() {
+                let p = s.torrents[s.selected].priority
+                s.torrents[s.selected].priority = if forward { p.next() } else { p.prev() }
+                recompute_allocations(mut s, mut fx)
+                fx.save_list = true
+            }
+        }
+        .CycleFilePriority { forward } => {
+            if !s.quitting && s.selected < s.torrents.len() && s.file_selected < s.torrents[s.selected].files.len() {
+                let p = s.torrents[s.selected].files[s.file_selected].priority
+                s.torrents[s.selected].files[s.file_selected].priority = if forward { p.next() } else { p.prev() }
+                if s.torrents[s.selected].running { fx.push_orders.push(s.torrents[s.selected].id) }
+                fx.save_list = true
+            }
+        }
+        .SetFilePriority { priority } => {
+            if !s.quitting && s.selected < s.torrents.len() && s.file_selected < s.torrents[s.selected].files.len() {
+                s.torrents[s.selected].files[s.file_selected].priority = priority
+                if s.torrents[s.selected].running { fx.push_orders.push(s.torrents[s.selected].id) }
+                fx.save_list = true
+            }
+        }
+        .OpenAddModal => {
+            if !s.quitting {
+                s.modal = Modal.AddTorrent { input: tui.TextInputState.single_line(), error: "" }
+            }
+        }
+        .OpenRemoveModal => {
+            if !s.quitting && s.selected < s.torrents.len() {
+                let id = s.torrents[s.selected].id
+                let name = s.torrents[s.selected].name.clone()
+                s.modal = Modal.ConfirmRemove { torrent_id: id, name }
+            }
+        }
+        .OpenLimitsModal => {
+            if !s.quitting {
+                let d_txt = if s.global_max_down == 0 { "0" } else { "${s.global_max_down}" }
+                let u_txt = if s.global_max_up == 0 { "0" } else { "${s.global_max_up}" }
+                s.modal = Modal.Limits {
+                    down_input: tui.TextInputState.single_line().with_text(d_txt),
+                    up_input: tui.TextInputState.single_line().with_text(u_txt),
+                    active_field: 0,
+                    error: "",
+                }
+            }
+        }
+        .OpenHelpModal => {
+            if !s.quitting {
+                s.modal = if s.modal is .Help { Modal.None } else { Modal.Help }
+            }
+        }
+        .CloseModal => {
+            s.modal = Modal.None
+        }
+        .AddKey { ev } => {
+            if s.modal is .AddTorrent { .. } {
+                let m = std.mem.replace(mut s.modal, Modal.None)
+                if move m is .AddTorrent { input, error: _ } {
+                    match input.handle_key(ev) {
+                        .Submit => {
+                            let raw = input.text().trim()
+                            if raw.is_empty() {
+                                s.modal = Modal.AddTorrent { input, error: "enter a .torrent path or magnet link" }
+                            } else {
+                                s.modal = Modal.AddTorrent { input, error: "" }
+                                fx.add_source = .Some(raw)
+                            }
+                        }
+                        .Cancel => { s.modal = Modal.None }
+                        .Changed | .None => { s.modal = Modal.AddTorrent { input, error: "" } }
+                    }
+                }
+            }
+        }
+        .AddPaste { text } => {
+            if s.modal is .AddTorrent { .. } {
+                let m = std.mem.replace(mut s.modal, Modal.None)
+                if move m is .AddTorrent { input, error: _ } {
+                    let _ = input.insert(text)
+                    s.modal = Modal.AddTorrent { input, error: "" }
+                }
+            }
+        }
+        .SubmitAdd => {
+            if s.modal is .AddTorrent { input, .. } {
+                let raw = input.text().trim()
+                if raw.is_empty() {
+                    let m = std.mem.replace(mut s.modal, Modal.None)
+                    if move m is .AddTorrent { input, .. } {
+                        s.modal = Modal.AddTorrent { input, error: "enter a .torrent path or magnet link" }
+                    }
+                } else {
+                    fx.add_source = .Some(raw)
+                }
+            }
+        }
+        .ConfirmRemove => {
+            if s.modal is Modal.ConfirmRemove { torrent_id, .. } {
+                s.modal = Modal.None
+                if find_torrent(s.torrents.view_of(), torrent_id) is .Some(idx) {
+                    let was_running = s.torrents[idx].running
+                    let _ = s.torrents.try_remove(idx)
+                    clamp_selection(mut s)
+                    if was_running { fx.stop_torrent = .Some(torrent_id) }
+                    recompute_allocations(mut s, mut fx)
+                    fx.save_list = true
+                }
+            }
+        }
+        .LimitsKey { ev } => {
+            if s.modal is .Limits { .. } {
+                let m = std.mem.replace(mut s.modal, Modal.None)
+                if move m is .Limits { down_input, up_input, active_field, error: _ } {
+                    let act = if active_field == 0 { down_input.handle_key(ev) } else { up_input.handle_key(ev) }
+                    match act {
+                        .Submit => {
+                            s.modal = Modal.Limits { down_input, up_input, active_field, error: "" }
+                            return apply_limits_modal(mut s, move fx)
+                        }
+                        .Cancel => { s.modal = Modal.None }
+                        .Changed | .None => {
+                            s.modal = Modal.Limits { down_input, up_input, active_field, error: "" }
+                        }
+                    }
+                }
+            }
+        }
+        .LimitsPaste { text } => {
+            if s.modal is .Limits { .. } {
+                let m = std.mem.replace(mut s.modal, Modal.None)
+                if move m is .Limits { down_input, up_input, active_field, error: _ } {
+                    if active_field == 0 { let _ = down_input.insert(text) } else { let _ = up_input.insert(text) }
+                    s.modal = Modal.Limits { down_input, up_input, active_field, error: "" }
+                }
+            }
+        }
+        .LimitsNextField => {
+            if s.modal is .Limits { .. } {
+                let m = std.mem.replace(mut s.modal, Modal.None)
+                if move m is .Limits { down_input, up_input, active_field, error } {
+                    let next_f = if active_field == 0 { 1u8 } else { 0u8 }
+                    s.modal = Modal.Limits { down_input, up_input, active_field: next_f, error }
+                }
+            }
+        }
+        .SubmitLimits => {
+            return apply_limits_modal(mut s, move fx)
+        }
+        .RequestQuit => {
+            if s.quitting {
+                s.quit_notice = "Still stopping ${s.alive_engines} engine(s) — please wait..."
+            } else {
+                s.quitting = true
+                s.modal = Modal.None
+                for t in mut s.torrents {
+                    t.stopping = true
+                    if t.running { t.state = .Stopping }
+                }
+                if s.alive_engines == 0 {
+                    fx.save_list = true
+                    fx.quit_now = true
+                } else {
+                    s.stopping_total = s.alive_engines
+                    s.quit_notice = "Stopping ${s.alive_engines} engine(s) cleanly..."
+                    fx.stop_all = true
+                }
+            }
+        }
+        .Tick1s => {
+            for t in mut s.torrents {
+                let d_now = t.status.downloaded
+                let u_now = t.status.uploaded
+                let d_rate = d_now.saturating_sub(t.prev_tick_downloaded)
+                let u_rate = u_now.saturating_sub(t.prev_tick_uploaded)
+                t.prev_tick_downloaded = d_now
+                t.prev_tick_uploaded = u_now
+                t.down_bps = d_rate
+                t.up_bps = u_rate
+                t.history.push(d_rate, u_rate)
+            }
+            if !s.quitting { recompute_allocations(mut s, mut fx) }
+        }
+        .EngineReported { id, report } => {
+            if find_torrent(s.torrents.view_of(), id) is .Some(idx) {
+                s.torrents[idx].seen_report = true
+                s.torrents[idx].status = move report.status
+                if !report.name.is_empty() {
+                    s.torrents[idx].name = sanitize_display(report.name)
+                }
+                s.torrents[idx].note = sanitize_display(report.note)
+                if !report.files.is_empty() && s.torrents[idx].files.is_empty() {
+                    for f in report.files {
+                        s.torrents[idx].files.push(FileItem {
+                            path: sanitize_display(f.path),
+                            length: f.length,
+                            priority: FilePriority.Normal,
+                        })
+                    }
+                    if s.selected == idx {
+                        s.file_selected = 0
+                        s.file_scroll = 0
+                    }
+                }
+                s.torrents[idx].state = derive_state_kind(s.torrents[idx])
+            }
+        }
+        .EngineFinished { id, error } => {
+            if s.alive_engines > 0 { s.alive_engines -= 1 }
+            if find_torrent(s.torrents.view_of(), id) is .Some(idx) {
+                s.torrents[idx].running = false
+                s.torrents[idx].down_bps = 0
+                s.torrents[idx].up_bps = 0
+                if error is .Some(err) {
+                    s.torrents[idx].error = sanitize_display(engine_error_text(err))
+                }
+                s.torrents[idx].state = derive_state_kind(s.torrents[idx])
+            }
+            if s.quitting {
+                if s.alive_engines == 0 {
+                    fx.save_list = true
+                    fx.quit_now = true
+                } else {
+                    s.quit_notice = "Stopping ${s.alive_engines} of ${s.stopping_total} engine(s)..."
+                }
+            }
+        }
+        .TorrentAdded { entry } => {
+            s.modal = Modal.None
+            s.status_notice = ""
+            s.torrents.push(entry)
+            s.selected = s.torrents.len() - 1
+            s.file_selected = 0
+            s.file_scroll = 0
+            s.alive_engines += 1
+            recompute_allocations(mut s, mut fx)
+            fx.save_list = true
+        }
+        .AddFailed { detail } => {
+            if s.modal is .AddTorrent { .. } {
+                let m = std.mem.replace(mut s.modal, Modal.None)
+                if move m is .AddTorrent { input, .. } {
+                    s.modal = Modal.AddTorrent { input, error: sanitize_display(detail) }
+                }
+            } else {
+                s.status_notice = sanitize_display(detail)
+            }
+        }
+    }
+    fx
+}
+
+priv fn apply_limits_modal(mut s: AppState, move fx: UpdateEffect) -> UpdateEffect {
+    let out = move fx
+    if s.modal is .Limits { .. } {
+        let m = std.mem.replace(mut s.modal, Modal.None)
+        if move m is .Limits { down_input, up_input, active_field, .. } {
+            let down = match parse_rate_limit(down_input.text()) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    s.modal = Modal.Limits { down_input, up_input, active_field, error: msg }
+                    return out
+                }
+            }
+            let up = match parse_rate_limit(up_input.text()) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    s.modal = Modal.Limits { down_input, up_input, active_field, error: msg }
+                    return out
+                }
+            }
+            s.global_max_down = down
+            s.global_max_up = up
+            s.modal = Modal.None
+            recompute_allocations(mut s, mut out)
+            out.save_list = true
+        }
+    }
+    out
+}
+
+priv fn apply_delta(cur: u64, delta: i64, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    let max_i = len - 1
+    if delta >= 0i64 {
+        let d = delta.to_u64()
+        if d >= max_i - cur { max_i } else { cur + d }
+    } else {
+        let min_i64: i64 = -9223372036854775807i64 - 1i64
+        let mag = if delta == min_i64 { 9223372036854775808u64 } else { (-delta).to_u64() }
+        if mag >= cur { 0 } else { cur - mag }
+    }
+}

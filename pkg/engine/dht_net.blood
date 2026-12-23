@@ -1,0 +1,158 @@
+/// The UDP socket's incoming side, and the DHT node's bootstrap and lookups.
+namespace bt.engine
+
+const UDP: std.sys.Token = std.sys.Token { raw: 2 }
+/// Datagrams handled before the peers get a turn, and the longest one worth reading.
+const UDP_BURST: u64 = 100
+const MAX_DATAGRAM: u64 = 4096
+
+/// How often to look for peers and renew our own announcement, and how soon to retry while there
+/// is nobody to talk to.
+const LOOKUP_INTERVAL: u64 = 300 * SECOND
+const LOOKUP_RETRY: u64 = 20 * SECOND
+const BOOTSTRAP_RETRY: u64 = 15 * SECOND
+const RESOLVE_RETRY: u64 = 60 * SECOND
+
+/// Well-known nodes that get a new one started.
+pub const bt.engine.ROUTERS: [(str, u16); 3] = [("router.bittorrent.com", 6881), ("dht.transmissionbt.com", 6881), ("router.utorrent.com", 6881)]
+
+struct Dht {
+    node: bt.dht.Node,
+    actions: Vec<bt.dht.Action>,
+    /// Where to start from when the table is empty.
+    seeds: Vec<bt.dht.Addr>,
+    bootstrap_due_ns: u64 = 0,
+    lookup_due_ns: u64 = 0,
+    looking: bool = false,
+    /// Router names being looked up.
+    resolving: u64 = 0,
+    resolve_due_ns: u64 = 0,
+}
+
+fn Engine.open_dht(mut e: Engine, id: Option<[u8; 20]>) needs { std.sys.Random } fails { std.sys.IoError } {
+    let entropy = random(36)?
+    let fresh = [0u8; 20]
+    for i in 0..20 { fresh[i] = entropy[i] }
+    let key = [0u8; 16]
+    for i in 0..16 { key[i] = entropy[20 + i] }
+    e.dht = .Some(Dht {
+        node: bt.dht.Node.new(id ?? fresh, std.crypto.SipKey.from_bytes(key)),
+        actions: [],
+        seeds: [],
+    })
+}
+
+/// Adds nodes to start the DHT from.
+pub fn Engine.add_dht_nodes(mut e: Engine, addrs: [std.sys.SocketAddr]) {
+    e.with_dht { mut d =>
+        for a in addrs { if to_dht(a) is .Some(addr) { if d.seeds.len() < 256 && !d.seeds.contains(addr) { d.seeds.push(addr) } } }
+        d.bootstrap_due_ns = 0
+    }
+}
+
+/// Our node id and the nodes worth starting from next time, unless there are none.
+fn Engine.dht_state(e: Engine) -> Option<bt.resume.Dht> needs { std.sys.Clock } {
+    let .Some(d) = e.dht else { return .None }
+    let good = d.node.good_nodes(std.sys.Clock.now())
+    if good.is_empty() { return .None }
+    let nodes: Vec<bt.resume.Node> = []
+    for c in good { if nodes.len() < 200 { nodes.push(bt.resume.Node { id: c.id, ip: c.addr.ip, port: c.addr.port }) } }
+    .Some(bt.resume.Dht { id: d.node.id(), nodes })
+}
+
+priv fn to_dht(a: std.sys.SocketAddr) -> Option<bt.dht.Addr> {
+    let .V4 { ip, port } = a else { return .None }
+    .Some(bt.dht.Addr { ip: ip.octets(), port })
+}
+
+priv fn from_dht(a: bt.dht.Addr) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(a.ip), a.port) }
+
+/// Runs `body` on the DHT node, if there is one.
+fn Engine.with_dht(mut e: Engine, body: (mut Dht) -> ()) {
+    let dht = std.mem.replace(mut e.dht, .None)
+    if move dht is .Some(d) {
+        let owned = move d
+        body(mut owned)
+        e.dht = .Some(move owned)
+    }
+}
+
+/// Takes in what the UDP socket has: DHT messages, which are bencoded dictionaries, and uTP.
+fn Engine.read_udp(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let touched: Vec<u64> = []
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..UDP_BURST {
+        packet.clear()
+        match fd_recv_from(e.udp, mut packet, MAX_DATAGRAM) {
+            .Err(.Bad) => continue,
+            .Err(.Empty) => break,
+            .Ok(from) => {
+                let now = std.sys.Clock.now()
+                if packet.is_empty() { continue }
+                if packet.view_of()[0] != 'd' {
+                    if e.on_utp(from, packet, now) is .Some(id) { if !touched.contains(id) { touched.push(id) } }
+                    continue
+                }
+                let .Some(addr) = to_dht(from) else { continue }
+                e.with_dht { mut d => d.node.receive(now, addr, packet, mut d.actions) }
+            }
+        }
+    }
+    for id in touched { e.pump_utp(q, id) }
+    e.run_dht_actions()
+}
+
+/// Once a second: the node's own upkeep, and keeping it joined and searching.
+fn Engine.tick_dht(mut e: Engine, q: Queues, now: u64) needs { std.sys.Net, std.sys.Clock } {
+    let hash = e.info_hash
+    let port = e.public_port()
+    let lonely = e.conns.is_empty()
+    e.with_dht { mut d =>
+        d.node.tick(now, mut d.actions)
+        if d.node.node_count() == 0 {
+            if d.resolving == 0 && now >= d.resolve_due_ns {
+                d.resolve_due_ns = now + RESOLVE_RETRY
+                for (host, port) in ROUTERS {
+                    if q.resolves.try_send(ResolveJob { host: host.clone(), port }).is_ok() { d.resolving += 1 }
+                }
+            }
+            if now >= d.bootstrap_due_ns && !d.seeds.is_empty() {
+                // The node takes a few at a time, so offer different ones on each try.
+                let first = d.seeds.slice(0, std.num.min(8, d.seeds.len()))
+                d.node.bootstrap(now, first, mut d.actions)
+                let rest = d.seeds.slice(first.len(), d.seeds.len())
+                for a in first { rest.push(a) }
+                d.seeds = rest
+                d.bootstrap_due_ns = now + BOOTSTRAP_RETRY
+            }
+        } else if !d.looking && (now >= d.lookup_due_ns || (lonely && now + LOOKUP_INTERVAL - LOOKUP_RETRY >= d.lookup_due_ns)) {
+            d.looking = true
+            d.node.lookup(now, hash, .Some(port), mut d.actions)
+        }
+    }
+    e.run_dht_actions()
+}
+
+fn Engine.run_dht_actions(mut e: Engine) needs { std.sys.Net, std.sys.Clock } {
+    if e.dht.is_none() { return }
+    let actions: Vec<bt.dht.Action> = []
+    e.with_dht { mut d => actions = std.mem.take(mut d.actions) }
+    for a in actions {
+        match a {
+            .Send { to, packet } => fd_send_to(e.udp, from_dht(to), packet),
+            .Peers { info_hash, peers } => {
+                if info_hash == e.info_hash { for p in peers { e.add_peer(from_dht(p), Source.Swarm) } }
+            }
+            .LookupDone { .. } => {
+                let now = std.sys.Clock.now()
+                e.with_dht { mut d =>
+                    d.looking = false
+                    d.lookup_due_ns = now + LOOKUP_INTERVAL
+                }
+            }
+        }
+    }
+}
+
+/// Leaves the DHT for good.
+fn Engine.close_dht(mut e: Engine) { e.dht = .None }

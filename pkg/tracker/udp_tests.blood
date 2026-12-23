@@ -1,0 +1,653 @@
+/// Tests for `bt.tracker` BEP 15 UDP client: exact wire packets, exchange, timing, expiry,
+/// truncation, error handling, demultiplexing, URL parsing, and property fuzzing.
+namespace bt.tracker
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    ])
+}
+
+priv fn test_req(event: Event, numwant: u64) -> AnnounceRequest {
+    AnnounceRequest {
+        info_hash: [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+            0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+        ],
+        peer_id: [
+            '-', 'B', 'D', '0', '0', '0', '1', '-', '1', '2',
+            '3', '4', '5', '6', '7', '8', '9', '0', 'a', 'b',
+        ],
+        port: 51413u16,
+        uploaded: 0x0fed_cba9_8765_4321u64,
+        downloaded: 0x1122_3344_5566_7788u64,
+        left: 0x99aa_bbcc_ddee_ff00u64,
+        event,
+        numwant,
+        key: 0xdead_beefu32,
+    }
+}
+
+priv fn push_connect_reply(mut out: std.bytes.Bytes, tx_id: u32, conn_id: u64) {
+    out.clear()
+    out.push_u32_be(0u32)
+    out.push_u32_be(tx_id)
+    out.push_u64_be(conn_id)
+}
+
+priv fn push_announce_reply(
+    mut out: std.bytes.Bytes,
+    tx_id: u32,
+    interval: i32,
+    leechers: i32,
+    seeders: i32,
+    peers_raw: [u8],
+) {
+    out.clear()
+    out.push_u32_be(1u32)
+    out.push_u32_be(tx_id)
+    out.push_u32_be(interval.to_u32())
+    out.push_u32_be(leechers.to_u32())
+    out.push_u32_be(seeders.to_u32())
+    out.push_bytes(peers_raw)
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1].to_u32() << 16u32)
+        | (b[at + 2].to_u32() << 8u32)
+        | b[at + 3].to_u32()
+}
+
+test "connect and announce packets match BEP 15 byte-for-byte including 64-bit counters and events" {
+    let cases: Vec<(Event, u64, u32, [u8; 4])> = [
+        (Event.None, 50u64, 0u32, [0x00u8, 0x00u8, 0x00u8, 0x32u8]),
+        (Event.Completed, 0u64, 1u32, [0xffu8, 0xffu8, 0xffu8, 0xffu8]),
+        (Event.Started, 0x8000_0000u64, 2u32, [0x7fu8, 0xffu8, 0xffu8, 0xffu8]),
+        (Event.Stopped, 120u64, 3u32, [0x00u8, 0x00u8, 0x00u8, 0x78u8]),
+    ]
+
+    for (ev, nw, expected_ev, expected_nw) in cases {
+        let req = test_req(ev, nw)
+        let a = UdpAnnounce.new(req, test_sip_key(), 4u32)
+        assert a.next_poll_ns() == Option.Some(0u64)
+
+        // Pre-populate `out` to verify `poll` clears stale bytes before writing.
+        let out = std.bytes.Bytes.new()
+        out.push_bytes([0xaau8, 0xbbu8, 0xccu8])
+        assert a.poll(1_000_000_000u64, mut out) == UdpStep.Send { retry_at_ns: 16_000_000_000u64 }
+        assert out.len() == 16u64
+
+        let pkt = out.view_of()
+        // Magic 0x41727101980 big-endian, action 0, 4-byte tx_id.
+        let expected_connect_prefix: [u8; 12] = [
+            0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80,
+            0x00, 0x00, 0x00, 0x00,
+        ]
+        assert pkt[0..12] == expected_connect_prefix
+        let connect_tx = read_u32_be(pkt, 12)
+
+        let conn_reply = std.bytes.Bytes.new()
+        let conn_id: u64 = 0x0102_0304_0506_0708u64
+        push_connect_reply(mut conn_reply, connect_tx, conn_id)
+        assert a.receive(2_000_000_000u64, conn_reply).is_none()
+        assert a.next_poll_ns() == Option.Some(0u64)
+
+        out.push_bytes([0x99u8])
+        assert a.poll(2_000_000_000u64, mut out) == UdpStep.Send { retry_at_ns: 17_000_000_000u64 }
+        assert out.len() == 98u64
+
+        let ap = out.view_of()
+        let announce_tx = read_u32_be(ap, 12)
+        assert announce_tx != connect_tx
+
+        // Hand-assembled 98-byte BEP 15 announce packet.
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]) // connection_id
+        expected.push_bytes([0x00, 0x00, 0x00, 0x01])                         // action = 1
+        expected.push_u32_be(announce_tx)                                     // transaction_id
+        expected.push_bytes(req.info_hash)                                    // info_hash (20B)
+        expected.push_bytes(req.peer_id)                                      // peer_id (20B)
+        expected.push_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]) // downloaded (64-bit)
+        expected.push_bytes([0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00]) // left (64-bit)
+        expected.push_bytes([0x0f, 0xed, 0xcb, 0xa9, 0x87, 0x65, 0x43, 0x21]) // uploaded (64-bit)
+        expected.push_bytes([0x00, 0x00, 0x00, expected_ev.to_u8()])          // event
+        expected.push_bytes([0x00, 0x00, 0x00, 0x00])                         // IP = 0
+        expected.push_bytes([0xde, 0xad, 0xbe, 0xef])                         // key
+        expected.push_bytes(expected_nw)                                      // num_want
+        expected.push_bytes([0xc8, 0xd5])                                     // port = 51413 = 0xc8d5
+        assert expected.len() == 98u64
+        assert ap == expected.view_of()
+    }
+}
+
+test "whole exchange parses peers, clamps interval, skips port 0 and partial trailing peer, and caps at 1000" {
+    let a = UdpAnnounce.new(test_req(Event.Started, 50u64), test_sip_key(), 8u32)
+    let out = std.bytes.Bytes.new()
+    assert a.poll(100u64, mut out) == UdpStep.Send { retry_at_ns: 15_000_000_100u64 }
+    let tx0 = read_u32_be(out.view_of(), 12)
+
+    let reply = std.bytes.Bytes.new()
+    push_connect_reply(mut reply, tx0, 0x1122_3344_5566_7788u64)
+    assert a.receive(200u64, reply).is_none()
+
+    assert a.poll(200u64, mut out) == UdpStep.Send { retry_at_ns: 15_000_000_200u64 }
+    let tx1 = read_u32_be(out.view_of(), 12)
+
+    // 2 valid peers, 1 port-0 peer, and 4 trailing partial bytes (ignored).
+    let peers_raw: [u8; 22] = [
+        192, 0, 2, 10, 0x1a, 0xe1,  // 192.0.2.10:6881
+        198, 51, 100, 7, 0, 0,      // 198.51.100.7:0 (ignored)
+        203, 0, 113, 9, 0xc8, 0xd5, // 203.0.113.9:51413
+        10, 0, 0, 1,                // partial trailing 4 bytes (ignored)
+    ]
+    push_announce_reply(mut reply, tx1, 900i32, 14i32, 27i32, peers_raw)
+    let outcome = a.receive(300u64, reply)
+    assert match move outcome {
+        .Some(UdpOutcome.Announced { response }) => {
+            response.interval_s == 900u64
+                && response.min_interval_s == 0u64
+                && response.leechers == Option.Some(14u64)
+                && response.seeders == Option.Some(27u64)
+                && response.peers.len() == 2u64
+                && response.peers[0].text() == "192.0.2.10:6881"
+                && response.peers[1].text() == "203.0.113.9:51413"
+        },
+        _ => false,
+    }
+    assert a.next_poll_ns().is_none()
+    assert a.poll(400u64, mut out) == UdpStep.GaveUp
+    assert a.receive(400u64, reply).is_none()
+
+    // Interval clamping, negative counts, and 1000-peer cap.
+    let iv_cases: Vec<(i32, u64)> = [(-10i32, 60u64), (0i32, 60u64), (59i32, 60u64), (60i32, 60u64), (86400i32, 86400u64), (999999i32, 86400u64)]
+    for (raw_iv, expected_iv) in iv_cases {
+        let b = UdpAnnounce.new(test_req(Event.None, 0u64), test_sip_key(), 2u32)
+        let _ = b.poll(0u64, mut out)
+        push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 1u64)
+        assert b.receive(0u64, reply).is_none()
+        let _ = b.poll(0u64, mut out)
+        let many_peers = std.bytes.Bytes.new()
+        for i in 0u64..1050u64 {
+            many_peers.push_bytes([10u8, 0u8, (i >> 8u64).to_u8(), (i & 255u64).to_u8(), 0x1au8, 0xe1u8])
+        }
+        push_announce_reply(mut reply, read_u32_be(out.view_of(), 12), raw_iv, -1i32, -5i32, many_peers.view_of())
+        assert match b.receive(1u64, reply) {
+            .Some(UdpOutcome.Announced { response }) => {
+                response.interval_s == expected_iv
+                    && response.leechers.is_none()
+                    && response.seeders.is_none()
+                    && response.peers.len() == 1000u64
+            },
+            _ => false,
+        }
+    }
+}
+
+test "retransmit timing follows 15*2^n up to clamped max_retransmits and uses fresh tx ids" {
+    let sec: u64 = 1_000_000_000u64
+    // max_retransmits > 8 clamps to spec max 8.
+    let a = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 20u32)
+    let out = std.bytes.Bytes.new()
+    let now: u64 = 1000u64
+    let seen_txs: Vec<u32> = []
+    for n in 0u32..=8u32 {
+        let wait_ns = (15u64 << n) * sec
+        let step = a.poll(now, mut out)
+        assert step == UdpStep.Send { retry_at_ns: now + wait_ns }
+        assert out.len() == 16u64
+        let tx = read_u32_be(out.view_of(), 12)
+        assert !seen_txs.contains(tx)
+        seen_txs.push(tx)
+
+        // Polling before the deadline returns Wait without touching `out`.
+        let sentinel = std.bytes.Bytes.new()
+        sentinel.push_bytes([1u8, 2u8])
+        assert a.poll(now + wait_ns - 1u64, mut sentinel) == UdpStep.Wait { until_ns: now + wait_ns }
+        assert sentinel.len() == 2u64
+        now += wait_ns
+    }
+    assert a.poll(now, mut out) == UdpStep.GaveUp
+    assert a.next_poll_ns().is_none()
+
+    // Early give-up with max_retransmits = 0 (single attempt, waits 15s, then gives up).
+    let b = UdpAnnounce.new(test_req(Event.Started, 50u64), test_sip_key(), 0u32)
+    assert b.poll(0u64, mut out) == UdpStep.Send { retry_at_ns: 15u64 * sec }
+    assert b.poll(15u64 * sec - 1u64, mut out) == UdpStep.Wait { until_ns: 15u64 * sec }
+    assert b.poll(15u64 * sec, mut out) == UdpStep.GaveUp
+
+    // Early give-up with max_retransmits = 2, and Connect retries do not reduce Announce's initial n = 0.
+    let c = UdpAnnounce.new(test_req(Event.Started, 50u64), test_sip_key(), 2u32)
+    assert c.poll(0u64, mut out) == UdpStep.Send { retry_at_ns: 15u64 * sec }
+    assert c.poll(15u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 45u64 * sec }
+    let reply = std.bytes.Bytes.new()
+    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 42u64)
+    assert c.receive(20u64 * sec, reply).is_none()
+    // Announce starts at n = 0 (15s timeout).
+    assert c.poll(20u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 35u64 * sec }
+    assert c.poll(35u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 65u64 * sec }
+    assert c.poll(65u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 125u64 * sec }
+    assert c.poll(125u64 * sec, mut out) == UdpStep.GaveUp
+}
+
+test "connection id expires 60s after receipt and triggers reconnect" {
+    let sec: u64 = 1_000_000_000u64
+    let a = UdpAnnounce.new(test_req(Event.Started, 50u64), test_sip_key(), 5u32)
+    let out = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+
+    // Connect at t = 10s; reply received at t = 10s -> expires at t = 70s.
+    assert a.poll(10u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 25u64 * sec }
+    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 0xaaaa_aaaa_aaaa_aaaau64)
+    assert a.receive(10u64 * sec, reply).is_none()
+
+    // n = 0 at t = 10s (deadline 25s), n = 1 at t = 25s (deadline 55s), n = 2 at t = 55s (deadline 115s).
+    assert a.poll(10u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 25u64 * sec }
+    assert out.len() == 98u64
+    assert a.poll(25u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 55u64 * sec }
+    assert out.len() == 98u64
+    assert a.poll(55u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 115u64 * sec }
+    assert out.len() == 98u64
+
+    // At t = 115s, 115s >= 70s so connection_id expired: must reconnect with 16-byte Connect packet.
+    assert a.poll(115u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 130u64 * sec }
+    assert out.len() == 16u64
+    let reconnect_tx = read_u32_be(out.view_of(), 12)
+    push_connect_reply(mut reply, reconnect_tx, 0xbbbb_bbbb_bbbb_bbbbu64)
+    assert a.receive(116u64 * sec, reply).is_none()
+
+    // Immediately due to send Announce with new conn_id and preserved backoff n = 3 (120s).
+    assert a.next_poll_ns() == Option.Some(0u64)
+    assert a.poll(116u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 236u64 * sec }
+    assert out.len() == 98u64
+    assert out.view_of()[0..8] == [0xbbu8, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb]
+
+    // Caller stalling exactly 60s after Connect reply also triggers reconnect instead of sending expired id.
+    let b = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 2u32)
+    let _ = b.poll(0u64, mut out)
+    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 0x1234u64)
+    assert b.receive(10u64 * sec, reply).is_none()
+    assert b.poll(70u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 85u64 * sec }
+    assert out.len() == 16u64
+
+    // Tracker that always answers Connect but drops every Announce still gives up cleanly.
+    let c = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 3u32)
+    let t: u64 = 0
+    let steps: u64 = 0
+    loop {
+        assert steps < 20u64
+        steps += 1
+        match c.poll(t, mut out) {
+            .Send { retry_at_ns } => {
+                if out.len() == 16u64 {
+                    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 0x9999u64)
+                    assert c.receive(t, reply).is_none()
+                } else {
+                    t = retry_at_ns
+                }
+            },
+            .Wait { until_ns } => { t = until_ns },
+            .GaveUp => { break },
+        }
+    }
+}
+
+test "rejects wrong transaction id, stale transaction id, and wrong action" {
+    let sec: u64 = 1_000_000_000u64
+    let a = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 4u32)
+    let out = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+
+    // Before first poll: anything is ignored.
+    push_connect_reply(mut reply, 0u32, 99u64)
+    assert a.receive(0u64, reply).is_none()
+
+    assert a.poll(0u64, mut out) == UdpStep.Send { retry_at_ns: 15u64 * sec }
+    let connect_tx0 = read_u32_be(out.view_of(), 12)
+
+    // Wrong tx_id during WaitConnect.
+    push_connect_reply(mut reply, connect_tx0 ^ 1u32, 99u64)
+    assert a.receive(1u64, reply).is_none()
+
+    // Wrong action (announce/scrape/unknown) with matching tx_id during WaitConnect.
+    push_announce_reply(mut reply, connect_tx0, 60i32, 0i32, 0i32, [])
+    assert a.receive(1u64, reply).is_none()
+    reply.clear()
+    reply.push_u32_be(2u32)
+    reply.push_u32_be(connect_tx0)
+    reply.push_u64_be(99u64)
+    assert a.receive(1u64, reply).is_none()
+
+    // Retry Connect: old connect_tx0 must no longer be accepted.
+    assert a.poll(15u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 45u64 * sec }
+    let connect_tx1 = read_u32_be(out.view_of(), 12)
+    assert connect_tx1 != connect_tx0
+    push_connect_reply(mut reply, connect_tx0, 99u64)
+    assert a.receive(16u64 * sec, reply).is_none()
+
+    // Current connect_tx1 succeeds; reply between Connect and Announce poll is ignored.
+    push_connect_reply(mut reply, connect_tx1, 777u64)
+    assert a.receive(16u64 * sec, reply).is_none()
+    assert a.receive(16u64 * sec, reply).is_none()
+
+    assert a.poll(16u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 31u64 * sec }
+    let announce_tx0 = read_u32_be(out.view_of(), 12)
+
+    // Wrong action (connect action 0) with announce_tx0 during WaitAnnounce -> ignored.
+    push_connect_reply(mut reply, announce_tx0, 888u64)
+    assert a.receive(17u64 * sec, reply).is_none()
+
+    // Older connect_tx1 with announce action during WaitAnnounce -> ignored.
+    push_announce_reply(mut reply, connect_tx1, 60i32, 0i32, 0i32, [])
+    assert a.receive(17u64 * sec, reply).is_none()
+
+    // Retry Announce: old announce_tx0 must be rejected, new announce_tx1 accepted.
+    assert a.poll(31u64 * sec, mut out) == UdpStep.Send { retry_at_ns: 61u64 * sec }
+    let announce_tx1 = read_u32_be(out.view_of(), 12)
+    assert announce_tx1 != announce_tx0
+    push_announce_reply(mut reply, announce_tx0, 60i32, 1i32, 2i32, [])
+    assert a.receive(32u64 * sec, reply).is_none()
+
+    push_announce_reply(mut reply, announce_tx1, 60i32, 1i32, 2i32, [])
+    assert a.receive(32u64 * sec, reply).is_some()
+}
+
+test "truncation at every length is handled safely without losing state" {
+    let a = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 2u32)
+    let out = std.bytes.Bytes.new()
+    let _ = a.poll(0u64, mut out)
+    let connect_tx = read_u32_be(out.view_of(), 12)
+
+    let full_connect = std.bytes.Bytes.new()
+    push_connect_reply(mut full_connect, connect_tx, 0x5566_7788u64)
+    for len in 0u64..16u64 {
+        assert a.receive(1u64, full_connect.view_range(0, len)).is_none()
+        // Must still be waiting for Connect, not transitioned.
+        assert a.next_poll_ns() == Option.Some(15_000_000_000u64)
+    }
+    assert a.receive(1u64, full_connect).is_none()
+    assert a.next_poll_ns() == Option.Some(0u64)
+
+    let _ = a.poll(1u64, mut out)
+    let announce_tx = read_u32_be(out.view_of(), 12)
+    let full_announce = std.bytes.Bytes.new()
+    push_announce_reply(mut full_announce, announce_tx, 120i32, 3i32, 4i32, [192, 0, 2, 1, 0x1a, 0xe1])
+    for len in 0u64..20u64 {
+        assert a.receive(2u64, full_announce.view_range(0, len)).is_none()
+        assert a.next_poll_ns() == Option.Some(15_000_000_001u64)
+    }
+    // At 21..25 bytes (1..5 bytes of partial peer), succeeds with 0 peers.
+    for len in 20u64..26u64 {
+        let b = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 2u32)
+        let _ = b.poll(0u64, mut out)
+        let b_conn = std.bytes.Bytes.new()
+        push_connect_reply(mut b_conn, read_u32_be(out.view_of(), 12), 1u64)
+        let _ = b.receive(0u64, b_conn)
+        let _ = b.poll(0u64, mut out)
+        let b_ann = std.bytes.Bytes.new()
+        push_announce_reply(mut b_ann, read_u32_be(out.view_of(), 12), 120i32, 3i32, 4i32, [192, 0, 2, 1, 0x1a, 0xe1])
+        assert match b.receive(0u64, b_ann.view_range(0, len)) {
+            .Some(UdpOutcome.Announced { response }) => response.peers.len() == 0u64,
+            _ => false,
+        }
+    }
+    assert match a.receive(2u64, full_announce) {
+        .Some(UdpOutcome.Announced { response }) => response.peers.len() == 1u64,
+        _ => false,
+    }
+}
+
+test "error replies in connect and announce sanitize non-utf8, control bytes, and length" {
+    let out = std.bytes.Bytes.new()
+
+    // Error during WaitConnect.
+    let a = UdpAnnounce.new(test_req(Event.Started, 50u64), test_sip_key(), 2u32)
+    let _ = a.poll(0u64, mut out)
+    let tx0 = read_u32_be(out.view_of(), 12)
+
+    let err_pkt = std.bytes.Bytes.new()
+    err_pkt.push_u32_be(3u32)
+    err_pkt.push_u32_be(tx0 ^ 0xffu32)
+    err_pkt.push_str("wrong tx")
+    assert a.receive(1u64, err_pkt).is_none()
+
+    err_pkt.clear()
+    err_pkt.push_u32_be(3u32)
+    err_pkt.push_u32_be(tx0)
+    err_pkt.push_bytes([0x1bu8, 0xffu8, 0xc2u8, 0x9bu8, 0x7fu8, '\n'])
+    for _ in 0..220 { err_pkt.push_byte('e') }
+    // Truncated error packet (< 8 bytes) returns None.
+    assert a.receive(1u64, err_pkt.view_range(0, 7)).is_none()
+
+    let res_connect = a.receive(1u64, err_pkt)
+    assert match move res_connect {
+        .Some(UdpOutcome.Error { message }) => {
+            message.len() == 200u64
+                && message.starts_with("\u{fffd}eee")
+                && (try std.bytes.validate_utf8(message)).is_ok()
+        },
+        _ => false,
+    }
+    assert a.next_poll_ns().is_none()
+
+    // Empty error message (exactly 8 bytes) during WaitAnnounce.
+    let b = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 2u32)
+    let _ = b.poll(0u64, mut out)
+    let reply = std.bytes.Bytes.new()
+    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 55u64)
+    let _ = b.receive(0u64, reply)
+    let _ = b.poll(0u64, mut out)
+    let ann_tx = read_u32_be(out.view_of(), 12)
+    err_pkt.clear()
+    err_pkt.push_u32_be(3u32)
+    err_pkt.push_u32_be(ann_tx)
+    assert b.receive(1u64, err_pkt) == Option.Some(UdpOutcome.Error { message: "" })
+}
+
+test "looks_like_reply demultiplexes BEP 15 actions 0..=3 from DHT and uTP" {
+    for len in 0u64..8u64 {
+        let short = std.bytes.Bytes.zeroed(len)
+        assert !looks_like_reply(short)
+    }
+    for action in 0u32..=3u32 {
+        let pkt = std.bytes.Bytes.new()
+        pkt.push_u32_be(action)
+        pkt.push_u32_be(0x12345678u32)
+        assert looks_like_reply(pkt)
+    }
+    let bad4 = std.bytes.Bytes.new()
+    bad4.push_u32_be(4u32)
+    bad4.push_u32_be(0u32)
+    assert !looks_like_reply(bad4)
+
+    // DHT bencoded KRPC dict ("d1:ad2:id20:...") and uTP v1 packets.
+    assert !looks_like_reply("d1:ad2:id20:01234567890123456789e")
+    assert !looks_like_reply([0x01u8, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert !looks_like_reply([0x41u8, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+test "parse_udp_url parses valid URLs including uppercase schemes and rejects invalid inputs" {
+    let u1 = parse_udp_url("udp://tracker.opentrackr.org:1337/announce")?
+    assert u1 == UdpEndpoint { host: "tracker.opentrackr.org", port: 1337u16 }
+
+    let u2 = parse_udp_url("UDP://TRACKER.EXAMPLE.COM:65535")?
+    assert u2 == UdpEndpoint { host: "TRACKER.EXAMPLE.COM", port: 65535u16 }
+
+    let u3 = parse_udp_url("Udp://192.0.2.1:1/announce?pass=1#frag")?
+    assert u3 == UdpEndpoint { host: "192.0.2.1", port: 1u16 }
+
+    let u4 = parse_udp_url("udp://[::1]:6969/announce")?
+    assert u4 == UdpEndpoint { host: "[::1]", port: 6969u16 }
+
+    assert (try parse_udp_url("http://tracker.example.com:80/announce")) == Result.Err(UdpUrlError.UnsupportedScheme)
+    assert (try parse_udp_url("https://tracker.example.com:443/announce")) == Result.Err(UdpUrlError.UnsupportedScheme)
+    assert (try parse_udp_url("udp:tracker.example.com:6969/announce")) == Result.Err(UdpUrlError.MissingAuthority)
+    assert (try parse_udp_url("udp://user:pass@tracker.example.com:6969/announce")) == Result.Err(UdpUrlError.HasUserinfo)
+    assert (try parse_udp_url("udp://user@tracker.example.com:6969")) == Result.Err(UdpUrlError.HasUserinfo)
+    assert (try parse_udp_url("udp://@tracker.example.com:6969")) == Result.Err(UdpUrlError.HasUserinfo)
+    assert (try parse_udp_url("udp://:6969/announce")) == Result.Err(UdpUrlError.EmptyHost)
+    assert (try parse_udp_url("udp:///announce")) == Result.Err(UdpUrlError.EmptyHost)
+    assert (try parse_udp_url("udp://")) == Result.Err(UdpUrlError.EmptyHost)
+    assert (try parse_udp_url("udp://[]:6969/announce")) == Result.Err(UdpUrlError.EmptyHost)
+    assert (try parse_udp_url("udp://tracker.example.com/announce")) == Result.Err(UdpUrlError.MissingPort)
+    assert (try parse_udp_url("udp://tracker.example.com")) == Result.Err(UdpUrlError.MissingPort)
+    assert (try parse_udp_url("udp://tracker.example.com:/announce")) == Result.Err(UdpUrlError.MissingPort)
+    assert (try parse_udp_url("udp://[::1]/announce")) == Result.Err(UdpUrlError.MissingPort)
+    assert (try parse_udp_url("udp://tracker.example.com:0/announce")) == Result.Err(UdpUrlError.InvalidPort)
+    assert (try parse_udp_url("udp://tracker.example.com:00000/announce")) == Result.Err(UdpUrlError.InvalidPort)
+    assert (try parse_udp_url("udp://tracker.example.com:65536/announce")) == Result.Err(UdpUrlError.InvalidPort)
+    assert (try parse_udp_url("udp://tracker.example.com:abc/announce")) == Result.Err(UdpUrlError.InvalidPort)
+    assert (try parse_udp_url("udp://tracker.example.com:-1/announce")) == Result.Err(UdpUrlError.InvalidPort)
+    assert (try parse_udp_url("udp://tracker.example.com:6969\n/announce")) == Result.Err(UdpUrlError.ControlChar)
+    assert (try parse_udp_url("udp://tracker\x00.example.com:6969")) == Result.Err(UdpUrlError.ControlChar)
+    assert (try parse_udp_url("udp://tracker.example.com:6969/\x7f")) == Result.Err(UdpUrlError.ControlChar)
+    assert (try parse_udp_url("udp://tracker.example.com:6969/\u{0085}")) == Result.Err(UdpUrlError.ControlChar)
+    assert (try parse_udp_url("")) == Result.Err(UdpUrlError.Malformed)
+    assert (try parse_udp_url("udp://host name:6969/announce")) == Result.Err(UdpUrlError.Malformed)
+    assert (try parse_udp_url("udp://[::1:6969/announce")) == Result.Err(UdpUrlError.Malformed)
+    assert (try parse_udp_url("udp://host\\path:6969/announce")) == Result.Err(UdpUrlError.Malformed)
+}
+
+test "fuzz arbitrary packets against UdpAnnounce.receive and looks_like_reply never trap" {
+    verify.property(seed: 11, trials: 1000) { mut t =>
+        let a = UdpAnnounce.new(test_req(Event.Started, t.draw<u64>()), test_sip_key(), t.pick(12).to_u32())
+        let out = std.bytes.Bytes.new()
+        let _ = a.poll(t.draw<u64>(), mut out)
+        let connect_tx = read_u32_be(out.view_of(), 12)
+
+        // Feed arbitrary bytes or header-aligned packets into WaitConnect.
+        let pkt = std.bytes.Bytes.new()
+        if t.pick(2) == 0 {
+            for _ in 0..t.pick(80) { pkt.push_byte(t.draw<u8>()) }
+        } else {
+            pkt.push_u32_be(t.pick(5).to_u32())
+            pkt.push_u32_be(if t.pick(2) == 0 { connect_tx } else { t.draw<u32>() })
+            for _ in 0..t.pick(40) { pkt.push_byte(t.draw<u8>()) }
+        }
+        let _ = looks_like_reply(pkt)
+        let ok = match a.receive(t.draw<u64>(), pkt) {
+            .None => true,
+            .Some(UdpOutcome.Error { message }) => {
+                message.len() <= 200u64 && (try std.bytes.validate_utf8(message)).is_ok()
+            },
+            .Some(UdpOutcome.Announced { .. }) => false,
+        }
+
+        // Also test WaitAnnounce with arbitrary trailing payloads (both IPv4 and IPv6).
+        let b = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 4u32, t.pick(2) == 1)
+        let _ = b.poll(0u64, mut out)
+        let c_reply = std.bytes.Bytes.new()
+        push_connect_reply(mut c_reply, read_u32_be(out.view_of(), 12), t.draw<u64>())
+        let _ = b.receive(10u64, c_reply)
+        let _ = b.poll(10u64, mut out)
+        let ann_tx = read_u32_be(out.view_of(), 12)
+
+        let apkt = std.bytes.Bytes.new()
+        if t.pick(2) == 0 {
+            for _ in 0..t.pick(120) { apkt.push_byte(t.draw<u8>()) }
+        } else {
+            apkt.push_u32_be(t.pick(5).to_u32())
+            apkt.push_u32_be(if t.pick(2) == 0 { ann_tx } else { t.draw<u32>() })
+            for _ in 0..t.pick(100) { apkt.push_byte(t.draw<u8>()) }
+        }
+        let ok2 = match b.receive(20u64, apkt) {
+            .None => true,
+            .Some(UdpOutcome.Error { message }) => {
+                message.len() <= 200u64 && (try std.bytes.validate_utf8(message)).is_ok()
+            },
+            .Some(UdpOutcome.Announced { response }) => {
+                let no_zero_port = true
+                for p in response.peers {
+                    if p.port() == 0u16 { no_zero_port = false }
+                }
+                response.interval_s >= 60u64
+                    && response.interval_s <= 86400u64
+                    && response.peers.len() <= 1000u64
+                    && no_zero_port
+            },
+        }
+        ok && ok2
+    }
+}
+
+test "fuzz arbitrary strings against parse_udp_url never trap" {
+    verify.property(seed: 12, trials: 1000) { mut t =>
+        let raw = std.bytes.Bytes.new()
+        if t.pick(2) == 0 {
+            raw.push_str("udp://")
+        }
+        let alphabet: [u8] = "udpUDP:/@[]0123456789abcxyz.:?#\\ \t\n\x7f"
+        for _ in 0..t.pick(48) {
+            raw.push_byte(alphabet[t.pick(alphabet.len())])
+        }
+        if (try raw.to_str()) is .Ok(s) {
+            match (try parse_udp_url(s)) {
+                .Ok(ep) => ep.host.len() > 0u64 && ep.port > 0u16,
+                .Err(_) => true,
+            }
+        } else {
+            true
+        }
+    }
+}
+
+test "ipv6 udp announce parses 18-byte peers, skips port 0 and partial trailing bytes, and caps at 1000" {
+    let a = UdpAnnounce.new(test_req(Event.Started, 50u64), test_sip_key(), 4u32, true)
+    let out = std.bytes.Bytes.new()
+    let _ = a.poll(0u64, mut out)
+    let reply = std.bytes.Bytes.new()
+    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 0x0102_0304_0506_0708u64)
+    assert a.receive(1u64, reply).is_none()
+    let _ = a.poll(1u64, mut out)
+    let tx1 = read_u32_be(out.view_of(), 12)
+
+    // 2 valid IPv6 peers, 1 port-0 peer, and 10 trailing partial bytes (ignored).
+    let p6 = std.bytes.Bytes.new()
+    p6.push_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1a, 0xe1])
+    p6.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0])
+    p6.push_bytes([0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11, 0xc8, 0xd5])
+    p6.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    push_announce_reply(mut reply, tx1, 600i32, 2i32, 5i32, p6.view_of())
+    assert match a.receive(2u64, reply) {
+        .Some(UdpOutcome.Announced { response }) => {
+            response.peers.len() == 2u64
+                && response.peers[0].is_v6()
+                && response.peers[0].text() == "[2001:db8::1]:6881"
+                && response.peers[1].text() == "[2606:4700:4700::1111]:51413"
+        },
+        _ => false,
+    }
+
+    // Truncated partial peer at every length 20..38 yields 0 IPv6 peers.
+    for len in 20u64..38u64 {
+        let b = UdpAnnounce.new(test_req(Event.None, 50u64), test_sip_key(), 2u32, true)
+        let _ = b.poll(0u64, mut out)
+        let c_rep = std.bytes.Bytes.new()
+        push_connect_reply(mut c_rep, read_u32_be(out.view_of(), 12), 1u64)
+        let _ = b.receive(0u64, c_rep)
+        let _ = b.poll(0u64, mut out)
+        let a_rep = std.bytes.Bytes.new()
+        push_announce_reply(mut a_rep, read_u32_be(out.view_of(), 12), 120i32, 1i32, 1i32, p6.view_of()[0..18])
+        assert match b.receive(0u64, a_rep.view_range(0, len)) {
+            .Some(UdpOutcome.Announced { response }) => response.peers.len() == 0u64,
+            _ => false,
+        }
+    }
+
+    // Cap at 1000 IPv6 peers.
+    let c = UdpAnnounce.new(test_req(Event.None, 0u64), test_sip_key(), 2u32, true)
+    let _ = c.poll(0u64, mut out)
+    push_connect_reply(mut reply, read_u32_be(out.view_of(), 12), 9u64)
+    let _ = c.receive(0u64, reply)
+    let _ = c.poll(0u64, mut out)
+    let many6 = std.bytes.Bytes.new()
+    for i in 0u64..1020u64 {
+        many6.push_bytes([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (i >> 8u64).to_u8(), (i & 255u64).to_u8(), 0x1a, 0xe1])
+    }
+    push_announce_reply(mut reply, read_u32_be(out.view_of(), 12), 300i32, 0i32, 0i32, many6.view_of())
+    assert match c.receive(1u64, reply) {
+        .Some(UdpOutcome.Announced { response }) => response.peers.len() == 1000u64 && response.peers[999].is_v6(),
+        _ => false,
+    }
+}

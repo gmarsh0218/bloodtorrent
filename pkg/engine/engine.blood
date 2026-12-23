@@ -1,5 +1,9 @@
 /// The network reactor for one torrent: sockets in, [[bt.core]] decisions, sockets and jobs out.
 ///
+/// It starts from a parsed torrent, or from only an info hash. In that case it fetches the metadata
+/// from peers, hands it over through [[bt.engine.Engine.take_metadata]], and becomes an ordinary
+/// torrent once [[bt.engine.Engine.begin]] is called.
+///
 /// [[bt.engine.Engine.turn]] does one round of work and never blocks on anything but the poller, so a
 /// test can interleave several engines on one thread.
 namespace bt.engine
@@ -24,6 +28,9 @@ const READ_BUDGET: u64 = 262144
 /// A peer's unsent bytes above which no more of its blocks are read from disk.
 const TX_HIGH: u64 = 262144
 const MAX_QUEUED_UPLOADS: u64 = 1000
+/// Longest message accepted while the number of pieces is unknown: a bitfield for 8 million of them.
+const MAX_EARLY_EVENTS: u64 = 4096
+const MAX_EARLY_FRAME: u64 = 1048576
 
 @derive(Copy)
 pub struct Options {
@@ -32,7 +39,34 @@ pub struct Options {
     pub max_peers: u64 = 80,
     /// Bound on received data not yet verified and written.
     pub max_buffered: u64 = 268435456,
+    /// Join the DHT, on the UDP port with the listener's number. Never used for a private torrent.
+    pub dht: bool = false,
+    /// Dial and accept over uTP (BEP 29) as well as TCP, on the same UDP port.
+    pub utp: bool = true,
+    pub encryption: Encryption = Encryption.Accept,
+    /// Take IPv6 connections as well, when `listen` is every IPv4 address.
+    pub ipv6: bool = true,
+    /// Dial loopback addresses that other peers or the DHT suggest.
+    pub allow_loopback: bool = false,
 }
+
+/// What the caller wants of a running torrent. It may change at any time.
+@derive(Eq)
+pub struct Orders {
+    /// Finish up and return; only [[bt.engine.run]] looks at this.
+    pub stop: bool = false,
+    /// Leave every peer and stay idle, ready to resume.
+    pub paused: bool = false,
+    /// Limits in bytes per second over all peers; 0 means none.
+    pub max_down: u64 = 0,
+    pub max_up: u64 = 0,
+    /// One level per file: 0 skip, 1 low, 2 normal, 3 high. Empty means all normal.
+    pub priorities: Vec<u8> = [],
+}
+
+/// Where an address came from. A private torrent may only use the first two (BEP 27).
+@derive(Copy, Eq)
+pub enum Source { User, Tracker, Swarm }
 
 @derive(Copy, Eq)
 enum Phase { Connecting, Greeting, Open }
@@ -51,25 +85,59 @@ struct Conn {
     rx: std.bytes.Bytes,
     tx: std.bytes.Bytes,
     sent: u64 = 0,
+    read_armed: bool,
     write_armed: bool,
+    /// More may be waiting to be read than we were willing to take.
+    starved: bool = false,
+    veil: Veil = Veil.Undecided,
+    shake: Option<bt.mse.Handshake> = .None,
+    /// How much of `tx` is in its final, possibly encrypted, form.
+    sealed: u64 = 0,
+    send: bt.mse.Cipher = bt.mse.Cipher.none(),
+    receive: bt.mse.Cipher = bt.mse.Cipher.none(),
+    /// The peer has shown a valid handshake.
+    greeted: bool = false,
     uploads: std.VecDeque<bt.wire.BlockReq>,
     /// Reads whose data should still be sent when it arrives.
     reading: Vec<bt.wire.BlockReq>,
+    ext: Extensions,
+    /// What the peer said before the metadata told us how many pieces there are.
+    early: Vec<bt.core.Event>,
+    /// It joined before the metadata did, so it is past the point where a bitfield is allowed.
+    late: bool = false,
 }
 
 @derive(Copy)
-struct Candidate { addr: std.sys.SocketAddr, tries: u64, next_try_ns: u64, connected: bool, banned: bool }
+struct Candidate {
+    addr: std.sys.SocketAddr,
+    source: Source,
+    tries: u64 = 0,
+    next_try_ns: u64 = 0,
+    connected: bool = false,
+    banned: bool = false,
+    /// Not yet known to be out of reach over uTP.
+    utp: bool = true,
+    /// Whether to open with an encrypted handshake, and whether the other way was tried too.
+    veiled: bool = false,
+    flipped: bool = false,
+}
 
 struct Buffer { piece: u64, data: Vec<u8> }
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub struct Status {
-    pub pieces: u64,
-    pub have: u64,
-    pub peers: u64,
-    pub downloaded: u64,
-    pub uploaded: u64,
-    pub bytes_left: u64,
+    pub pieces: u64 = 0,
+    pub have: u64 = 0,
+    pub peers: u64 = 0,
+    pub downloaded: u64 = 0,
+    pub uploaded: u64 = 0,
+    pub bytes_left: u64 = 0,
+    /// The metadata is still on its way, so the sizes above mean nothing yet.
+    pub fetching: bool = false,
+    pub total_length: u64 = 0,
+    /// Missing bytes in the files that are wanted.
+    pub wanted_left: u64 = 0,
+    pub paused: bool = false,
 }
 
 /// `close` it when done: it owns the listener and every peer socket.
@@ -79,6 +147,43 @@ pub linear struct Engine {
     total_length: u64,
     peer_id: [u8; 20],
     options: Options,
+    seed: u64,
+    is_private: bool,
+    /// Each piece's size when they differ, as in a torrent with only v2 hashes.
+    sizes: Vec<u32> = [],
+    /// In the v2 swarm, where peers may ask for piece hashes.
+    v2: bool = false,
+    layers: Vec<Layer> = [],
+    /// Set while piece hashes are still being fetched, once the metadata has been.
+    layering: Option<LayerFetch> = .None,
+    /// Where each file starts, and its length.
+    spans: Vec<(u64, u64)> = [],
+    seeds: Vec<WebSeed> = [],
+    web_layout: Option<bt.webseed.TorrentLayout> = .None,
+    lan: Vec<bt.lan_net.Lsd>,
+    lan_due_ns: u64 = 0,
+    /// The port the router forwards to us, if it differs or not.
+    mapped: Option<u16> = .None,
+    /// The info dictionary as peers must receive it; empty until it is known.
+    raw_info: Vec<u8>,
+    /// Set while the metadata is still being fetched. `torrent` is a stand-in until then.
+    fetch: Option<bt.metainfo.MetadataFetch>,
+    fetched: Option<Vec<u8>>,
+    dht: Option<Dht>,
+    /// The socket the DHT and uTP share, or `NO_FD`.
+    udp: i32 = NO_FD,
+    utps: Vec<UtpLink>,
+    /// Scratch space for one outgoing datagram.
+    packet: std.bytes.Bytes,
+    secret: [u8; 32],
+    draws: u64 = 0,
+    orders: Orders = Orders {},
+    down: Pace = Pace {},
+    up: Pace = Pace {},
+    /// Rotates who goes first when there is not enough for everybody.
+    turns: u64 = 0,
+    /// The trackers have yet to hear that we paused.
+    owes_stopped: bool = false,
     torrent: bt.core.Torrent,
     poller: std.sys.Poller,
     timers: std.sys.TimerHeap,
@@ -105,21 +210,133 @@ pub linear struct Engine {
     /// Some trackers failed and others are still to be tried.
     mid_round: bool,
     tracker_note: str,
+    save_note: str = "",
+    net_note: str = "",
+    seed_note: str = "",
     failure: Option<str>,
+    /// The files, until they have been reported.
+    news: Vec<FileInfo>,
     stopping: bool = false,
 }
 
-/// Starts listening. `have` says which pieces are already verified on disk.
-pub fn Engine.open(meta: bt.metainfo.TorrentMeta, options: Options, have: [bool]) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    let entropy = try { std.sys.Random.bytes(28)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+}
+
+/// Starts listening. `have` says which pieces are already verified on disk, and `dht_id` is the
+/// node id used last time, if any.
+pub fn Engine.open(meta: bt.metainfo.TorrentMeta, options: Options, have: [bool], dht_id: Option<[u8; 20]>) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let e = open_bare(meta.info_hash, meta.announce_tiers.clone(), Options { dht: options.dht && !meta.is_private, ..options }, dht_id)?
+    e.adopt(meta, have)
+    e
+}
+
+/// Starts listening for a torrent known only by its magnet link.
+pub fn Engine.open_magnet(link: bt.metainfo.MagnetLink, options: Options, dht_id: Option<[u8; 20]>) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let e = open_bare(link.info_hash, magnet_tiers(link), options, dht_id)?
+    e.fetch = .Some(bt.metainfo.MetadataFetch.from_magnet(link))
+    e.v2 = !link.has_v1
+    e
+}
+
+/// A magnet link's trackers are all equals, so each is a tier of its own.
+fn magnet_tiers(link: bt.metainfo.MagnetLink) -> Vec<Vec<str>> {
+    let tiers: Vec<Vec<str>> = []
+    for url in link.trackers { tiers.push([url.clone()]) }
+    tiers
+}
+
+/// The metadata, once: the raw info dictionary, already checked against the info hash.
+pub fn Engine.take_metadata(mut e: Engine) -> Option<Vec<u8>> { std.mem.replace(mut e.fetched, .None) }
+
+/// Turns a fetched magnet link into a running torrent. If it proves private, everyone a tracker or
+/// the user did not name is forgotten, and so is the DHT.
+pub fn Engine.begin(mut e: Engine, q: Queues, meta: bt.metainfo.TorrentMeta, have: [bool]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    e.fetch = .None
+    if meta.is_private {
+        e.close_dht()
+        e.leave_lan()
+        let named = [c.addr for c in e.candidates if c.source != Source.Swarm]
+        // A peer that dialed us could be anyone.
+        let strangers = [c.id for c in e.conns if !(c.dialed is .Some(addr) && named.contains(addr))]
+        for id in strangers { e.drop_conn(id, false) }
+        e.candidates = e.candidates.filter { c => c.source != Source.Swarm }
+    }
+    e.left.clear()
+    for c in mut e.candidates {
+        c.tries = 0
+        c.next_try_ns = 0
+    }
+    e.adopt(meta, have)
+    if !e.orders.priorities.is_empty() { e.prioritize(q) }
+    let waiting = [c.id for c in e.conns if c.phase is .Open]
+    for id in waiting {
+        let .Some(i) = e.find(id) else { continue }
+        let fast = e.conns[i].ext.fast
+        let early = std.mem.take(mut e.conns[i].early)
+        e.apply(q, bt.core.Event.Joined { peer: id, fast }, [])
+        for ev in move early { if e.find(id).is_some() { e.apply(q, move ev, []) } }
+    }
+}
+
+/// Takes on everything the metadata decides.
+priv fn Engine.adopt(mut e: Engine, meta: bt.metainfo.TorrentMeta, have: [bool]) {
+    e.piece_length = meta.piece_length
+    e.v2 = meta.pieces.is_empty()
+    e.sizes = if e.v2 { [meta.piece_size(i).to_u32() for i in 0..meta.piece_count()] } else { [] }
+    e.total_length = meta.total_length
+    if e.v2 {
+        // Without the gaps, which no piece includes.
+        e.total_length = 0
+        for f in meta.files { e.total_length += f.length }
+    }
+    e.layers = if e.v2 { layers_of(meta) } else { [] }
+    e.spans = [(f.offset, f.length) for f in meta.files]
+    e.seeds = web_seeds(meta.web_seeds)
+    e.web_layout = web_layout(meta)
+    e.is_private = meta.is_private
+    e.raw_info = meta.raw_info.clone()
+    e.news = [FileInfo { path: std.text.join(f.path, "/"), length: f.length } for f in meta.files]
+    e.torrent = bt.core.Torrent.new(bt.core.Config {
+        piece_length: meta.piece_length,
+        total_length: e.total_length,
+        sizes: e.sizes.clone(),
+        upload_slots: e.options.upload_slots,
+        max_buffered: e.options.max_buffered,
+        seed: e.seed,
+    }, have)
+}
+
+priv fn open_bare(info_hash: [u8; 20], move tiers: Vec<Vec<str>>, options: Options, dht_id: Option<[u8; 20]>) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let e = listen_only(info_hash, move tiers, options)?
+    errdefer Engine.close(move e)
+    if options.dht || options.utp { e.open_udp() }
+    if options.dht && e.udp != NO_FD { e.open_dht(dht_id)? }
+    e
+}
+
+/// One IPv6 socket serves both families where the system lets it.
+priv fn open_listener(options: Options) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = options.listen.port()
+    if options.ipv6 && options.listen == std.sys.SocketAddr.unspecified(port) {
+        if (try std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions {})) is .Ok(fd) { return move fd }
+    }
+    std.sys.Net.listen(options.listen, std.sys.ListenOptions {})?
+}
+
+priv fn listen_only(info_hash: [u8; 20], move tiers: Vec<Vec<str>>, options: Options) -> Engine needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let entropy = random(60)?
     // Azureus-style client id, then random bytes. `BT` would claim to be the official client.
     let peer_id = [0u8; 20]
-    let prefix: [u8] = "-BD0001-"
+    let prefix: [u8] = "-BD0002-"
     for i in 0..20 { peer_id[i] = if i < 8 { prefix[i] } else { entropy[i] } }
     let seed: u64 = 0
     for i in 20u64..28 { seed = (seed << 8) | entropy[i].to_u64() }
 
-    let fd = std.sys.Net.listen(options.listen, std.sys.ListenOptions {})?
+    let secret = [0u8; 32]
+    for i in 0..32 { secret[i] = entropy[28 + i] }
+
+    let fd = open_listener(options)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     let port = std.sys.Net.local_port(fd)?
@@ -127,27 +344,29 @@ pub fn Engine.open(meta: bt.metainfo.TorrentMeta, options: Options, have: [bool]
     std.sys.Poll.register_fd(mut poller, fd.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
     let timers = std.sys.TimerHeap.new()
     timers.set(TICK_SLOT, .Some(std.sys.Clock.now()))
-    let config = bt.core.Config {
-        piece_length: meta.piece_length,
-        total_length: meta.total_length,
-        upload_slots: options.upload_slots,
-        max_buffered: options.max_buffered,
-        seed,
-    }
     Engine {
-        info_hash: meta.info_hash,
-        piece_length: meta.piece_length,
-        total_length: meta.total_length,
+        info_hash,
+        piece_length: 1,
+        total_length: 1,
         peer_id,
         options,
-        torrent: bt.core.Torrent.new(config, have),
+        seed,
+        is_private: false,
+        raw_info: [],
+        fetch: .None,
+        fetched: .None,
+        dht: .None,
+        utps: [],
+        packet: std.bytes.Bytes.with_capacity(1500),
+        secret,
+        torrent: bt.core.Torrent.new(bt.core.Config { piece_length: 1, total_length: 1, seed }, [false]),
         poller,
         timers,
         ready: [],
         listener: std.os.into_raw(move fd),
         port,
         conns: [],
-        next_id: 2,
+        next_id: 8,
         candidates: [],
         banned_ids: [],
         buffers: [],
@@ -156,7 +375,7 @@ pub fn Engine.open(meta: bt.metainfo.TorrentMeta, options: Options, have: [bool]
         reads_out: 0,
         downloaded: 0,
         uploaded: 0,
-        tiers: bt.tracker.TierList.new(meta.announce_tiers.clone(), seed),
+        tiers: bt.tracker.TierList.new(move tiers, seed),
         announce_key: (seed >> 32).to_u32(),
         announce_event: bt.tracker.Event.Started,
         announce_due_ns: 0,
@@ -165,12 +384,17 @@ pub fn Engine.open(meta: bt.metainfo.TorrentMeta, options: Options, have: [bool]
         mid_round: false,
         tracker_note: "",
         failure: .None,
+        news: [],
+        lan: Vec.new_linear<bt.lan_net.Lsd>(),
     }
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Poll } {
-    let Engine { conns, listener, poller, .. } = move e
-    for c in conns { fd_close(c.fd) }
+    e.close_dht()
+    let Engine { conns, listener, poller, udp, lan, .. } = move e
+    for lsd in move lan { lsd.close() }
+    for c in conns { if c.fd != NO_FD { fd_close(c.fd) } }
+    if udp != NO_FD { fd_close(udp) }
     fd_close(listener)
     let _ = std.sys.Poll.close(mut poller) ?? ()
 }
@@ -181,20 +405,40 @@ pub fn Engine.port(e: Engine) -> u16 { e.port }
 /// Why the engine cannot go on, once a disk operation has failed.
 pub fn Engine.failure(e: Engine) -> Option<str> { e.failure.clone() }
 
-/// The last tracker error, or empty after a successful announce.
-pub fn Engine.tracker_note(e: Engine) -> str { e.tracker_note.clone() }
+/// Current trouble that does not stop the torrent: the last tracker error, unless a later announce
+/// worked, and a failure to write down progress.
+pub fn Engine.note(e: Engine) -> str {
+    let parts: Vec<str> = []
+    if !e.tracker_note.is_empty() { parts.push("tracker: ${e.tracker_note}") }
+    if !e.save_note.is_empty() { parts.push("cannot save progress: ${e.save_note}") }
+    if !e.net_note.is_empty() { parts.push(e.net_note.clone()) }
+    if !e.seed_note.is_empty() { parts.push(e.seed_note.clone()) }
+    std.text.join(parts, "  ")
+}
 
 pub fn Engine.status(e: Engine) -> Status {
     let open: u64 = 0
     for c in e.conns { if c.phase is .Open { open += 1 } }
     Status {
-        pieces: (e.total_length - 1) / e.piece_length + 1,
+        pieces: e.piece_count(),
         have: e.torrent.have_count(),
         peers: open,
         downloaded: e.downloaded,
         uploaded: e.uploaded,
         bytes_left: e.torrent.bytes_left(),
+        fetching: e.fetch.is_some(),
+        total_length: e.total_length,
+        wanted_left: e.torrent.wanted_left(),
+        paused: e.orders.paused,
     }
+}
+
+fn Engine.piece_count(e: Engine) -> u64 {
+    if e.sizes.is_empty() { (e.total_length - 1) / e.piece_length + 1 } else { e.sizes.len() }
+}
+
+fn Engine.piece_size(e: Engine, piece: u64) -> u64 {
+    if e.sizes.is_empty() { std.num.min(e.piece_length, e.total_length - piece * e.piece_length) } else { e.sizes[piece].to_u64() }
 }
 
 /// A waker that ends a `turn` early from another thread.
@@ -210,10 +454,33 @@ pub fn Engine.stop_on(mut e: Engine, fd: std.os.BorrowedFd) needs { std.sys.Poll
 pub fn Engine.stopping(e: Engine) -> bool { e.stopping }
 
 /// Offers an address to connect to.
-pub fn Engine.add_peer(mut e: Engine, addr: std.sys.SocketAddr) {
-    if e.candidates.len() >= MAX_CANDIDATES || addr.port() == 0 { return }
-    for c in e.candidates { if c.addr == addr { return } }
-    e.candidates.push(Candidate { addr, tries: 0, next_try_ns: 0, connected: false, banned: false })
+pub fn Engine.add_peer(mut e: Engine, addr: std.sys.SocketAddr, source: Source) {
+    if addr.port() == 0 || (source == Source.Swarm && (e.is_private || !e.worth_dialing(addr))) { return }
+    for i in 0..e.candidates.len() {
+        if e.candidates[i].addr == addr {
+            // A tracker's word outranks the swarm's, should the torrent prove private.
+            if e.candidates[i].source == Source.Swarm { e.candidates[i].source = source }
+            return
+        }
+    }
+    if e.candidates.len() >= MAX_CANDIDATES { return }
+    e.candidates.push(Candidate { addr, source, veiled: e.options.encryption is .Prefer | .Require })
+}
+
+/// Strangers must not be able to point us at ourselves, or at addresses that are no single host.
+priv fn Engine.worth_dialing(e: Engine, addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => {
+            let first = ip.octets()[0]
+            first != 0 && first < 224 && (first != 127 || e.options.allow_loopback)
+        }
+        .V6 { ip, .. } => {
+            let o = ip.octets()
+            // Neither unspecified, loopback or an IPv4 address in disguise, nor multicast or link-local.
+            let small = for i in 0..10 { if o[i] != 0 { break false } } else { true }
+            !small && o[0] != 255 && !(o[0] == 254 && o[1] & 192 == 128)
+        }
+    }
 }
 
 /// What to tell the tracker now, with `event`.
@@ -224,7 +491,7 @@ pub fn Engine.announce_job(e: Engine, event: bt.tracker.Event) -> Option<Announc
         req: bt.tracker.AnnounceRequest {
             info_hash: e.info_hash,
             peer_id: e.peer_id,
-            port: e.port,
+            port: e.public_port(),
             uploaded: e.uploaded,
             downloaded: e.downloaded,
             left: e.torrent.bytes_left(),
@@ -235,17 +502,25 @@ pub fn Engine.announce_job(e: Engine, event: bt.tracker.Event) -> Option<Announc
     })
 }
 
+/// Whether the download finished without the tracker having been told.
+fn Engine.owes_completed(e: Engine) -> bool { e.announce_event is .Completed }
+
 /// Waits up to `max_wait_ns` for something to happen and deals with everything that has.
 pub fn Engine.turn(mut e: Engine, q: Queues, max_wait_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     e.take_done(q)
-    e.flush_all(q)
+    e.move_bytes(q)
     let ready = std.mem.take(mut e.ready)
-    let _ = std.sys.Poll.wait_timers(mut e.poller, mut e.timers, mut ready, .Some(max_wait_ns))?
+    let wait = e.longest_wait(std.sys.Clock.now(), max_wait_ns)
+    let _ = std.sys.Poll.wait_timers(mut e.poller, mut e.timers, mut ready, .Some(wait))?
     for ev in ready {
         if ev.token == LISTENER {
             e.accept_all()
         } else if ev.token == STOP {
             e.stopping = true
+        } else if ev.token == UDP {
+            e.read_udp(q)
+        } else if ev.token == LAN {
+            e.read_lan()
         } else if ev.token.timer_slot() is .Some(slot) {
             if e.timers.take_fired(slot) {
                 let now = std.sys.Clock.now()
@@ -258,10 +533,59 @@ pub fn Engine.turn(mut e: Engine, q: Queues, max_wait_ns: u64) needs { std.sys.N
     }
     e.ready = ready
     e.take_done(q)
-    e.flush_all(q)
+    e.move_bytes(q)
 }
 
-priv fn Engine.find(e: Engine, id: u64) -> Option<u64> {
+/// Reads and writes whatever the limits allow by now.
+priv fn Engine.move_bytes(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    e.down.refill(now)
+    e.up.refill(now)
+    e.feed_starved(q)
+    e.start_fetches(q, now)
+    e.flush_all(q)
+    e.drive_utp(q)
+}
+
+/// Takes on what the caller wants from here on.
+pub fn Engine.obey(mut e: Engine, q: Queues, orders: Orders) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if orders == e.orders { return }
+    e.down.set(orders.max_down)
+    e.up.set(orders.max_up)
+    let was_paused = e.orders.paused
+    let reordered = orders.priorities != e.orders.priorities
+    e.orders = orders.clone()
+    if reordered && e.fetch.is_none() { e.prioritize(q) }
+    if orders.paused && !was_paused {
+        let everyone = [c.id for c in e.conns]
+        for id in everyone { e.drop_conn(id, false) }
+        for k in 0..e.seeds.len() { e.retire_web_seed(q, k) }
+        e.report_left(q)
+        e.owes_stopped = true
+    } else if was_paused && !orders.paused {
+        for c in mut e.candidates {
+            c.tries = 0
+            c.next_try_ns = 0
+        }
+        e.owes_stopped = false
+        e.announce_event = bt.tracker.Event.Started
+        e.announce_due_ns = 0
+    }
+}
+
+/// Tells the core how much each piece matters: as much as the most wanted file it touches.
+priv fn Engine.prioritize(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let levels: Vec<u8> = [0u8 for _ in 0..e.piece_count()]
+    for i in 0..e.spans.len() {
+        let (start, length) = e.spans[i]
+        if length == 0 { continue }
+        let level = if i < e.orders.priorities.len() { std.num.min(e.orders.priorities[i], 3) } else { 2 }
+        for p in (start / e.piece_length)..=((start + length - 1) / e.piece_length) { levels[p] = std.num.max(levels[p], level) }
+    }
+    e.apply(q, bt.core.Event.Prioritize { levels }, [])
+}
+
+fn Engine.find(e: Engine, id: u64) -> Option<u64> {
     for i in 0..e.conns.len() { if e.conns[i].id == id { return .Some(i) } }
     .None
 }
@@ -277,16 +601,39 @@ priv fn Engine.tick(mut e: Engine, q: Queues, now: u64) needs { std.sys.Net, std
                 e.conns[i].nudged = true
                 bt.wire.push_keep_alive(mut e.conns[i].tx)
             }
-        } else if now - e.conns[i].since_ns > GREETING_TIMEOUT {
+        } else if now - e.conns[i].since_ns > (if e.conns[i].phase is .Connecting && e.conns[i].fd == NO_FD { UTP_TIMEOUT } else { GREETING_TIMEOUT }) {
             expired.push(e.conns[i].id)
         }
     }
     for id in expired { e.drop_conn(id, false) }
-    e.apply(q, bt.core.Event.Tick, [])
+    if e.fetch.is_none() { e.apply(q, bt.core.Event.Tick, []) }
+    for i in 0..e.conns.len() {
+        if !(e.conns[i].phase is .Open) { continue }
+        if e.fetch.is_some() {
+            e.ask_metadata(i, now)
+            e.ask_layers(i, now)
+        }
+        e.share_peers(i, now)
+    }
+    e.tick_dht(q, now)
+    e.tick_lan(now)
+    e.tick_web_seeds(q, now)
+    if e.orders.paused {
+        if e.owes_stopped && !e.announcing {
+            e.owes_stopped = false
+            if e.announce_job(bt.tracker.Event.Stopped) is .Some(job) {
+                e.announcing = true
+                let _ = q.announces.send(job)
+            }
+        }
+        return
+    }
     e.dial_more(now)
     if !e.announcing && now >= e.announce_due_ns {
         if e.announce_job(e.announce_event) is .Some(job) {
             e.announcing = true
+            // Zero again by the time of the answer means there is more to say.
+            e.announce_due_ns = 1
             let _ = q.announces.send(job)
         }
     }
@@ -302,6 +649,11 @@ priv fn Engine.dial_more(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.P
         e.candidates[i].tries += 1
         // Doubles from 30 seconds to 32 minutes.
         e.candidates[i].next_try_ns = now + (30 * SECOND << std.num.min(c.tries, 6).to_u32())
+        if c.utp && e.options.utp && e.udp != NO_FD && c.addr is .V4 { .. } {
+            e.dial_utp(c.addr, now)
+            dialing += 1
+            continue
+        }
         let started = try std.sys.Net.connect_start(c.addr)
         match move started {
             .Err(_) => {}
@@ -313,7 +665,7 @@ priv fn Engine.dial_more(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.P
 
 priv fn Engine.accept_all(mut e: Engine) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while fd_accept(e.listener) is .Some(fd) {
-        if e.conns.len() >= e.options.max_peers {
+        if e.orders.paused || e.conns.len() >= e.options.max_peers {
             fd_close(fd)
         } else {
             let _ = e.add_conn(fd, .None, Phase.Greeting, std.sys.Clock.now())
@@ -321,13 +673,13 @@ priv fn Engine.accept_all(mut e: Engine) needs { std.sys.Net, std.sys.Poll, std.
     }
 }
 
-/// Takes ownership of `fd`. Answers false, with it closed, if it could not be watched.
-priv fn Engine.add_conn(mut e: Engine, fd: i32, dialed: Option<std.sys.SocketAddr>, phase: Phase, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+/// Takes ownership of `fd`, or of the uTP link just made if that is `NO_FD`. Answers false, with it closed, if it could not be watched.
+fn Engine.add_conn(mut e: Engine, fd: i32, dialed: Option<std.sys.SocketAddr>, phase: Phase, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
     let id = e.next_id
     e.next_id += 1
     let connecting = phase is .Connecting
     let interest = if connecting { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-    if (try std.sys.Poll.register(mut e.poller, fd, std.sys.Token { raw: id }, interest)).is_err() {
+    if fd != NO_FD && (try std.sys.Poll.register(mut e.poller, fd, std.sys.Token { raw: id }, interest)).is_err() {
         fd_close(fd)
         return false
     }
@@ -335,23 +687,28 @@ priv fn Engine.add_conn(mut e: Engine, fd: i32, dialed: Option<std.sys.SocketAdd
         id, fd, dialed, phase,
         since_ns: now, last_rx_ns: now, last_tx_ns: now, nudged: false,
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
-        write_armed: connecting,
+        read_armed: !connecting, write_armed: connecting,
         uploads: std.VecDeque.new(), reading: [],
-    }
-    if dialed is .Some(addr) {
-        // The caller speaks first; a called peer answers once it knows the torrent.
-        e.push_greeting(mut conn.tx)
-        e.mark_candidate(addr, true, false)
+        ext: Extensions { pex_told: [] },
+        early: [],
     }
     e.conns.push(conn)
+    if dialed is .Some(addr) {
+        // The caller speaks first; a called peer answers once it knows the torrent.
+        let veiled = for c in e.candidates { if c.addr == addr { break c.veiled } } else { false }
+        e.speak_first(e.conns.len() - 1, veiled)
+        e.mark_candidate(addr, true, false)
+    }
     true
 }
 
-priv fn Engine.push_greeting(e: Engine, mut out: std.bytes.Bytes) {
-    bt.wire.push_handshake(mut out, bt.wire.Handshake { reserved: [0u8; 8], info_hash: e.info_hash, peer_id: e.peer_id })
+fn Engine.push_greeting(e: Engine, mut out: std.bytes.Bytes) {
+    let reserved = bt.wire.reserved(bt.wire.Features { extensions: true, dht: e.dht.is_some(), fast: true })
+    if e.v2 { reserved[7] |= bt.wire.V2_BIT }
+    bt.wire.push_handshake(mut out, bt.wire.Handshake { reserved, info_hash: e.info_hash, peer_id: e.peer_id })
 }
 
-priv fn Engine.mark_candidate(mut e: Engine, addr: std.sys.SocketAddr, connected: bool, ban: bool) {
+fn Engine.mark_candidate(mut e: Engine, addr: std.sys.SocketAddr, connected: bool, ban: bool) {
     for i in 0..e.candidates.len() {
         if e.candidates[i].addr == addr {
             e.candidates[i].connected = connected
@@ -361,17 +718,43 @@ priv fn Engine.mark_candidate(mut e: Engine, addr: std.sys.SocketAddr, connected
 }
 
 /// Closes a connection. The core hears about it from `apply`, which may be running now.
-priv fn Engine.drop_conn(mut e: Engine, id: u64, ban: bool) needs { std.sys.Net, std.sys.Poll } {
+fn Engine.drop_conn(mut e: Engine, id: u64, ban: bool) needs { std.sys.Net, std.sys.Poll } {
     let .Some(i) = e.find(id) else { return }
     let last = e.conns.len() - 1
     e.conns.swap(i, last)
     let fd = e.conns[last].fd
-    if e.conns[last].dialed is .Some(addr) { e.mark_candidate(addr, false, ban) }
+    if e.conns[last].dialed is .Some(addr) {
+        e.mark_candidate(addr, false, ban)
+        if !e.conns[last].greeted { e.try_differently(addr, e.conns[last].phase is .Connecting, fd == NO_FD) }
+    }
     if ban && e.banned_ids.len() < MAX_CANDIDATES { e.banned_ids.push(e.conns[last].peer_id) }
     if e.conns[last].phase is .Open { e.left.push(id) }
     e.conns.truncate(last)
+    if fd == NO_FD {
+        if e.utp_index(id) is .Some(k) {
+            e.utps[k].conn.close()
+            e.utps[k].id = 0
+        }
+        return
+    }
     let _ = std.sys.Poll.deregister(mut e.poller, fd) ?? ()
     fd_close(fd)
+}
+
+/// After a peer hung up without a word, decides whether another way in deserves an attempt now.
+priv fn Engine.try_differently(mut e: Engine, addr: std.sys.SocketAddr, connecting: bool, over_utp: bool) {
+    let may_flip = e.options.encryption is .Accept | .Prefer
+    for c in mut e.candidates {
+        if c.addr != addr { continue }
+        if connecting && over_utp {
+            c.utp = false
+            c.next_try_ns = 0
+        } else if !connecting && may_flip && !c.flipped {
+            c.flipped = true
+            c.veiled = !c.veiled
+            c.next_try_ns = 0
+        }
+    }
 }
 
 priv fn Engine.on_ready(mut e: Engine, q: Queues, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -381,24 +764,43 @@ priv fn Engine.on_ready(mut e: Engine, q: Queues, ev: std.sys.PollEvent) needs {
         if !fd_connected(e.conns[i].fd) { return e.drop_conn(id, false) }
         e.conns[i].phase = Phase.Greeting
         e.conns[i].since_ns = std.sys.Clock.now()
+        if !e.watch(i, true, false) { e.drop_conn(id, false) }
         return
     }
     // Writes happen in `flush_all`; a hang-up shows as a failed or empty read.
     if ev.readable || ev.hangup || ev.error { e.read_from(q, id) }
 }
 
-priv fn Engine.read_from(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Engine.read_from(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let budget = READ_BUDGET
-    while budget > 0 {
+    loop {
         let .Some(i) = e.find(id) else { return }
-        match fd_recv(e.conns[i].fd, mut e.conns[i].rx, budget) {
+        let allowed = e.down.allowance()
+        if budget == 0 || allowed == 0 {
+            // The poller tells us again about a socket with more to read, but not about uTP, and
+            // not usefully while a limit forbids reading.
+            if allowed == 0 || e.conns[i].fd == NO_FD {
+                e.conns[i].starved = true
+                let writable = e.conns[i].write_armed
+                if !e.watch(i, false, writable) { e.drop_conn(id, false) }
+            }
+            return
+        }
+        // Under a limit, small helpings let every peer have some.
+        let helping = std.num.min(budget, if e.down.rate == 0 { budget } else { std.num.min(allowed, bt.wire.BLOCK_LEN) })
+        let before = e.conns[i].rx.len()
+        match e.pull(i, helping) {
             .Blocked => { return }
             .Closed => { return e.drop_conn(id, false) }
             .Moved { bytes } => {
                 budget -= std.num.min(bytes, budget)
+                if e.down.rate > 0 { budget = 0 }
+                e.down.spend(bytes)
                 e.conns[i].last_rx_ns = std.sys.Clock.now()
             }
         }
+        if !e.unveil(i, before) { return e.drop_conn(id, false) }
+        if !(e.conns[i].veil is .Settled) { continue }
         if e.conns[i].phase is .Greeting && !e.greet(q, i) { return }
         e.read_messages(q, id)
     }
@@ -413,6 +815,7 @@ priv fn Engine.greet(mut e: Engine, q: Queues, i: u64) -> bool needs { std.sys.N
         return false
     }
     let .Some(h) = parsed else { return false }
+    e.conns[i].greeted = true
     // A connection to ourselves is never worth retrying.
     let is_self = h.peer_id == e.peer_id
     let is_known = e.banned_ids.contains(h.peer_id) || for c in e.conns { if c.phase is .Open && c.peer_id == h.peer_id { break true } } else { false }
@@ -429,17 +832,36 @@ priv fn Engine.greet(mut e: Engine, q: Queues, i: u64) -> bool needs { std.sys.N
         e.push_greeting(mut hello_back)
         e.conns[i].tx.push_bytes(hello_back)
     }
-    e.apply(q, bt.core.Event.Joined { peer: id }, [])
-    true
+    e.conns[i].ext.on = bt.wire.has_extensions(h.reserved)
+    e.conns[i].ext.fast = bt.wire.has_fast_extension(h.reserved)
+    e.conns[i].ext.dht = bt.wire.has_dht(h.reserved)
+    if e.conns[i].ext.on {
+        e.say_extensions(i)
+    } else if e.fetch.is_some() {
+        // It cannot give us the metadata, so make room for someone who can.
+        e.drop_conn(id, false)
+        return false
+    }
+    let fast = e.conns[i].ext.fast
+    if e.conns[i].ext.dht && e.dht.is_some() { bt.wire.push_port(mut e.conns[i].tx, e.port) }
+    e.ask_layers(i, std.sys.Clock.now())
+    if e.fetch.is_none() {
+        e.apply(q, bt.core.Event.Joined { peer: id, fast }, [])
+    } else {
+        e.conns[i].late = true
+        if fast { bt.wire.push_have_none(mut e.conns[i].tx) }
+    }
+    // The core may already have found a reason to hang up.
+    e.find(id).is_some()
 }
 
 /// Handles every complete message in the peer's buffer.
-priv fn Engine.read_messages(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Engine.read_messages(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some(start) = e.find(id) else { return }
     // Taken out so message bodies can be read while the engine changes.
     let rx = std.mem.take(mut e.conns[start].rx)
-    let bitfield_len = (e.status().pieces + 7) / 8
-    let max_len = std.num.max(bitfield_len, bt.wire.MAX_BLOCK_LEN + 8) + 1
+    let bitfield_len = (e.piece_count() + 7) / 8
+    let max_len = if e.fetch.is_some() { MAX_EARLY_FRAME } else { std.num.max(bitfield_len, bt.wire.MAX_BLOCK_LEN + 8) + 1 }
     let at: u64 = 0
     loop {
         let rest = rx.view_range(at, rx.len())
@@ -447,7 +869,7 @@ priv fn Engine.read_messages(mut e: Engine, q: Queues, id: u64) needs { std.sys.
             .Err(_) => { return e.drop_and_report(q, id) }
             .Ok(bt.wire.Decoded.NeedMore) => { break }
             .Ok(bt.wire.Decoded.Frame { msg, consumed }) => {
-                e.on_message(q, id, msg, rest)
+                e.on_message(q, id, msg, rest[..consumed])
                 at += consumed
             }
         }
@@ -459,14 +881,26 @@ priv fn Engine.read_messages(mut e: Engine, q: Queues, id: u64) needs { std.sys.
     }
 }
 
-priv fn Engine.drop_and_report(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Engine.drop_and_report(mut e: Engine, q: Queues, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     e.drop_conn(id, false)
     e.report_left(q)
 }
 
 priv fn Engine.on_message(mut e: Engine, q: Queues, peer: u64, msg: bt.wire.Msg, frame: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if msg is .Extended { id, payload } { return e.on_extended(q, peer, id, frame[payload.start..payload.end]) }
+    if msg is .Unknown { id: 21 | 22 | 23 } { return e.on_hashes(q, peer, frame) }
     let ev = match msg {
-        .KeepAlive | .Unknown { .. } => { return }
+        // Suggestions and allowed-fast pieces are offers we are free to ignore.
+        .KeepAlive | .Unknown { .. } | .Extended { .. } | .Suggest { .. } | .AllowedFast { .. } => { return }
+        .Port { port } => {
+            if e.find(peer) is .Some(i) {
+                if e.conns[i].dialed is .Some(addr) { e.add_dht_nodes([addr.with_port(port)]) }
+            }
+            return
+        }
+        .HaveAll => bt.core.Event.HaveAll { peer },
+        .HaveNone => bt.core.Event.HaveNone { peer },
+        .Reject { req } => bt.core.Event.Rejected { peer, req },
         .Choke => bt.core.Event.Choked { peer },
         .Unchoke => bt.core.Event.Unchoked { peer },
         .Interested => bt.core.Event.Interested { peer },
@@ -476,6 +910,8 @@ priv fn Engine.on_message(mut e: Engine, q: Queues, peer: u64, msg: bt.wire.Msg,
         .Request { req } => bt.core.Event.Requested { peer, req },
         .Cancel { req } => bt.core.Event.Cancelled { peer, req },
         .Piece { piece, begin, data } => {
+            // Nobody was asked for data yet.
+            if e.fetch.is_some() { return }
             let body = frame[data.start..data.end]
             e.downloaded += body.len()
             let req = bt.wire.BlockReq { piece, begin, len: body.len().to_u32() }
@@ -483,12 +919,16 @@ priv fn Engine.on_message(mut e: Engine, q: Queues, peer: u64, msg: bt.wire.Msg,
             return
         }
     }
-    e.apply(q, move ev, [])
+    if e.fetch.is_none() { return e.apply(q, move ev, []) }
+    let .Some(i) = e.find(peer) else { return }
+    // A bitfield can only come first, and this much news is easier to hear again after redialing.
+    if e.conns[i].early.len() >= MAX_EARLY_EVENTS || (ev is .Bitfield { .. } && !e.conns[i].early.is_empty()) { return e.drop_and_report(q, peer) }
+    e.conns[i].early.push(move ev)
 }
 
 /// Feeds the core one event and carries out its answer. `body` is the block that came with a
 /// `Block` event.
-priv fn Engine.apply(mut e: Engine, q: Queues, move ev: bt.core.Event, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Engine.apply(mut e: Engine, q: Queues, move ev: bt.core.Event, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let actions = std.mem.take(mut e.actions)
     actions.clear()
     e.torrent.step(std.sys.Clock.now(), move ev, mut actions)
@@ -497,27 +937,53 @@ priv fn Engine.apply(mut e: Engine, q: Queues, move ev: bt.core.Event, body: [u8
     e.report_left(q)
 }
 
-priv fn Engine.report_left(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Engine.report_left(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while e.left.len() > 0 {
         let peer = e.left[e.left.len() - 1]
         e.left.truncate(e.left.len() - 1)
-        e.apply(q, bt.core.Event.Left { peer }, [])
+        if e.fetch.is_some() { e.with_fetch { mut f => f.left(peer) } } else { e.apply(q, bt.core.Event.Left { peer }, []) }
     }
 }
 
 priv fn Engine.perform(mut e: Engine, q: Queues, action: bt.core.Action, body: [u8]) needs { std.sys.Net, std.sys.Poll } {
     match action {
         .SendBitfield { peer } => {
-            let bits = e.torrent.bitfield()
-            if e.find(peer) is .Some(i) { bt.wire.push_bitfield(mut e.conns[i].tx, bits) }
+            let .Some(i) = e.find(peer) else { return }
+            let have = e.torrent.have_count()
+            if e.conns[i].late {
+                for piece in 0..e.torrent.bitfield().len() * 8 {
+                    if bit(e.torrent.bitfield(), piece) { bt.wire.push_have(mut e.conns[i].tx, piece.to_u32()) }
+                }
+            } else if e.conns[i].ext.fast && have == 0 {
+                bt.wire.push_have_none(mut e.conns[i].tx)
+            } else if e.conns[i].ext.fast && e.torrent.is_complete() {
+                bt.wire.push_have_all(mut e.conns[i].tx)
+            } else {
+                bt.wire.push_bitfield(mut e.conns[i].tx, e.torrent.bitfield())
+            }
         }
         .SendChoke { peer } => { if e.find(peer) is .Some(i) { bt.wire.push_choke(mut e.conns[i].tx) } }
         .SendUnchoke { peer } => { if e.find(peer) is .Some(i) { bt.wire.push_unchoke(mut e.conns[i].tx) } }
         .SendInterested { peer } => { if e.find(peer) is .Some(i) { bt.wire.push_interested(mut e.conns[i].tx) } }
         .SendNotInterested { peer } => { if e.find(peer) is .Some(i) { bt.wire.push_not_interested(mut e.conns[i].tx) } }
         .SendHave { peer, piece } => { if e.find(peer) is .Some(i) { bt.wire.push_have(mut e.conns[i].tx, piece) } }
-        .SendRequest { peer, req } => { if e.find(peer) is .Some(i) { bt.wire.push_request(mut e.conns[i].tx, req) } }
-        .SendCancel { peer, req } => { if e.find(peer) is .Some(i) { bt.wire.push_cancel(mut e.conns[i].tx, req) } }
+        .SendRequest { peer, req } => {
+            if e.find(peer) is .Some(i) {
+                bt.wire.push_request(mut e.conns[i].tx, req)
+            } else if e.web_seed(peer) is .Some(k) {
+                e.seeds[k].wanted.push_back(req)
+            }
+        }
+        .SendCancel { peer, req } => {
+            if e.find(peer) is .Some(i) {
+                bt.wire.push_cancel(mut e.conns[i].tx, req)
+            } else if e.web_seed(peer) is .Some(k) {
+                for _ in 0..e.seeds[k].wanted.len() {
+                    if e.seeds[k].wanted.pop_front() is .Some(r) { if r != req { e.seeds[k].wanted.push_back(r) } }
+                }
+            }
+        }
+        .SendReject { peer, req } => { if e.find(peer) is .Some(i) { bt.wire.push_reject(mut e.conns[i].tx, req) } }
         .KeepBlock { req } => e.keep_block(req, body),
         .VerifyPiece { piece } => { if e.take_buffer(piece) is .Some(data) { let _ = q.jobs.send(Job.Commit { piece, data }) } }
         .DropPiece { piece } => { let _ = e.take_buffer(piece) }
@@ -529,19 +995,35 @@ priv fn Engine.perform(mut e: Engine, q: Queues, action: bt.core.Action, body: [
         }
         .DropUpload { peer, req } => {
             if e.find(peer) is .Some(i) {
+                let found = take_req(mut e.conns[i].reading, req)
                 for _ in 0..e.conns[i].uploads.len() {
-                    if e.conns[i].uploads.pop_front() is .Some(r) { if r != req { e.conns[i].uploads.push_back(r) } }
+                    if e.conns[i].uploads.pop_front() is .Some(r) { if r != req { e.conns[i].uploads.push_back(r) } else { found = true } }
                 }
-                let _ = take_req(mut e.conns[i].reading, req)
+                if found && e.conns[i].ext.fast { bt.wire.push_reject(mut e.conns[i].tx, req) }
             }
         }
         .DropUploads { peer } => {
             if e.find(peer) is .Some(i) {
+                if e.conns[i].ext.fast {
+                    for req in e.conns[i].reading { bt.wire.push_reject(mut e.conns[i].tx, req) }
+                    for _ in 0..e.conns[i].uploads.len() {
+                        if e.conns[i].uploads.pop_front() is .Some(req) { bt.wire.push_reject(mut e.conns[i].tx, req) }
+                    }
+                }
                 e.conns[i].uploads.clear()
                 e.conns[i].reading.clear()
             }
         }
-        .Disconnect { peer, ban } => e.drop_conn(peer, ban),
+        .Disconnect { peer, ban } => {
+            if e.web_seed(peer) is .Some(k) {
+                e.seeds[k].id = 0
+                e.seeds[k].wanted.clear()
+                if ban { e.seeds[k].health.on_bad_piece(0) }
+                e.left.push(peer)
+            } else {
+                e.drop_conn(peer, ban)
+            }
+        }
         .Completed => {
             e.announce_event = bt.tracker.Event.Completed
             e.announce_due_ns = 0
@@ -553,7 +1035,7 @@ priv fn Engine.keep_block(mut e: Engine, req: bt.wire.BlockReq, body: [u8]) {
     let piece = req.piece.to_u64()
     let at = for i in 0..e.buffers.len() { if e.buffers[i].piece == piece { break i } } else { e.buffers.len() }
     if at == e.buffers.len() {
-        let size = std.num.min(e.piece_length, e.total_length - piece * e.piece_length)
+        let size = e.piece_size(piece)
         e.buffers.push(Buffer { piece, data: std.bytes.Bytes.zeroed(size).into_vec() })
     }
     let begin = req.begin.to_u64()
@@ -579,22 +1061,36 @@ priv fn take_req(mut list: Vec<bt.wire.BlockReq>, req: bt.wire.BlockReq) -> bool
 }
 
 /// Handles everything the workers have finished.
-priv fn Engine.take_done(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Engine.take_done(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while q.mappings.try_recv() is .Ok(status) { e.on_mapping(status) }
     while q.done.try_recv() is .Ok(done) {
         match move done {
             .Committed { piece, ok } => e.apply(q, bt.core.Event.Verified { piece, ok }, []),
             .DiskFailed { detail } => { e.failure = .Some(detail) }
-            .Read { peer, req, data } => {
-                e.reads_out -= 1
-                let .Some(i) = e.find(peer) else { continue }
-                // Cancelled or choked while the disk was busy.
-                if !take_req(mut e.conns[i].reading, req) { continue }
-                bt.wire.push_piece(mut e.conns[i].tx, req.piece, req.begin, data)
-                e.uploaded += data.len()
-                e.apply(q, bt.core.Event.Uploaded { peer, bytes: data.len() }, [])
+            .Read { peer, reqs, data } => {
+                e.reads_out -= reqs.len()
+                let at: u64 = 0
+                for req in reqs {
+                    let block = data[at..at + req.len.to_u64()]
+                    at += block.len()
+                    let .Some(i) = e.find(peer) else { break }
+                    // Cancelled or choked while the disk was busy.
+                    if !take_req(mut e.conns[i].reading, req) { continue }
+                    bt.wire.push_piece(mut e.conns[i].tx, req.piece, req.begin, block)
+                    e.uploaded += block.len()
+                    e.apply(q, bt.core.Event.Uploaded { peer, bytes: block.len() }, [])
+                }
             }
+            .Resolved { addr } => {
+                e.with_dht { mut d => d.resolving -= 1 }
+                if addr is .Some(a) { e.add_dht_nodes([a]) }
+            }
+            .Fetched { seed, peer, result } => e.on_fetched(q, seed, peer, move result),
+            .Saved { trouble } => { e.save_note = trouble ?? "" }
             .Announced { response } => {
                 e.announcing = false
+                // The answer to a goodbye, or one that came too late to matter.
+                if e.orders.paused { continue }
                 e.announce_failures = 0
                 e.mid_round = false
                 e.tracker_note = ""
@@ -604,7 +1100,7 @@ priv fn Engine.take_done(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.
                     e.announce_event = bt.tracker.Event.None
                 }
                 e.announce_due_ns = if e.announce_event is .Completed { 1 } else { std.sys.Clock.now() + response.interval_s * SECOND }
-                for addr in response.peers { e.add_peer(addr) }
+                for addr in response.peers { e.add_peer(addr, Source.Tracker) }
             }
             .AnnounceFailed { detail } => {
                 e.announcing = false
@@ -624,17 +1120,31 @@ priv fn Engine.take_done(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.
     }
 }
 
+/// Whether `b` starts where `a` ends, so one read can fetch both.
+priv fn follows(a: bt.wire.BlockReq, b: bt.wire.BlockReq) -> bool {
+    a.piece == b.piece && a.begin.to_u64() + a.len.to_u64() == b.begin.to_u64()
+}
+
 /// Starts disk reads for waiting uploads and sends what is queued, for every peer.
 priv fn Engine.flush_all(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let broken: Vec<u64> = []
-    for i in 0..e.conns.len() {
+    e.turns += 1
+    let count = e.conns.len()
+    for step in 0..count {
+        // Whoever went first last time goes last now.
+        let i = (step + e.turns) % count
         if e.conns[i].phase is .Connecting { continue }
+        let run: Vec<bt.wire.BlockReq> = []
         while e.reads_out < MAX_READS && e.conns[i].tx.len() - e.conns[i].sent + e.conns[i].reading.len() * bt.wire.BLOCK_LEN < TX_HIGH {
             let .Some(req) = e.conns[i].uploads.pop_front() else { break }
             e.conns[i].reading.push(req)
             e.reads_out += 1
-            let _ = q.jobs.send(Job.Read { peer: e.conns[i].id, req })
+            if !run.is_empty() && (run.len() == MAX_RUN || !follows(run[run.len() - 1], req)) {
+                let _ = q.jobs.send(Job.Read { peer: e.conns[i].id, reqs: std.mem.take(mut run) })
+            }
+            run.push(req)
         }
+        if !run.is_empty() { let _ = q.jobs.send(Job.Read { peer: e.conns[i].id, reqs: run }) }
         if !e.flush(i) { broken.push(e.conns[i].id) }
     }
     for id in broken { e.drop_conn(id, false) }
@@ -644,12 +1154,21 @@ priv fn Engine.flush_all(mut e: Engine, q: Queues) needs { std.sys.Net, std.sys.
 /// Sends what the socket will take and asks to hear when it will take more. False if it is dead.
 priv fn Engine.flush(mut e: Engine, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let blocked = false
+    let end = e.conns[i].tx.len()
+    if e.conns[i].sealed < end && e.conns[i].veil is .Settled {
+        let from = e.conns[i].sealed
+        if (try e.conns[i].send.apply(mut e.conns[i].tx, from, end)).is_err() { return false }
+        e.conns[i].sealed = end
+    }
     while !blocked && e.conns[i].sent < e.conns[i].tx.len() {
-        match fd_send(e.conns[i].fd, e.conns[i].tx, e.conns[i].sent) {
+        let allowed = e.up.allowance()
+        if allowed == 0 { break }
+        match e.push(i, allowed) {
             .Blocked => blocked = true,
             .Closed => { return false }
             .Moved { bytes } => {
                 e.conns[i].sent += bytes
+                e.up.spend(bytes)
                 e.conns[i].last_tx_ns = std.sys.Clock.now()
             }
         }
@@ -657,13 +1176,12 @@ priv fn Engine.flush(mut e: Engine, i: u64) -> bool needs { std.sys.Net, std.sys
     if e.conns[i].sent == e.conns[i].tx.len() {
         e.conns[i].tx.clear()
         e.conns[i].sent = 0
+        e.conns[i].sealed = 0
     } else if e.conns[i].sent >= TX_HIGH {
         e.conns[i].tx.consume(e.conns[i].sent)
+        e.conns[i].sealed -= e.conns[i].sent
         e.conns[i].sent = 0
     }
-    if blocked == e.conns[i].write_armed { return true }
-    e.conns[i].write_armed = blocked
-    let interest = std.sys.Interest.of(.Readable)
-    if blocked { interest = interest.with(.Writable) }
-    (try std.sys.Poll.modify(mut e.poller, e.conns[i].fd, std.sys.Token { raw: e.conns[i].id }, interest)).is_ok()
+    let readable = !e.conns[i].starved
+    e.watch(i, readable, blocked)
 }

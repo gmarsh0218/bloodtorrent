@@ -1,0 +1,81 @@
+/// BEP 52 hash exchange. Decode after framing so the root can select the file's tree height.
+namespace bt.wire
+
+pub const bt.wire.V2_BIT: u8 = 16
+
+pub fn has_hash_exchange(bits: [u8; 8]) -> bool { (bits[7] & V2_BIT) != 0 }
+
+@derive(Copy, Eq, Show)
+pub struct HashReq {
+    pub root: [u8; 32],
+    pub base: u32,
+    pub index: u32,
+    pub length: u32,
+    pub proof_layers: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HashMsg {
+    HashRequest { req: HashReq },
+    Hashes { req: HashReq, data: Span },
+    HashReject { req: HashReq },
+}
+
+/// Returns the exact payload size, excluding the request header.
+priv fn payload_size(req: HashReq, height: u64, id: u8) -> u64 fails { Error } {
+    let n = req.length.to_u64()
+    let base = req.base.to_u64()
+    let proof = req.proof_layers.to_u64()
+    if height > 50 || base >= height || proof >= height - base || n < 2 || n > 512
+        || (n & (n - 1)) != 0 || req.index.to_u64() % n != 0
+        || req.index.to_u64() + n > (1u64 << (height - base)) {
+        fail Error.Malformed { id }
+    }
+    if id != 22 { return 0 }
+    // Each complete child layer saves an uncle but still counts toward proof_layers.
+    let omitted: u64 = 0
+    while (2u64 << omitted) < n { omitted += 1 }
+    (n + proof - std.num.min(proof, omitted)) * 32
+}
+
+/// Pass exactly the consumed frame from decode, including its four-byte prefix.
+pub fn decode_hash(frame: [u8], height: u64) -> HashMsg fails { Error } {
+    let id = if frame.len() > 4 { frame[4] } else { 0u8 }
+    if frame.len() < 53 || be32(frame, 0).to_u64() != frame.len() - 4 || id < 21 || id > 23 {
+        fail Error.Malformed { id }
+    }
+    let root = [0u8; 32]
+    for i in 0..32 { root[i] = frame[5 + i] }
+    let req = HashReq {
+        root, base: be32(frame, 37), index: be32(frame, 41),
+        length: be32(frame, 45), proof_layers: be32(frame, 49),
+    }
+    if frame.len() != 53 + payload_size(req, height, id)? { fail Error.Malformed { id } }
+    if id == 21 { return .HashRequest { req } }
+    if id == 23 { return .HashReject { req } }
+    .Hashes { req, data: Span { start: 53, end: frame.len() } }
+}
+
+priv fn push_hash(mut out: std.bytes.Bytes, id: u8, req: HashReq, height: u64, hashes: [u8]) fails { Error } {
+    if hashes.len() != payload_size(req, height, id)? { fail Error.Malformed { id } }
+    out.push_u32_be((49 + hashes.len()).to_u32())
+    out.push_byte(id)
+    out.push_bytes(req.root)
+    out.push_u32_be(req.base)
+    out.push_u32_be(req.index)
+    out.push_u32_be(req.length)
+    out.push_u32_be(req.proof_layers)
+    out.push_bytes(hashes)
+}
+
+pub fn push_hash_request(mut out: std.bytes.Bytes, req: HashReq, height: u64) fails { Error } {
+    push_hash(mut out, 21, req, height, "")?
+}
+
+pub fn push_hashes(mut out: std.bytes.Bytes, req: HashReq, height: u64, hashes: [u8]) fails { Error } {
+    push_hash(mut out, 22, req, height, hashes)?
+}
+
+pub fn push_hash_reject(mut out: std.bytes.Bytes, req: HashReq, height: u64) fails { Error } {
+    push_hash(mut out, 23, req, height, "")?
+}

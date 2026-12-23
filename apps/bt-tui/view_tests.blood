@@ -1,0 +1,171 @@
+/// Rendered-frame snapshot and layout/audit tests across terminal sizes and color depths.
+namespace bt.tui
+
+priv fn sample_view_state() -> AppState {
+    let s = AppState {
+        global_max_down: 2097152,
+        global_max_up: 524288,
+        alive_engines: 2,
+    }
+    let t1 = TorrentEntry {
+        id: 1,
+        info_hash_hex: "0123456789abcdef0123456789abcdef01234567",
+        name: "ubuntu-24.04-desktop-amd64.iso\u{1b}[31m",
+        out_dir: "/downloads",
+        is_magnet: false,
+        magnet_uri: "",
+        raw_torrent: [],
+        priority: Priority.High,
+        state: TorrentStateKind.Downloading,
+        status: bt.engine.Status {
+            pieces: 100,
+            have: 45,
+            peers: 12,
+            downloaded: 45 * 1048576,
+            uploaded: 5 * 1048576,
+            bytes_left: 55 * 1048576,
+            total_length: 100 * 1048576,
+            wanted_left: 55 * 1048576,
+            fetching: false,
+            paused: false,
+        },
+        note: "",
+        files: [
+            FileItem { path: "ubuntu-24.04-desktop-amd64.iso", length: 99 * 1048576, priority: FilePriority.High },
+            FileItem { path: "SHA256SUMS\u{07}", length: 1048576, priority: FilePriority.Skip },
+        ],
+        down_bps: 1572864,
+        up_bps: 262144,
+        seen_report: true,
+    }
+    t1.name = sanitize_display(t1.name)
+    for fi in 0..t1.files.len() {
+        t1.files[fi].path = sanitize_display(t1.files[fi].path)
+    }
+    for k in 0..24 {
+        t1.history.push((k + 1) * 65536, (k + 1) * 16384)
+    }
+
+    let t2 = TorrentEntry {
+        id: 2,
+        info_hash_hex: "fedcba9876543210fedcba9876543210fedcba98",
+        name: "archlinux-2026.04.01-x86_64.iso",
+        out_dir: "/downloads",
+        is_magnet: true,
+        magnet_uri: "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98",
+        raw_torrent: [],
+        priority: Priority.Normal,
+        state: TorrentStateKind.Seeding,
+        status: bt.engine.Status {
+            pieces: 50,
+            have: 50,
+            peers: 6,
+            downloaded: 50 * 1048576,
+            uploaded: 20 * 1048576,
+            bytes_left: 0,
+            total_length: 50 * 1048576,
+            wanted_left: 0,
+        },
+        down_bps: 0,
+        up_bps: 131072,
+        seen_report: true,
+    }
+
+    s.torrents.push(t1)
+    s.torrents.push(t2)
+    s
+}
+
+priv fn render_with_graph(mut app: tui.TestApp<UiMsg>, st: AppState) {
+    let _ = app.rt.render_with_canvas(app.now_ns, |mut v| {
+        draw(st, mut v)
+    }, |d, l, mut g| {
+        paint_rate_graph(st, app.rt.theme, d, l, mut g)
+    })
+}
+
+priv fn assert_clean_layout(app: tui.TestApp<UiMsg>) {
+    let lissues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert lissues.is_empty()
+    let aissues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert aissues.is_empty()
+}
+
+test "wide 120x36 snapshot shows header, full columns, graph, files, and passes layout audit" {
+    let st = sample_view_state()
+    let app = tui.TestApp.new<UiMsg>(120u16, 36u16)
+    render_with_graph(mut app, st)
+    assert_clean_layout(app)
+
+    let text = app.rt.capture_text()
+    assert text.contains("bloodtorrent  2 torrent(s) (2 active)")
+    assert text.contains("PEERS") && text.contains("PROGRESS")
+    assert text.contains("ubuntu-24.04")
+    assert text.contains("archlinux")
+    assert text.contains("0123456789abcdef0123456789abcdef01234567")
+    assert text.contains("Rates (3m)")
+    assert text.contains("Files (2)")
+    assert text.contains("[high]")
+    assert !text.contains("\u{1b}")
+}
+
+test "medium 80x24 and narrow 50x18 and tiny 40x14 viewports render cleanly without layout defects" {
+    let st = sample_view_state()
+
+    let med = tui.TestApp.new<UiMsg>(80u16, 24u16)
+    render_with_graph(mut med, st)
+    assert_clean_layout(med)
+    assert med.rt.capture_text().contains("ubuntu")
+    assert med.rt.capture_text().contains("Rates (3m)")
+
+    let narrow = tui.TestApp.new<UiMsg>(50u16, 18u16)
+    render_with_graph(mut narrow, st)
+    assert_clean_layout(narrow)
+    assert narrow.rt.capture_text().contains("NAME")
+
+    let tiny = tui.TestApp.new<UiMsg>(40u16, 14u16)
+    render_with_graph(mut tiny, st)
+    assert_clean_layout(tiny)
+    assert tiny.rt.capture_text().contains("bt 2")
+}
+
+test "NO_COLOR mono rendering emits zero color SGR codes and remains readable" {
+    let st = sample_view_state()
+    let mono = tui.TestApp.new_mono<UiMsg>(80u16, 24u16)
+    render_with_graph(mut mono, st)
+    assert_clean_layout(mono)
+    let ansi = mono.ansi_str()
+    assert !ansi.contains("38;") && !ansi.contains("48;")
+    let txt = mono.rt.capture_text()
+    assert txt.contains("ubuntu") && txt.contains("seeding")
+}
+
+test "modals (add, confirm remove, limits, help, quitting) render cleanly" {
+    let st = sample_view_state()
+    let app = tui.TestApp.new<UiMsg>(80u16, 24u16)
+
+    let _ = update(mut st, AppMsg.OpenAddModal)
+    render_with_graph(mut app, st)
+    assert_clean_layout(app)
+    assert app.rt.capture_text().contains("Add Torrent or Magnet")
+
+    let _ = update(mut st, AppMsg.OpenRemoveModal)
+    render_with_graph(mut app, st)
+    assert_clean_layout(app)
+    assert app.rt.capture_text().contains("never deleted")
+
+    let _ = update(mut st, AppMsg.OpenLimitsModal)
+    render_with_graph(mut app, st)
+    assert_clean_layout(app)
+    assert app.rt.capture_text().contains("Global Bandwidth Limits")
+
+    let _ = update(mut st, AppMsg.OpenHelpModal)
+    render_with_graph(mut app, st)
+    assert_clean_layout(app)
+    assert app.rt.capture_text().contains("Keyboard Shortcuts")
+
+    let _ = update(mut st, AppMsg.RequestQuit)
+    render_with_graph(mut app, st)
+    assert_clean_layout(app)
+    assert app.rt.capture_text().contains("Shutting Down")
+}

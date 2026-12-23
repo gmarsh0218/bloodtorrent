@@ -1,0 +1,80 @@
+namespace bt.core
+
+priv fn crowd(seed: bool, slots: u64, peers: u64) -> Torrent {
+    let t = Torrent.new(Config { piece_length: 16384, total_length: 16384, seed: 9, upload_slots: slots }, [seed])
+    let out: Vec<Action> = []
+    for peer in 0..peers {
+        t.step(T0, Event.Joined { peer, fast: false }, mut out)
+        t.step(T0, Event.Interested { peer }, mut out)
+    }
+    t
+}
+
+test "download rate wins while leeching, upload rate wins while seeding" {
+    for seed in [false, true] {
+        let t = crowd(seed, 2, 5)
+        let out: Vec<Action> = []
+        t.peers[4].down_bytes = 1000
+        t.step(T0, Event.Uploaded { peer: 3, bytes: 5000 }, mut out)
+        t.step(T0, Event.Tick, mut out)
+        let best = if seed { 3u64 } else { 4u64 }
+        assert !t.peers[best].am_choking && t.optimistic != best
+        assert unchoked(t) == 2
+    }
+}
+
+test "a seed trades its longest-held slot for a waiting peer despite sustained rate" {
+    let t = crowd(true, 2, 6)
+    let out: Vec<Action> = []
+    let served = flags(6, false)
+    for n in 0u64..25 {
+        let now = T0 + n * CHOKE_INTERVAL
+        t.step(now, Event.Uploaded { peer: 0, bytes: 65536 }, mut out)
+        t.step(now, Event.Tick, mut out)
+        if n == 3 { assert t.peers[0].am_choking }
+        for i in 0..6 { if !t.peers[i].am_choking { served[i] = true } }
+        assert unchoked(t) == 2
+    }
+    assert served == flags(6, true)
+}
+
+test "equal rates keep incumbents until the optimistic slot rotates at thirty seconds" {
+    let t = crowd(false, 2, 6)
+    let out: Vec<Action> = []
+    t.peers[5].down_bytes = 2
+    t.step(T0, Event.Tick, mut out)
+    let lucky = t.optimistic
+    out.clear()
+    for n in 1u64..3 { t.step(T0 + n * CHOKE_INTERVAL, Event.Tick, mut out) }
+    assert out.is_empty() && t.optimistic == lucky && !t.peers[5].am_choking
+    t.step(T0 + OPTIMISTIC_INTERVAL, Event.Tick, mut out)
+    assert t.optimistic != lucky && !t.peers[5].am_choking
+}
+
+test "a new peer gets three of four optimistic tickets" {
+    let t = crowd(false, 1, 2)
+    t.peers[1].joined_ns = T0 + NEW_PEER_NS
+    let wins: u64 = 0
+    for _ in 0..4000 {
+        if choose_optimistic(mut t, [false, false], T0 + NEW_PEER_NS, NO_PEER, NO_PEER) == .Some(1) { wins += 1 }
+    }
+    assert wins > 2850 && wins < 3150
+}
+
+test "timeout slows the pipeline, sixty silent seconds cost a regular slot until data arrives" {
+    let t = crowd(false, 2, 4)
+    let out: Vec<Action> = []
+    t.step(T0, Event.Have { peer: 0, piece: 0 }, mut out)
+    t.step(T0, Event.Unchoked { peer: 0 }, mut out)
+    t.peers[0].down_bytes = 65536
+    t.step(T0, Event.Tick, mut out)
+    t.step(T0 + REQUEST_TIMEOUT, Event.Tick, mut out)
+    assert t.peers[0].stalled && !t.peers[0].snubbed && !t.peers[0].am_choking
+    let now = T0 + 60 * SECOND
+    t.step(now, Event.Tick, mut out)
+    assert t.peers[0].snubbed && (t.peers[0].am_choking || t.optimistic == 0)
+    let req = t.peers[0].in_flight[0].req
+    t.step(now, Event.Block { peer: 0, req }, mut out)
+    t.step(now + CHOKE_INTERVAL, Event.Tick, mut out)
+    assert !t.peers[0].snubbed && !t.peers[0].am_choking && t.optimistic != 0
+}

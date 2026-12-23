@@ -1,0 +1,119 @@
+/// Tests for BEP 14 Local Service Discovery (`bt.lan`).
+namespace bt.lan
+
+priv fn hash_with_seed(seed: u8) -> [u8; 20] {
+    let h: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        h[i] = ((seed.to_u64() + i) & 255).to_u8()
+    }
+    h
+}
+
+test "encode and parse BEP 14 message with multiple infohashes and cookie" {
+    let h1 = hash_with_seed(0x10u8)
+    let h2 = hash_with_seed(0x80u8)
+    let out = std.bytes.Bytes.new()
+    let count = encode_lsd_v4(51413u16, [h1, h2], .Some("abc123"), mut out)?
+    assert count == 2u64
+    assert out.len() <= 1400u64
+
+    let s = out.to_str()?
+    assert s.starts_with("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 51413\r\ncookie: abc123\r\n")
+    assert s.ends_with("\r\n\r\n")
+
+    let parsed = parse_lsd(out.view_of(), .Some("other-cookie"))?
+    assert match move parsed {
+        .Some(msg) => {
+            msg.host == "239.192.152.143:6771"
+                && msg.port == 51413u16
+                && msg.cookie == Option.Some("abc123")
+                && msg.info_hashes.len() == 2u64
+                && msg.info_hashes[0] == h1
+                && msg.info_hashes[1] == h2
+        },
+        .None => false,
+    }
+}
+
+test "encode caps number of infohashes to fit within 1400 bytes" {
+    let hashes: Vec<[u8; 20]> = []
+    for i in 0..40 {
+        hashes.push(hash_with_seed(i.to_u8()))
+    }
+    let out = std.bytes.Bytes.new()
+    let encoded = encode_lsd_v4(6881u16, hashes, .Some("deadbeef"), mut out)?
+    assert encoded >= 20u64 && encoded < 40u64
+    assert out.len() <= 1400u64
+
+    let parsed = parse_lsd(out.view_of(), .None)?
+    assert match move parsed {
+        .Some(msg) => msg.info_hashes.len() == encoded && msg.port == 6881u16,
+        .None => false,
+    }
+}
+
+test "parse handles case-insensitive headers, extra trailing CRLF, and ignores own cookie, port 0, and malformed hashes" {
+    // Mixed-case headers, uppercase & lowercase hex, extra trailing CRLF (as in BEP 14 spec text), and 2 malformed hashes.
+    let raw = "BT-SEARCH * HTTP/1.1\r\n"
+        .concat("hOsT: 239.192.152.143:6771\r\n")
+        .concat("pOrT: 6881\r\n")
+        .concat("INFOHASH: 0123456789ABCDEF0123456789ABCDEF01234567\r\n")
+        .concat("infohash: too-short\r\n")
+        .concat("InfoHash: ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\r\n")
+        .concat("Infohash: fedcba9876543210fedcba9876543210fedcba98\r\n")
+        .concat("COOKIE: my-cookie-1\r\n")
+        .concat("\r\n\r\n")
+
+    // Own cookie is ignored.
+    assert (parse_lsd(raw, .Some("my-cookie-1"))?).is_none()
+
+    // Different cookie parses the 2 valid hashes and skips malformed ones.
+    let parsed = parse_lsd(raw, .Some("different"))?
+    assert match move parsed {
+        .Some(msg) => msg.port == 6881u16 && msg.info_hashes.len() == 2u64,
+        .None => false,
+    }
+
+    // Port 0 is ignored.
+    let port_zero = "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 0\r\nInfohash: 0123456789abcdef0123456789abcdef01234567\r\n\r\n"
+    assert (parse_lsd(port_zero, .None)?).is_none()
+
+    // Only malformed hashes -> ignored.
+    let only_bad = "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: bad\r\n\r\n"
+    assert (parse_lsd(only_bad, .None)?).is_none()
+}
+
+test "parse rejects LF-only lines, bad request line, missing Port, and oversized packets" {
+    let lf_only = "BT-SEARCH * HTTP/1.1\nHost: 239.192.152.143:6771\nPort: 6881\nInfohash: 0123456789abcdef0123456789abcdef01234567\n\n"
+    assert (try parse_lsd(lf_only, .None)) == Result.Err(LsdError.BadLineEnding)
+
+    let bad_req = "GET / HTTP/1.1\r\nHost: x\r\nPort: 6881\r\n\r\n"
+    assert (try parse_lsd(bad_req, .None)) == Result.Err(LsdError.BadRequestLine)
+
+    let no_port = "BT-SEARCH * HTTP/1.1\r\nHost: x\r\nInfohash: 0123456789abcdef0123456789abcdef01234567\r\n\r\n"
+    assert (try parse_lsd(no_port, .None)) == Result.Err(LsdError.InvalidPort)
+
+    let huge = std.bytes.Bytes.zeroed(LSD_MAX_PACKET_BYTES + 1)
+    assert (try parse_lsd(huge, .None)) == Result.Err(LsdError.TooLarge)
+
+    // Truncation at every byte prefix never traps and fails on incomplete messages.
+    let valid = "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: 0123456789abcdef0123456789abcdef01234567\r\n\r\n"
+    let vbs: [u8] = valid
+    for k in 0..vbs.len() {
+        assert (try parse_lsd(vbs[0..k], .None)).is_err()
+    }
+}
+
+test "fuzz arbitrary bytes against parse_lsd never traps" {
+    verify.property(seed: 101, trials: 1000) { mut t =>
+        let pkt = std.bytes.Bytes.new()
+        if t.pick(3) == 0 {
+            pkt.push_str("BT-SEARCH * HTTP/1.1\r\n")
+        }
+        for _ in 0..t.pick(200) {
+            pkt.push_byte(t.draw<u8>())
+        }
+        let _ = try parse_lsd(pkt, .Some("cookie"))
+        true
+    }
+}

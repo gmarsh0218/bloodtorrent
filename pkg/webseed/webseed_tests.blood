@@ -1,0 +1,221 @@
+/// Tests for `bt.webseed`: BEP 19 URL building, percent-encoding, single/multi-file/zero-length
+/// range mapping verified against a brute-force byte model, response validation, policy, and fuzzing.
+namespace bt.webseed
+
+test "parse_url accepts http/https without userinfo and rejects others" {
+    let u1 = parse_url("http://mirror.example.com/pub/")?
+    assert u1.href == "http://mirror.example.com/pub/" && u1.trailing_slash
+
+    let u2 = parse_url("HTTPS://cdn.example.com:8443/files/ubuntu.iso")?
+    assert u2.href == "https://cdn.example.com:8443/files/ubuntu.iso" && !u2.trailing_slash
+
+    assert (try parse_url("ftp://mirror.example.com/a")) == Result.Err(Error.UnsupportedScheme)
+    assert (try parse_url("file:///etc/passwd")) == Result.Err(Error.UnsupportedScheme)
+    assert (try parse_url("http://user:pass@mirror.example.com/a")) == Result.Err(Error.HasUserinfo)
+    assert (try parse_url("http://user@mirror.example.com/a")) == Result.Err(Error.HasUserinfo)
+    assert (try parse_url("http://@mirror.example.com/a")) == Result.Err(Error.HasUserinfo)
+    assert (try parse_url("http:///path")) == Result.Err(Error.BadUrl)
+    assert (try parse_url("http://mirror.example.com/a#frag")) == Result.Err(Error.BadUrl)
+    assert (try parse_url("not a url")) == Result.Err(Error.BadUrl)
+}
+
+test "single-file URL mapping handles trailing slash, no trailing slash, and percent-encoding" {
+    let layout = TorrentLayout.single_file("My File #1 (100%).iso", 1000u64, 256u64)?
+
+    // Trailing slash -> append percent-encoded torrent name.
+    let dir_seed = parse_url("http://mirror.example.com/pub/isos/")?
+    let r1 = map_piece(layout, dir_seed, 3u64)?
+    assert r1.len() == 1u64
+    assert r1[0].url == "http://mirror.example.com/pub/isos/My%20File%20%231%20%28100%25%29.iso"
+    assert r1[0].file_offset == 768u64
+    assert r1[0].len == 232u64
+    assert r1[0].range_header() == "bytes=768-999"
+
+    // No trailing slash -> use URL directly as-is (including query string).
+    let file_seed = parse_url("https://cdn.example.com/download?id=42")?
+    let r2 = map_range(layout, file_seed, 0u64, 1000u64)?
+    assert r2.len() == 1u64
+    assert r2[0].url == "https://cdn.example.com/download?id=42"
+    assert r2[0].wants_whole_file()
+    assert r2[0].range_header() == "bytes=0-999"
+}
+
+test "multi-file mapping skips zero-length files, splits across boundaries, and adds slash if missing" {
+    let files: Vec<FileSpec> = [
+        FileSpec { path: ["Album", "00 empty.txt"], length: 0u64 },
+        FileSpec { path: ["Album", "CD 1", "track 1.flac"], length: 100u64 },
+        FileSpec { path: ["Album", "CD 1", "gap.bin"], length: 0u64 },
+        FileSpec { path: ["Album", "CD 2", "track?2.flac"], length: 200u64 },
+        FileSpec { path: ["Album", "end.txt"], length: 0u64 },
+    ]
+    let layout = TorrentLayout.multi_file(move files, 150u64)?
+    assert layout.total_length() == 300u64
+    assert layout.piece_count() == 2u64
+
+    // Base URL without trailing slash still inserts `/` before path components.
+    let seed = parse_url("http://mirror.example.com/torrents")?
+    let reqs = map_piece(layout, seed, 0u64)? // [0, 150) -> 100B from file 1, 50B from file 3
+    assert reqs.len() == 2u64
+    assert reqs[0].file_idx == 1u64
+    assert reqs[0].url == "http://mirror.example.com/torrents/Album/CD%201/track%201.flac"
+    assert reqs[0].file_offset == 0u64 && reqs[0].len == 100u64 && reqs[0].buf_offset == 0u64
+    assert reqs[0].range_header() == "bytes=0-99"
+    assert reqs[0].wants_whole_file()
+
+    assert reqs[1].file_idx == 3u64
+    assert reqs[1].url == "http://mirror.example.com/torrents/Album/CD%202/track%3F2.flac"
+    assert reqs[1].file_offset == 0u64 && reqs[1].len == 50u64 && reqs[1].buf_offset == 100u64
+    assert reqs[1].range_header() == "bytes=0-49"
+    assert !reqs[1].wants_whole_file()
+}
+
+test "range mapping matches brute-force byte-by-byte model across random layouts" {
+    verify.property(seed: 201, trials: 250) { mut t =>
+        let n_files = 1 + t.pick(8)
+        let files: Vec<FileSpec> = []
+        let brute_file: Vec<u64> = []
+        let brute_off: Vec<u64> = []
+
+        for fi in 0..n_files {
+            // Mix in zero-length files (~25%).
+            let len: u64 = if t.pick(4) == 0 { 0u64 } else { 1 + t.pick(40) }
+            // Alignment gaps, as in v2 torrents. A trailing one is not part of the layout.
+            let gap = if len > 0 && t.pick(3) == 0 { t.pick(20) } else { 0 }
+            for _ in 0..gap {
+                brute_file.push(std.u64.MAX)
+                brute_off.push(0)
+            }
+            files.push(FileSpec { path: ["root", "f${fi}.bin"], length: len, offset: if gap > 0 { .Some(brute_file.len()) } else { .None } })
+            for fo in 0..len {
+                brute_file.push(fi)
+                brute_off.push(fo)
+            }
+        }
+        if brute_file.is_empty() {
+            files[0].length = 10u64
+            for fo in 0..10u64 {
+                brute_file.push(0u64)
+                brute_off.push(fo)
+            }
+        }
+
+        let total = brute_file.len()
+        let pl = 1 + t.pick(32)
+        let layout = (try TorrentLayout.multi_file(move files, pl))?
+        let seed = (try parse_url("http://example.com/base/"))?
+
+        let off = t.pick(total)
+        let len = 1 + t.pick(total - off)
+        let reqs = (try map_range(layout, seed, off, len))?
+
+        // Every byte of a file must be covered exactly once, in order, and no byte of a gap.
+        let cursor = off
+        for r in reqs {
+            if r.len == 0 || off + r.buf_offset < cursor { return false }
+            while cursor < off + r.buf_offset {
+                if brute_file[cursor] != std.u64.MAX { return false }
+                cursor += 1
+            }
+            for k in 0..r.len {
+                if brute_file[cursor + k] != r.file_idx || brute_off[cursor + k] != r.file_offset + k {
+                    return false
+                }
+            }
+            cursor += r.len
+        }
+        while cursor < off + len && brute_file[cursor] == std.u64.MAX { cursor += 1 }
+        cursor == off + len
+    }
+}
+
+test "validate_response accepts exact 206 or whole-file 200 and rejects mismatches" {
+    let whole_req = Request {
+        url: "http://example.com/a.bin",
+        file_idx: 0u64,
+        file_offset: 0u64,
+        len: 100u64,
+        file_length: 100u64,
+        buf_offset: 0u64,
+    }
+    let part_req = Request {
+        url: "http://example.com/a.bin",
+        file_idx: 0u64,
+        file_offset: 20u64,
+        len: 30u64,
+        file_length: 100u64,
+        buf_offset: 0u64,
+    }
+
+    // 206 exact match succeeds.
+    validate_response(part_req, 206u16, .Some("bytes 20-49/100"), 30u64)?
+    // 200 when whole file wanted succeeds.
+    validate_response(whole_req, 200u16, .None, 100u64)?
+
+    // 200 when only a slice was wanted is rejected.
+    assert (try validate_response(part_req, 200u16, .None, 100u64)).err() == Option.Some(ResponseError.UnexpectedFullBody)
+    assert (try validate_response(part_req, 200u16, .None, 30u64)).err() == Option.Some(ResponseError.UnexpectedFullBody)
+
+    // 206 missing Content-Range, wrong range, wrong total, `*`, or wrong body_len are rejected.
+    assert (try validate_response(part_req, 206u16, .None, 30u64)).err() == Option.Some(ResponseError.MissingContentRange)
+    assert (try validate_response(part_req, 206u16, .Some("bytes 20-48/100"), 30u64)).err() == Option.Some(ResponseError.RangeMismatch)
+    assert (try validate_response(part_req, 206u16, .Some("bytes 20-49/200"), 30u64)).err() == Option.Some(ResponseError.RangeMismatch)
+    assert (try validate_response(part_req, 206u16, .Some("bytes 20-49/*"), 30u64)).err() == Option.Some(ResponseError.BadContentRange)
+    assert (try validate_response(part_req, 206u16, .Some("bytes 20-49/100"), 29u64)).err() == Option.Some(ResponseError.LengthMismatch)
+
+    // Non-200/206 status rejected.
+    assert (try validate_response(whole_req, 404u16, .None, 0u64)).err() == Option.Some(ResponseError.UnexpectedStatus { status: 404u16 })
+    assert (try validate_response(whole_req, 302u16, .None, 0u64)).err() == Option.Some(ResponseError.UnexpectedStatus { status: 302u16 })
+}
+
+test "SeedState backs off exponentially, resets on success, and bans on permanent error or bad pieces" {
+    let sec: u64 = 1_000_000_000u64
+    let policy = SeedPolicy {
+        initial_backoff_ns: 5u64 * sec,
+        max_backoff_ns: 20u64 * sec,
+        max_failures: 4u32,
+        max_bad_pieces: 2u32,
+    }
+    let s = SeedState.new(policy)
+    assert s.can_request(0u64)
+
+    // Transient failures double: 5s, 10s, 20s (capped), then 4th disables.
+    s.on_failure(10u64 * sec, .Transient)
+    assert s.status(14u64 * sec) == SeedStatus.Backoff { until_ns: 15u64 * sec }
+    assert s.can_request(15u64 * sec)
+
+    s.on_failure(15u64 * sec, .Transient)
+    assert s.status(24u64 * sec) == SeedStatus.Backoff { until_ns: 25u64 * sec }
+
+    s.on_success()
+    assert s.can_request(0u64)
+
+    // Permanent HTTP error (404) disables immediately.
+    let s2 = SeedState.new(policy)
+    assert classify_http_status(404u16) == FailureKind.Permanent
+    assert classify_http_status(503u16) == FailureKind.Transient
+    assert classify_http_status(429u16) == FailureKind.Transient
+    s2.on_failure(0u64, classify_http_status(404u16))
+    assert s2.status(1000u64 * sec) == SeedStatus.Disabled { reason: DisableReason.PermanentFailure }
+    assert s2.next_ready_ns().is_none()
+
+    // Bad pieces: 1st backs off, 2nd permanently bans.
+    let s3 = SeedState.new(policy)
+    s3.on_bad_piece(0u64)
+    assert s3.status(0u64) == SeedStatus.Backoff { until_ns: 5u64 * sec }
+    s3.on_bad_piece(5u64 * sec)
+    assert s3.status(1000u64 * sec) == SeedStatus.Disabled { reason: DisableReason.BadPieces }
+}
+
+test "fuzz arbitrary inputs against parse_url and parse_content_range never trap" {
+    verify.property(seed: 202, trials: 1000) { mut t =>
+        let b = std.bytes.Bytes.new()
+        for _ in 0..t.pick(120) {
+            let c = t.draw<u8>() & 0x7fu8
+            b.push_byte(if c == 0u8 { 'a' } else { c })
+        }
+        let s = (try b.to_str()).ok() ?? ""
+        let _ = try parse_url(s)
+        let _ = try parse_content_range(s)
+        true
+    }
+}

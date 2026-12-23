@@ -1,0 +1,95 @@
+namespace bt.core
+
+test "short file tails share a buffer budget and bound both download and upload" {
+    let t = Torrent.new(Config { piece_length: 32768, sizes: [16385u32, 5, 32768], total_length: 49158, max_buffered: 16390, seed: 2 }, [false, false, true])
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 3, mut out)
+    let reqs = requests(out, 1)
+    assert reqs.len() == 3 && t.picker.buffered == 16390
+    assert reqs.contains(bt.wire.BlockReq { piece: 0, begin: 16384, len: 1 })
+    assert reqs.contains(bt.wire.BlockReq { piece: 1, begin: 0, len: 5 })
+    assert t.bytes_left() == 16390 && t.wanted_left() == 16390
+    for req in reqs { t.step(T0, Event.Block { peer: 1, req }, mut out) }
+    t.step(T0, Event.Verified { piece: 1, ok: true }, mut out)
+    assert t.bytes_left() == 16385
+    t.step(T0, Event.Interested { peer: 1 }, mut out)
+    let req = bt.wire.BlockReq { piece: 1, begin: 4, len: 1 }
+    t.step(T0, Event.Requested { peer: 1, req }, mut out)
+    assert out.contains(Action.Upload { peer: 1, req })
+    t.step(T0, Event.Requested { peer: 1, req: bt.wire.BlockReq { piece: 1, begin: 5, len: 1 } }, mut out)
+    assert out.contains(Action.Disconnect { peer: 1, ban: false })
+}
+
+test "priority precedes rarity and skipped pieces do not delay endgame" {
+    let t = small(5)
+    let out: Vec<Action> = []
+    t.step(T0, Event.Prioritize { levels: [1u8, 3, 2, 3, 0] }, mut out)
+    t.step(T0, Event.Joined { peer: 3, fast: false }, mut out)
+    t.step(T0, Event.Have { peer: 3, piece: 1 }, mut out)
+    join_seed(mut t, 1, 5, mut out)
+    let r = requests(out, 1)
+    assert [req.piece for req in r] == [3u32, 3, 1, 1, 2, 2, 0, 0]
+    join_seed(mut t, 2, 5, mut out)
+    assert requests(out, 2).len() == 8
+    assert t.wanted_left() == 131072 && t.bytes_left() == 163840
+}
+
+test "deselect cancels every copy and releases partial data, reselect starts afresh" {
+    let t = small(1)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    join_seed(mut t, 2, 1, mut out)
+    let reqs = requests(out, 1)
+    t.step(T0, Event.Block { peer: 1, req: reqs[0] }, mut out)
+    out.clear()
+    t.step(T0, Event.Prioritize { levels: [] }, mut out)
+    t.step(T0, Event.Prioritize { levels: [4u8] }, mut out)
+    assert out.is_empty() && t.wanted_left() == 32768
+    t.step(T0, Event.Prioritize { levels: [0u8] }, mut out)
+    for peer in 1u64..3 {
+        assert out.contains(Action.SendCancel { peer, req: reqs[1] })
+        assert out.contains(Action.SendNotInterested { peer })
+    }
+    assert out.contains(Action.DropPiece { piece: 0 })
+    assert !out.contains(Action.Completed) && t.is_satisfied() && !t.is_complete()
+    out.clear()
+    t.step(T0, Event.Block { peer: 2, req: reqs[1] }, mut out)
+    assert out.is_empty()
+    t.step(T0, Event.Prioritize { levels: [2u8] }, mut out)
+    assert out.contains(Action.SendInterested { peer: 1 })
+    assert requests(out, 1) == reqs && consistent(t)
+}
+
+test "a skipped piece in verification is kept and announced without false completion" {
+    let t = small(2)
+    let out: Vec<Action> = []
+    t.step(T0, Event.Prioritize { levels: [2u8, 0] }, mut out)
+    join_seed(mut t, 1, 2, mut out)
+    for req in requests(out, 1) { t.step(T0, Event.Block { peer: 1, req }, mut out) }
+    out.clear()
+    t.step(T0, Event.Prioritize { levels: [0u8, 0] }, mut out)
+    assert !out.contains(Action.DropPiece { piece: 0 })
+    t.step(T0, Event.Verified { piece: 0, ok: true }, mut out)
+    assert out.contains(Action.SendHave { peer: 1, piece: 0 })
+    assert !out.contains(Action.Completed) && t.has_piece(0) && t.is_satisfied()
+    assert t.bytes_left() == 32768 && consistent(t)
+}
+
+test "a v2 piece that ends early may be asked for up to its nominal length" {
+    let t = Torrent.new(Config { piece_length: 32768, sizes: [5u32, 32768], total_length: 32773, seed: 2 }, [true, true])
+    let out: Vec<Action> = []
+    t.step(0, .Joined { peer: 1, fast: true }, mut out)
+    t.step(0, .Interested { peer: 1 }, mut out)
+    for (begin, len, fine) in [(0u32, 16384u32, true), (0, 32768, true), (4, 32764, true), (5, 1, false), (4, 32765, false)] {
+        out.clear()
+        let req = bt.wire.BlockReq { piece: 0, begin, len }
+        t.step(0, .Requested { peer: 1, req }, mut out)
+        assert out.contains(Action.Upload { peer: 1, req }) == fine
+        if !fine {
+            assert out.contains(Action.Disconnect { peer: 1, ban: false })
+            t.step(0, .Left { peer: 1 }, mut out)
+            t.step(0, .Joined { peer: 1, fast: true }, mut out)
+            t.step(0, .Interested { peer: 1 }, mut out)
+        }
+    }
+}

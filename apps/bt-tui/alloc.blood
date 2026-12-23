@@ -1,0 +1,241 @@
+/// Pure priority types and proportional global bandwidth allocation.
+namespace bt.tui
+
+/// Torrent-level priority determining proportional bandwidth share (1 : 2 : 4).
+@derive(Copy, Eq, Show)
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+}
+
+/// Bandwidth allocation weight for `p` (`Low = 1`, `Normal = 2`, `High = 4`).
+pub fn Priority.weight(p: Priority) -> u64 {
+    match p {
+        .Low => 1,
+        .Normal => 2,
+        .High => 4,
+    }
+}
+
+/// Short display label for `p`.
+pub fn Priority.label(p: Priority) -> str {
+    match p {
+        .Low => "low",
+        .Normal => "norm",
+        .High => "high",
+    }
+}
+
+/// Persisted byte representation (`0 = low, 1 = normal, 2 = high`).
+pub fn Priority.to_u8(p: Priority) -> u8 {
+    match p {
+        .Low => 0,
+        .Normal => 1,
+        .High => 2,
+    }
+}
+
+/// Decodes a persisted byte into a `Priority`, defaulting unknown values to `Normal`.
+pub fn Priority.from_u8(v: u8) -> Priority {
+    match v {
+        0 => .Low,
+        2 => .High,
+        _ => .Normal,
+    }
+}
+
+/// Cycles priority upward (`Low -> Normal -> High -> Low`).
+pub fn Priority.next(p: Priority) -> Priority {
+    match p {
+        .Low => .Normal,
+        .Normal => .High,
+        .High => .Low,
+    }
+}
+
+/// Cycles priority downward (`High -> Normal -> Low -> High`).
+pub fn Priority.prev(p: Priority) -> Priority {
+    match p {
+        .High => .Normal,
+        .Normal => .Low,
+        .Low => .High,
+    }
+}
+
+/// Per-file priority matching `bt.engine.Orders.priorities` (`0..=3`).
+@derive(Copy, Eq, Show)
+pub enum FilePriority {
+    Skip,
+    Low,
+    Normal,
+    High,
+}
+
+/// Engine wire byte (`0 = skip, 1 = low, 2 = normal, 3 = high`).
+pub fn FilePriority.to_u8(p: FilePriority) -> u8 {
+    match p {
+        .Skip => 0,
+        .Low => 1,
+        .Normal => 2,
+        .High => 3,
+    }
+}
+
+/// Decodes a wire/persisted byte into a `FilePriority`, defaulting unknown values to `Normal`.
+pub fn FilePriority.from_u8(v: u8) -> FilePriority {
+    match v {
+        0 => .Skip,
+        1 => .Low,
+        3 => .High,
+        _ => .Normal,
+    }
+}
+
+/// Short display label for `p`.
+pub fn FilePriority.label(p: FilePriority) -> str {
+    match p {
+        .Skip => "skip",
+        .Low => "low",
+        .Normal => "norm",
+        .High => "high",
+    }
+}
+
+/// Cycles file priority (`Skip -> Low -> Normal -> High -> Skip`).
+pub fn FilePriority.next(p: FilePriority) -> FilePriority {
+    match p {
+        .Skip => .Low,
+        .Low => .Normal,
+        .Normal => .High,
+        .High => .Skip,
+    }
+}
+
+/// Cycles file priority backward (`Skip -> High -> Normal -> Low -> Skip`).
+pub fn FilePriority.prev(p: FilePriority) -> FilePriority {
+    match p {
+        .Skip => .High,
+        .High => .Normal,
+        .Normal => .Low,
+        .Low => .Skip,
+    }
+}
+
+/// One torrent's demand input to the bandwidth allocator.
+@derive(Copy, Eq, Show)
+pub struct AllocInput {
+    pub active: bool,
+    pub weight: u64,
+    /// Upper bound in bytes/s this torrent can use, or `.None` when unbounded.
+    pub cap: Option<u64>,
+}
+
+/// Exact overflow-safe `floor(a * b / d)` assuming `d > 0` and `b <= 16`.
+/// For general `b`, splits `a = q * d + r` so `q * b` cannot overflow while `a * b` might.
+priv fn mul_div_floor(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0 || b == 0 || a == 0 { return 0 }
+    let q = a / d
+    let r = a % d
+    let hi = q.saturating_mul(b)
+    // `r < d`; if `r * b` would overflow u64, fall back to binary long division.
+    if r <= std.u64.MAX / b {
+        hi.saturating_add((r * b) / d)
+    } else {
+        hi.saturating_add((r / d) * b)
+    }
+}
+
+/// Minimum headroom (bytes/s) kept for an active torrent below its previous cap so it can ramp up.
+pub const DEMAND_HEADROOM_MIN: u64 = 16384
+
+/// Estimates a torrent's usable bandwidth cap from its observed 1s rate and previous limit.
+/// Returns `.None` (unbounded) if the torrent is saturated (>= 85% of `prev_limit`) or had no prior cap.
+pub fn estimate_demand(observed_bps: u64, prev_limit: u64) -> Option<u64> {
+    if prev_limit == 0 { return .None }
+    let threshold = mul_div_floor(prev_limit, 85, 100)
+    if observed_bps >= threshold { return .None }
+    let slack = std.num.max(observed_bps / 4, DEMAND_HEADROOM_MIN)
+    .Some(observed_bps.saturating_add(slack))
+}
+
+/// Divides `global_limit` (bytes/s) across `inputs` in proportion to `weight` (1 / 2 / 4),
+/// capping any torrent at its `.Some(cap)` and redistributing unused bandwidth to others that can
+/// use it. Returns `0` (unlimited) for all entries when `global_limit == 0`.
+pub fn allocate_limits(global_limit: u64, inputs: [AllocInput]) -> Vec<u64> {
+    let n = inputs.len()
+    let out: Vec<u64> = [0u64 for _ in 0..n]
+    if n == 0 || global_limit == 0 { return out }
+
+    let done: Vec<bool> = [false for _ in 0..n]
+    for i in 0..n {
+        if !inputs[i].active || inputs[i].weight == 0 {
+            done[i] = true
+        } else if inputs[i].cap is .Some(c) && c == 0 {
+            done[i] = true
+        }
+    }
+
+    let remaining = global_limit
+    loop {
+        let total_w: u64 = 0
+        for i in 0..n {
+            if !done[i] { total_w = total_w.saturating_add(inputs[i].weight) }
+        }
+        if total_w == 0 || remaining == 0 { break }
+
+        let clamped_any = false
+        for i in 0..n {
+            if done[i] { continue }
+            let share = mul_div_floor(remaining, inputs[i].weight, total_w)
+            if inputs[i].cap is .Some(c) && c <= share {
+                let take = std.num.min(c, remaining)
+                out[i] = take
+                remaining -= take
+                done[i] = true
+                clamped_any = true
+            }
+        }
+        if clamped_any { continue }
+
+        let assigned: u64 = 0
+        for i in 0..n {
+            if !done[i] {
+                let share = mul_div_floor(remaining, inputs[i].weight, total_w)
+                out[i] = share
+                assigned += share
+            }
+        }
+        let leftover = remaining - assigned
+        // Give integer-division remainder bytes to remaining torrents (highest weight first).
+        while leftover > 0 {
+            let best_idx: Option<u64> = .None
+            let best_w: u64 = 0
+            let progressed = false
+            // Pass 1..n in weight-descending rounds, respecting caps.
+            for i in 0..n {
+                if !done[i] && leftover > 0 {
+                    let can_take = match inputs[i].cap {
+                        .None => true,
+                        .Some(c) => out[i] < c,
+                    }
+                    if can_take && (best_idx.is_none() || inputs[i].weight > best_w) {
+                        best_idx = .Some(i)
+                        best_w = inputs[i].weight
+                    }
+                }
+            }
+            if best_idx is .Some(idx) {
+                out[idx] += 1
+                leftover -= 1
+                progressed = true
+                if inputs[idx].cap is .Some(c) && out[idx] >= c {
+                    done[idx] = true
+                }
+            }
+            if !progressed { break }
+        }
+        break
+    }
+    out
+}

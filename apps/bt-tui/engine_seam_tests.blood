@@ -1,0 +1,133 @@
+/// Tests for the engine seam and `PoolTasks` concurrency sizing with 20+ torrents.
+namespace bt.tui
+
+priv fn test_magnet_want() -> bt.engine.Want {
+    let link = bt.metainfo.parse_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample+ISO") catch {
+        _ => {
+            assert false
+            bt.metainfo.MagnetLink { info_hash: [0u8; 20], has_v1: true, name: .None, trackers: [], peers: [] }
+        }
+    }
+    bt.engine.Want.Magnet { link }
+}
+
+priv fn test_setup() -> bt.engine.Setup {
+    bt.engine.Setup {
+        root: ".",
+        options: bt.engine.Options { listen: std.sys.SocketAddr.localhost(0u16), dht: false },
+        peers: [],
+        dht_nodes: [],
+        http: bt.tracker_http.HttpOptions {},
+        state: "",
+    }
+}
+
+test "an engine reports its magnet link and obeys pause and stop" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, std.os.Libc, bt.tls_ffi.Native,
+    } {
+        let count: u64 = 0
+        let first_fetching = false
+        let first_name = ""
+        let second_paused = false
+        bt.engine.run(test_magnet_want(), test_setup(), .None, { move rep =>
+            count += 1
+            if count == 1 {
+                first_fetching = rep.status.fetching
+                first_name = rep.name.clone()
+                bt.engine.Orders { paused: true }
+            } else if count == 2 {
+                second_paused = rep.status.paused
+                bt.engine.Orders { stop: true }
+            } else {
+                bt.engine.Orders { stop: true }
+            }
+        })?
+        assert count == 2
+        assert first_fetching
+        assert first_name == "Sample ISO"
+        assert second_paused
+    }
+}
+
+priv fn sim_worker(tid: u64, move started: std.sync.Sink<u64>, move q: std.sync.Receiver<u64>) {
+    defer std.sync.Sink.release(move started)
+    defer std.sync.Receiver.release(move q)
+    let _ = started.send(tid)
+    let _ = try q.recv()
+}
+
+priv fn sim_torrent_engine(tid: u64, move started: std.sync.Sink<u64>, move stop_rx: std.sync.Receiver<u64>) needs { std.tasks.Tasks } {
+    defer std.sync.Sink.release(move started)
+    defer std.sync.Receiver.release(move stop_rx)
+    let q1: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let q2: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let q3: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let q4: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let q5: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move q1)
+    defer std.sync.Channel.release(move q2)
+    defer std.sync.Channel.release(move q3)
+    defer std.sync.Channel.release(move q4)
+    defer std.sync.Channel.release(move q5)
+    scope {
+        let w1 = fork { sim_worker(tid, started.share(), q1.with_receiver() { r => r.share() }) }
+        let w2 = fork { sim_worker(tid, started.share(), q2.with_receiver() { r => r.share() }) }
+        let w3 = fork { sim_worker(tid, started.share(), q3.with_receiver() { r => r.share() }) }
+        let w4 = fork { sim_worker(tid, started.share(), q4.with_receiver() { r => r.share() }) }
+        let w5 = fork { sim_worker(tid, started.share(), q5.with_receiver() { r => r.share() }) }
+        let _ = started.send(tid)
+        let _ = try stop_rx.recv()
+        std.sync.Channel.close(q1)
+        std.sync.Channel.close(q2)
+        std.sync.Channel.close(q3)
+        std.sync.Channel.close(q4)
+        std.sync.Channel.close(q5)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        std.tasks.Task.join_ok(move w4)
+        std.tasks.Task.join_ok(move w5)
+    }
+}
+
+test "PoolTasks sizing allows 20 concurrent torrents x 6 long-lived blocked tasks (120 tasks) without deadlock" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let limit = std.tasks.Tasks.carrier_limit()
+        assert limit >= 64
+
+        let num_torrents: u64 = 20
+        let started_ch: std.sync.Channel<u64> = std.sync.Channel.new(num_torrents * 6)
+        defer std.sync.Channel.release(move started_ch)
+        let stop_ch: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move stop_ch)
+
+        let base_tx = started_ch.sink()
+        defer std.sync.Sink.release(move base_tx)
+
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for tid in 0..num_torrents {
+                let t = fork { sim_torrent_engine(tid, base_tx.share(), stop_ch.with_receiver() { r => r.share() }) }
+                tasks.push_linear(move t)
+            }
+
+            // All 20 * 6 = 120 tasks must start concurrently before any of them is unblocked.
+            let total_ready: u64 = 0
+            while total_ready < num_torrents * 6 {
+                let got = started_ch.recv_timeout(5000000000)
+                assert got.is_ok()
+                total_ready += 1
+            }
+
+            std.sync.Channel.close(stop_ch)
+            tasks.drain_with() { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+}

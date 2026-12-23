@@ -1,0 +1,9 @@
+Package {
+    name: "bt.lan_net"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "bt.lan", source: .Path { path: "../lan" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

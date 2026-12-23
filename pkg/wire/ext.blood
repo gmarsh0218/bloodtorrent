@@ -1,0 +1,202 @@
+/// BEP 10 payloads. Pass only the bytes inside Msg.Extended.payload to these decoders.
+namespace bt.wire
+
+pub const bt.wire.EXTENSION_BIT: u8 = 16
+pub const bt.wire.DHT_BIT: u8 = 1
+pub const bt.wire.FAST_BIT: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub struct Features { pub extensions: bool, pub dht: bool, pub fast: bool }
+
+pub fn reserved(f: Features) -> [u8; 8] {
+    let bits = [0u8; 8]
+    if f.extensions { bits[5] = EXTENSION_BIT }
+    if f.dht { bits[7] = DHT_BIT }
+    if f.fast { bits[7] = bits[7] | FAST_BIT }
+    bits
+}
+
+pub fn has_extensions(bits: [u8; 8]) -> bool { (bits[5] & EXTENSION_BIT) != 0 }
+pub fn has_dht(bits: [u8; 8]) -> bool { (bits[7] & DHT_BIT) != 0 }
+pub fn has_fast_extension(bits: [u8; 8]) -> bool { (bits[7] & FAST_BIT) != 0 }
+
+/// Zero means disabled or unknown. Use the peer's ids for outgoing extension messages.
+@derive(Copy, Eq, Show)
+pub struct ExtHandshake {
+    pub ut_metadata: u8 = 0,
+    pub ut_pex: u8 = 0,
+    pub port: u16 = 0,
+    pub reqq: u32 = 0,
+    pub metadata_size: u32 = 0,
+}
+
+pub fn push_ext_handshake(mut out: std.bytes.Bytes, h: ExtHandshake, client: str) {
+    out.push_str("d1:md11:ut_metadata")
+    bt.bencode.push_int(mut out, h.ut_metadata.to_i64())
+    if h.ut_pex != 0 {
+        out.push_str("6:ut_pex")
+        bt.bencode.push_int(mut out, h.ut_pex.to_i64())
+    }
+    out.push_byte('e')
+    if h.metadata_size != 0 {
+        out.push_str("13:metadata_size")
+        bt.bencode.push_int(mut out, h.metadata_size.to_i64())
+    }
+    out.push_str("1:p")
+    bt.bencode.push_int(mut out, h.port.to_i64())
+    out.push_str("4:reqq")
+    bt.bencode.push_int(mut out, h.reqq.to_i64())
+    out.push_str("1:v")
+    bt.bencode.push_string(mut out, client)
+    out.push_byte('e')
+}
+
+priv fn limits() -> bt.bencode.DecodeLimits {
+    bt.bencode.DecodeLimits { max_depth: 16, max_items: 512, strict_order: false }
+}
+
+priv fn dictionary(src: [u8]) -> bt.bencode.Doc fails { Error } {
+    if src.len() > 65536 || src.is_empty() || src[0] != 'd' { fail Error.Malformed { id: 20 } }
+    bt.bencode.decode(src, limits()) catch { _ => fail Error.Malformed { id: 20 } }
+}
+
+priv fn number(d: bt.bencode.Doc, src: [u8], parent: u64, key: str, max: u64) -> Option<u64> {
+    let .Some(i) = d.get(src, parent, key) else { return .None }
+    let .Some(n) = d.int(i) else { return .None }
+    if n < 0 || n.to_u64() > max { return .None }
+    .Some(n.to_u64())
+}
+
+pub const bt.wire.MAX_METADATA_SIZE: u64 = 16777216
+pub const bt.wire.METADATA_PIECE_LEN: u64 = 16384
+
+pub fn decode_ext_handshake(src: [u8]) -> ExtHandshake fails { Error } {
+    let d = dictionary(src)?
+    let h = ExtHandshake {}
+    if d.get(src, 0, "m") is .Some(m) {
+        h.ut_metadata = (number(d, src, m, "ut_metadata", 255) ?? 0).to_u8()
+        h.ut_pex = (number(d, src, m, "ut_pex", 255) ?? 0).to_u8()
+    }
+    h.port = (number(d, src, 0, "p", 65535) ?? 0).to_u16()
+    h.reqq = (number(d, src, 0, "reqq", 4294967295) ?? 0).to_u32()
+    h.metadata_size = (number(d, src, 0, "metadata_size", MAX_METADATA_SIZE) ?? 0).to_u32()
+    h
+}
+
+@derive(Copy, Eq, Show)
+pub enum Metadata {
+    Request { piece: u32 },
+    Data { piece: u32, total_size: u32, data: Span },
+    Reject { piece: u32 },
+}
+
+pub fn push_metadata_request(mut out: std.bytes.Bytes, piece: u32) {
+    out.push_str("d8:msg_typei0e5:piece")
+    bt.bencode.push_int(mut out, piece.to_i64())
+    out.push_byte('e')
+}
+
+pub fn push_metadata_reject(mut out: std.bytes.Bytes, piece: u32) {
+    out.push_str("d8:msg_typei2e5:piece")
+    bt.bencode.push_int(mut out, piece.to_i64())
+    out.push_byte('e')
+}
+
+priv fn valid_data(piece: u32, total: u64, len: u64) -> bool {
+    let offset = piece.to_u64() * METADATA_PIECE_LEN
+    total <= MAX_METADATA_SIZE && offset < total && len == std.num.min(METADATA_PIECE_LEN, total - offset)
+}
+
+pub fn push_metadata_data(mut out: std.bytes.Bytes, piece: u32, total_size: u32, data: [u8]) fails { Error } {
+    if !valid_data(piece, total_size.to_u64(), data.len()) { fail Error.Malformed { id: 20 } }
+    out.push_str("d8:msg_typei1e5:piece")
+    bt.bencode.push_int(mut out, piece.to_i64())
+    out.push_str("10:total_size")
+    bt.bencode.push_int(mut out, total_size.to_i64())
+    out.push_byte('e')
+    out.push_bytes(data)
+}
+
+/// TrailingBytes gives the exact end of a validated value, even with nested unknown fields.
+pub fn decode_metadata(src: [u8]) -> Metadata fails { Error } {
+    if src.len() > 65536 || src.is_empty() || src[0] != 'd' { fail Error.Malformed { id: 20 } }
+    let start = src.len()
+    let decoded = try bt.bencode.decode(src, limits())
+    let d = match move decoded {
+        .Ok(doc) => doc,
+        .Err(bt.bencode.DecodeError.TrailingBytes { at }) => {
+            start = at
+            dictionary(src[..at])?
+        }
+        .Err(_) => fail Error.Malformed { id: 20 },
+    }
+    let .Some(kind) = number(d, src, 0, "msg_type", 2) else { fail Error.Malformed { id: 20 } }
+    let .Some(index) = number(d, src, 0, "piece", 4294967295) else { fail Error.Malformed { id: 20 } }
+    let piece = index.to_u32()
+    if kind == 1 {
+        let .Some(total) = number(d, src, 0, "total_size", MAX_METADATA_SIZE) else { fail Error.Malformed { id: 20 } }
+        if !valid_data(piece, total, src.len() - start) { fail Error.Malformed { id: 20 } }
+        return Metadata.Data { piece, total_size: total.to_u32(), data: Span { start, end: src.len() } }
+    }
+    if start != src.len() { fail Error.Malformed { id: 20 } }
+    if kind == 0 { Metadata.Request { piece } } else { Metadata.Reject { piece } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PexPeer { pub ip: [u8; 4], pub port: u16, pub flags: u8 = 0 }
+
+pub struct Pex { pub added: Vec<PexPeer>, pub dropped: Vec<PexPeer> }
+
+const MAX_PEX: u64 = 50
+
+priv fn push_contacts(mut out: std.bytes.Bytes, peers: [PexPeer], flags: bool) {
+    let count = std.num.min(peers.len(), MAX_PEX)
+    out.push_u64(count * 6)
+    out.push_byte(':')
+    for i in 0..count {
+        out.push_bytes(peers[i].ip)
+        out.push_u16_be(peers[i].port)
+    }
+    if flags {
+        out.push_str("7:added.f")
+        out.push_u64(count)
+        out.push_byte(':')
+        for i in 0..count { out.push_byte(peers[i].flags) }
+    }
+}
+
+pub fn push_pex(mut out: std.bytes.Bytes, added: [PexPeer], dropped: [PexPeer]) {
+    out.push_str("d5:added")
+    push_contacts(mut out, added, true)
+    out.push_str("7:dropped")
+    push_contacts(mut out, dropped, false)
+    out.push_byte('e')
+}
+
+priv fn field_bytes(d: bt.bencode.Doc, src: [u8], key: str) -> [u8] from { src } {
+    let .Some(i) = d.get(src, 0, key) else { return src[..0] }
+    d.bytes(src, i) ?? src[..0]
+}
+
+/// Ignore malformed lists independently. A missing or misaligned flags string gives no flags.
+priv fn contacts(raw: [u8], flags: [u8]) -> Vec<PexPeer> {
+    let peers: Vec<PexPeer> = []
+    if raw.len() % 6 != 0 { return peers }
+    let count = raw.len() / 6
+    for i in 0..std.num.min(count, MAX_PEX) {
+        let at = i * 6
+        let port = be16(raw, at + 4)
+        if port == 0 { continue }
+        let ip = [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]
+        peers.push(PexPeer { ip, port, flags: if flags.len() == count { flags[i] } else { 0 } })
+    }
+    peers
+}
+
+pub fn decode_pex(src: [u8]) -> Pex fails { Error } {
+    let d = dictionary(src)?
+    Pex {
+        added: contacts(field_bytes(d, src, "added"), field_bytes(d, src, "added.f")),
+        dropped: contacts(field_bytes(d, src, "dropped"), src[..0]),
+    }
+}

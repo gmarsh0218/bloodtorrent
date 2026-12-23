@@ -26,6 +26,13 @@ priv fn fd_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.s
     moved(try std.sys.Net.send_from(fd, tx, from))
 }
 
+/// Sends one contiguous piece, for when a limit forbids sending all there is.
+priv fn fd_send_some(raw: i32, bytes: [u8]) -> Moved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    moved(try std.sys.Net.send_vectored2(fd, bytes, b""))
+}
+
 /// The next waiting connection. Any error means none for now: the poller reports the listener again
 /// if one is still waiting.
 priv fn fd_accept(raw: i32) -> Option<i32> needs { std.sys.Net } {
@@ -46,4 +53,25 @@ priv fn fd_connected(raw: i32) -> bool needs { std.sys.Net } {
 
 priv fn fd_close(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move std.os.from_raw(raw))
+}
+
+@derive(Copy)
+enum NoDatagram { Empty, Bad }
+
+/// The next datagram and where it came from. `Bad` is one to skip: too long, or late news of a
+/// packet we sent that nobody took.
+priv fn fd_recv_from(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Result<std.sys.SocketAddr, NoDatagram> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    match (try std.sys.Net.recv_from(fd, mut into, max)) {
+        .Ok(info) => .Ok(info.addr),
+        .Err(e) => if e.kind is .WouldBlock { .Err(NoDatagram.Empty) } else { .Err(NoDatagram.Bad) },
+    }
+}
+
+/// Sends one datagram; one that cannot be sent counts as lost.
+priv fn fd_send_to(raw: i32, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let _ = std.sys.Net.send_to(fd, to, packet) ?? 0
 }

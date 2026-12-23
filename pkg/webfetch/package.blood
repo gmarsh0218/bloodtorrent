@@ -1,0 +1,14 @@
+Package {
+    name: "bt.webfetch"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bt.webseed", source: .Path { path: "../webseed" } }
+        Dep { name: "bt.tls_ffi", source: .Path { path: "../tls_ffi" }, allow_ffi: true, caps: [.Clock, .Fs, .Net] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bt_tls_open", "bt_tls_read", "bt_tls_close"] }
+}

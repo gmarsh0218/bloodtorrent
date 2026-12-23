@@ -1,0 +1,153 @@
+/// The extension protocol (BEP 10): our half of the handshake, metadata for magnet links (BEP 9),
+/// and peer exchange (BEP 11).
+namespace bt.engine
+
+/// The ids we ask peers to use when they send us these messages.
+const OUR_METADATA: u8 = 1
+const OUR_PEX: u8 = 2
+
+/// How often a peer hears about our other peers, and the fastest we listen to it.
+const PEX_INTERVAL: u64 = 60 * SECOND
+const PEX_MIN_GAP: u64 = 45 * SECOND
+
+/// What one connection has agreed to and been told.
+struct Extensions {
+    fast: bool = false,
+    on: bool = false,
+    dht: bool = false,
+    /// When it may next be asked for piece hashes.
+    hashes_after_ns: u64 = 0,
+    theirs: bt.wire.ExtHandshake = bt.wire.ExtHandshake {},
+    pex_told: Vec<bt.wire.PexPeer>,
+    pex_due_ns: u64 = 0,
+    pex_heard_ns: u64 = 0,
+}
+
+priv fn pex_peer(addr: std.sys.SocketAddr) -> Option<bt.wire.PexPeer> {
+    let .V4 { ip, port } = addr else { return .None }
+    // Reachable: we dialed it.
+    .Some(bt.wire.PexPeer { ip: ip.octets(), port, flags: 16 })
+}
+
+fn Engine.send_extended(mut e: Engine, i: u64, id: u8, payload: [u8]) {
+    bt.wire.push_extended(mut e.conns[i].tx, id, payload)
+}
+
+fn Engine.say_extensions(mut e: Engine, i: u64) {
+    let payload = std.bytes.Bytes.new()
+    bt.wire.push_ext_handshake(mut payload, bt.wire.ExtHandshake {
+        ut_metadata: OUR_METADATA,
+        ut_pex: if e.is_private { 0 } else { OUR_PEX },
+        port: e.public_port(),
+        reqq: MAX_QUEUED_UPLOADS.to_u32(),
+        metadata_size: if e.raw_info.len() <= bt.wire.MAX_METADATA_SIZE { e.raw_info.len().to_u32() } else { 0 },
+    }, "bloodtorrent 0.2")
+    e.send_extended(i, 0, payload)
+}
+
+/// Handles one extension message. A payload that does not parse is ignored: extensions vary between
+/// clients, and none of them is worth losing a peer over.
+fn Engine.on_extended(mut e: Engine, q: Queues, peer: u64, id: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = e.find(peer) else { return }
+    if !e.conns[i].ext.on { return }
+    if id == 0 {
+        let .Ok(theirs) = (try bt.wire.decode_ext_handshake(payload)) else { return }
+        e.conns[i].ext.theirs = theirs
+        if e.fetch is .Some(_) && theirs.ut_metadata != 0 {
+            e.with_fetch { mut f => let _ = f.offer(peer, theirs.metadata_size.to_u64()) }
+            e.ask_metadata(i, std.sys.Clock.now())
+        }
+    } else if id == OUR_METADATA {
+        let .Ok(msg) = (try bt.wire.decode_metadata(payload)) else { return }
+        e.on_metadata(q, i, msg, payload)
+    } else if id == OUR_PEX && !e.is_private {
+        let now = std.sys.Clock.now()
+        if e.conns[i].ext.pex_heard_ns != 0 && now - e.conns[i].ext.pex_heard_ns < PEX_MIN_GAP { return }
+        let .Ok(pex) = (try bt.wire.decode_pex(payload)) else { return }
+        e.conns[i].ext.pex_heard_ns = now
+        for p in pex.added { e.add_peer(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(p.ip), p.port), Source.Swarm) }
+    }
+}
+
+/// Runs `body` on the metadata fetch, if there is one.
+fn Engine.with_fetch(mut e: Engine, body: (mut bt.metainfo.MetadataFetch) -> ()) {
+    let fetch = std.mem.replace(mut e.fetch, .None)
+    if move fetch is .Some(f) {
+        let owned = move f
+        body(mut owned)
+        e.fetch = .Some(move owned)
+    }
+}
+
+fn Engine.on_metadata(mut e: Engine, q: Queues, i: u64, msg: bt.wire.Metadata, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let peer = e.conns[i].id
+    let now = std.sys.Clock.now()
+    match msg {
+        .Request { piece } => {
+            let theirs = e.conns[i].ext.theirs.ut_metadata
+            if theirs == 0 { return }
+            let reply = std.bytes.Bytes.new()
+            let from = piece.to_u64() * bt.wire.METADATA_PIECE_LEN
+            // A peer that asks faster than it reads is refused rather than buffered for.
+            if from >= e.raw_info.len() || e.conns[i].tx.len() - e.conns[i].sent >= TX_HIGH {
+                bt.wire.push_metadata_reject(mut reply, piece)
+            } else {
+                let to = std.num.min(from + bt.wire.METADATA_PIECE_LEN, e.raw_info.len())
+                if (try bt.wire.push_metadata_data(mut reply, piece, e.raw_info.len().to_u32(), e.raw_info.view_of()[from..to])).is_err() { return }
+            }
+            e.send_extended(i, theirs, reply)
+        }
+        .Reject { piece } => e.with_fetch { mut f => f.reject(peer, piece, now) },
+        .Data { piece, total_size, data } => {
+            let outcome = bt.metainfo.FetchOutcome.Pending
+            e.with_fetch { mut f => outcome = f.data(peer, piece, total_size.to_u64(), payload[data.start..data.end], now) }
+            match move outcome {
+                .Pending => e.ask_metadata(i, now),
+                .Complete { info } => e.fetched = .Some(info),
+                .BanPeer { peer: liar } => {
+                    e.drop_conn(liar, true)
+                    e.report_left(q)
+                }
+            }
+        }
+    }
+}
+
+/// Sends the peer as many metadata requests as the fetch wants it to have.
+fn Engine.ask_metadata(mut e: Engine, i: u64, now: u64) {
+    let theirs = e.conns[i].ext.theirs.ut_metadata
+    if theirs == 0 { return }
+    let peer = e.conns[i].id
+    let wanted: Vec<u32> = []
+    e.with_fetch { mut f => while f.next_request(peer, now) is .Some(piece) { wanted.push(piece) } }
+    for piece in wanted {
+        let ask = std.bytes.Bytes.new()
+        bt.wire.push_metadata_request(mut ask, piece)
+        e.send_extended(i, theirs, ask)
+    }
+}
+
+/// Tells the peer which of our reachable peers came and went since it last heard.
+fn Engine.share_peers(mut e: Engine, i: u64, now: u64) {
+    let theirs = e.conns[i].ext.theirs.ut_pex
+    if theirs == 0 || e.is_private || now < e.conns[i].ext.pex_due_ns { return }
+    let current: Vec<bt.wire.PexPeer> = []
+    for c in e.conns {
+        if !(c.phase is .Open) || c.id == e.conns[i].id { continue }
+        if c.dialed is .Some(addr) { if pex_peer(addr) is .Some(p) { current.push(p) } }
+    }
+    let told = std.mem.take(mut e.conns[i].ext.pex_told)
+    let added: Vec<bt.wire.PexPeer> = []
+    let dropped: Vec<bt.wire.PexPeer> = []
+    for p in current { if added.len() < 50 && !told.contains(p) { added.push(p) } }
+    for p in told { if dropped.len() < 50 && !current.contains(p) { dropped.push(p) } }
+    // Whatever did not fit is told next time.
+    told = told.filter { p => !dropped.contains(p) }
+    for p in added { told.push(p) }
+    e.conns[i].ext.pex_told = told
+    e.conns[i].ext.pex_due_ns = now + PEX_INTERVAL
+    if added.is_empty() && dropped.is_empty() { return }
+    let payload = std.bytes.Bytes.new()
+    bt.wire.push_pex(mut payload, added, dropped)
+    e.send_extended(i, theirs, payload)
+}

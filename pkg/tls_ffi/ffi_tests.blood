@@ -1,0 +1,53 @@
+namespace bt.tls_ffi
+
+test "strict authority, origin form and preserved query escapes" {
+    for url in ["http://a", "https://@a/", "https://u:p@a", "https://a:0",
+        "https://a/\r\nX: a", "https://a/\t", "https://.bad.test", "https:///x"] {
+        assert (try request(url)).is_err()
+    }
+    let req = request("https://[::1]:8443/a?q=%00%ff#fragment")?
+    assert req.host == "::1" && req.port == 8443
+    assert req.wire == "GET /a?q=%00%ff HTTP/1.1\r\nHost: [::1]:8443\r\nConnection: close\r\n\r\n"
+
+    let rreq = request("https://tracker.test/file.bin", .Some((10, 19)))?
+    assert rreq.wire == "GET /file.bin HTTP/1.1\r\nHost: tracker.test\r\nRange: bytes=10-19\r\nConnection: close\r\n\r\n"
+    assert (try request("https://tracker.test/file.bin", .Some((20, 19)))).err() == .Some(Error.InvalidInput)
+}
+
+test "loopback TLS versions, identity, trust, framing and deadline" {
+    provide { std.sys.Host, Native } {
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "pkg/tls_ffi/server.py")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer { let _ = try std.sys.IoChild.close(move child) }
+        let out = std.bytes.Bytes.new()
+        while !out.to_str()?.ends_with("\n") {
+            assert child.read_stdout_within(mut out, 5000000000)? > 0
+        }
+        let parts = out.to_str()?.trim().split(" ")
+        assert parts.len() == 6
+        let opts = Options { ip: "127.0.0.1", ca_file: parts[0].clone(), total_timeout_ms: 2000 }
+        let port = parts[1]
+        let base = "https://tracker.test:$port"
+        for url in ["$base/fixed", "https://tracker.test:${parts[2]}/chunk", "https://127.0.0.1:$port/close"] {
+            let r = get(url, opts)?
+            assert r.status == 200 && r.body == std.bytes.of_str("abc")
+        }
+        for url in ["https://tracker.test:${parts[3]}/", "https://tracker.test:${parts[4]}/",
+            "https://wrong.test:$port/", "https://127.0.0.2:$port/"] {
+            assert (try get(url, opts)).err() == .Some(Error.Verify)
+        }
+        assert (try get(base, Options { ip: "127.0.0.1" })).err() == .Some(Error.Verify)
+        assert (try get(base, Options { ip: "localhost" })).err() == .Some(Error.InvalidInput)
+        assert (try get("https://tracker.test:${parts[5]}/", opts)).is_err()
+        assert (try get("$base/short", opts)).err() == .Some(Error.Truncated)
+        assert (try get("$base/abrupt", opts)).err() == .Some(Error.Io)
+        assert (try get("$base/huge", opts)).err() == .Some(Error.TooLarge)
+        let r_range = get("$base/range", Options { ip: "127.0.0.1", ca_file: parts[0].clone(), total_timeout_ms: 2000, range: .Some((1, 3)) })?
+        assert r_range.status == 206
+        assert r_range.content_range == .Some("bytes 1-3/10")
+        assert r_range.body == std.bytes.of_str("bcd")
+        opts.total_timeout_ms = 200
+        assert (try get("$base/drip", opts)).err() == .Some(Error.Timeout)
+    }
+}

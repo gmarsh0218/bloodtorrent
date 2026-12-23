@@ -1,0 +1,146 @@
+/// UDP announces against a scripted tracker on loopback.
+namespace bt.tracker_http
+
+/// Answers one connect and one announce, with a forged packet ahead of each real reply.
+priv fn serve_udp(fd: std.os.Fd, body: [u8], action: u8) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let hello = std.sys.Net.recv_from(fd, mut rx, 2048)?
+    let forged: [u8] = [0u8, 0, 0, 0, 1, 2, 3, 4, 9, 9, 9, 9, 9, 9, 9, 9]
+    std.sys.Net.send_to(fd, hello.addr, forged)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_u32_be(0)
+    tx.push_bytes(rx.view_of()[12..16])
+    tx.push_u64_be(0x1122334455667788)
+    std.sys.Net.send_to(fd, hello.addr, tx)?
+    rx.clear()
+    std.sys.Net.recv_from(fd, mut rx, 2048)?
+    tx.clear()
+    tx.push_bytes([0u8, 0, 0, action])
+    tx.push_bytes(rx.view_of()[12..16])
+    tx.push_bytes(body)
+    std.sys.Net.send_to(fd, hello.addr, tx)?
+    rx.into_vec()
+}
+
+priv fn announce_to(body: [u8], action: u8) -> (Vec<u8>, Result<bt.tracker.AnnounceResponse, AnnounceError>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, bt.tls_ffi.Native } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    let url = "UDP://127.0.0.1:${std.sys.Net.local_port(fd)?}/announce"
+    let (seen, got) = scope {
+        let server = fork { serve_udp(fd, body, action) ?? [] }
+        let r = try announce(url, test_req(), HttpOptions { allow_private_ips: true, total_timeout_ms: 5000 })
+        (std.tasks.Task.join_ok(move server), r)
+    }
+    (seen, got)
+}
+
+priv fn trouble(r: Result<bt.tracker.AnnounceResponse, AnnounceError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(.Http { detail }) | .Err(.Tracker { detail }) => detail.clone(),
+    }
+}
+
+test "a udp tracker is announced to, ignoring forged replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let body: [u8] = [0u8, 0, 2, 88, 0, 0, 0, 3, 0, 0, 0, 4, 127, 0, 0, 2, 0x1a, 0xe1]
+        let (seen, got) = announce_to(body, 1)?
+        let resp = got?
+        assert seen.len() == 98 && seen.view_of()[8..12] == [0u8, 0, 0, 1]
+        assert resp.interval_s == 600 && resp.leechers == .Some(3) && resp.seeders == .Some(4)
+        assert resp.peers.len() == 1 && resp.peers[0].text() == "127.0.0.2:6881"
+    }
+}
+
+test "a udp tracker's refusal is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let (_, got) = announce_to("go away", 3)?
+        assert trouble(got) == "tracker refused: go away"
+    }
+}
+
+test "udp trackers on private addresses, bad urls and silence all fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        assert trouble(try announce("udp://127.0.0.1:9/", test_req(), HttpOptions {})) == "127.0.0.1 is a private address"
+        assert (try announce("udp://127.0.0.1/", test_req(), HttpOptions { allow_private_ips: true })).is_err()
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+        let silent = "udp://127.0.0.1:${std.sys.Net.local_port(fd)?}"
+        assert trouble(try announce(silent, test_req(), HttpOptions { allow_private_ips: true, total_timeout_ms: 200 })).ends_with("did not answer")
+    }
+}
+
+test "resolve returns both v4 and v6 and enforces ipv6 private-address policy" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("dual.example", ["93.184.216.34", "2001:4860:4860::8888", "127.0.0.1", "::1"])
+        let pub_addrs = resolve("dual.example", 6969u16, false)?
+        assert pub_addrs.len() == 2u64
+        assert pub_addrs[0].text() == "93.184.216.34:6969"
+        assert pub_addrs[1].text() == "[2001:4860:4860::8888]:6969"
+
+        let all_addrs = resolve("dual.example", 6969u16, true)?
+        assert all_addrs.len() == 4u64
+
+        for priv_v6 in [
+            "::1", "::", "fe80::1", "fe80::1%eth0", "fc00::1", "fd12:3456:789a::1",
+            "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1",
+            "64:ff9b::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b:1::1",
+            "2002:7f00:1::1", "2002:0a00:0001::1", "2002:c0a8:0101::1",
+        ] {
+            std.sys.DnsTable.set("priv.example", [priv_v6.clone()])
+            let r = try resolve("priv.example", 6969u16, false)
+            assert match r {
+                .Err(AnnounceError.Http { detail }) => detail.contains("private"),
+                _ => false,
+            }
+        }
+        assert (try resolve("[::1]", 6969u16, false)).is_err()
+        assert resolve("[::1]", 6969u16, true)?.len() == 1u64
+        assert resolve("[::1]", 6969u16, true)?[0].text() == "[::1]:6969"
+    }
+}
+
+test "udp announce falls back to ipv6 when host has no ipv4 address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let fd = std.sys.Net.socket(.V6, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.bind(fd, std.sys.SocketAddr.localhost_v6(0))?
+        let port = std.sys.Net.local_port(fd)?
+
+        // 18-byte IPv6 peer: [2001:db8::9]:6881
+        let body: [u8] = [
+            0u8, 0, 2, 88, 0, 0, 0, 1, 0, 0, 0, 2,
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0x1a, 0xe1,
+        ]
+        let (seen, got) = scope {
+            let server = fork { serve_udp(fd, body, 1) ?? [] }
+            let r = try announce("udp://[::1]:$port/announce", test_req(), HttpOptions { allow_private_ips: true, total_timeout_ms: 5000 })
+            (std.tasks.Task.join_ok(move server), r)
+        }
+        assert seen.len() == 98u64
+        let resp = got?
+        assert resp.interval_s == 600u64
+        assert resp.peers.len() == 1u64
+        assert resp.peers[0].text() == "[2001:db8::9]:6881"
+
+        // Hostname resolving only to IPv6 falls back to IPv6 and refuses ::1 by default.
+        let fd2 = std.sys.Net.socket(.V6, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd2)
+        std.sys.Net.bind(fd2, std.sys.SocketAddr.localhost_v6(0))?
+        let port2 = std.sys.Net.local_port(fd2)?
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("v6only.test", ["::1"])
+            assert trouble(try announce("udp://v6only.test:$port2/announce", test_req(), HttpOptions {})) == "v6only.test is a private address"
+            let got2 = scope {
+                let server2 = fork { serve_udp(fd2, body, 1) ?? [] }
+                let r2 = try announce("udp://v6only.test:$port2/announce", test_req(), HttpOptions { allow_private_ips: true, total_timeout_ms: 5000 })
+                let _ = std.tasks.Task.join_ok(move server2)
+                r2
+            }
+            let resp2 = got2?
+            assert resp2.peers.len() == 1u64 && resp2.peers[0].text() == "[2001:db8::9]:6881"
+        }
+    }
+}

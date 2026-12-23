@@ -1,0 +1,622 @@
+/// Pure view rendering and canvas rate-graph drawing for `bt-tui`.
+namespace bt.tui
+
+/// Widget-level click messages dispatched from TUI controls.
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    SelectTorrent { idx: u64 },
+    SelectFile { idx: u64 },
+    AddSubmit,
+    RemoveConfirm,
+    LimitsSubmit,
+    ModalCancel,
+}
+
+const RATE_GRAPH_KEY: str = "rate_graph"
+
+/// Computes the inclusive-exclusive `[first, end)` window of rows keeping `selected` visible.
+pub fn window_range(selected: u64, total: u64, view_rows: u64) -> (u64, u64) {
+    if total == 0 || view_rows == 0 { return (0, 0) }
+    let vr = std.num.min(view_rows, total)
+    let sel = std.num.min(selected, total - 1)
+    let first = if sel >= vr { sel - vr + 1 } else { 0 }
+    let end = std.num.min(total, first + vr)
+    (first, end)
+}
+
+/// Renders the entire `bt-tui` frame from `st` into `v`.
+pub fn draw(st: AppState, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let cols = v.width()
+    let rows = v.height()
+    let (total_down, total_up) = st.total_rates()
+
+    let has_notice = st.quitting || !st.status_notice.is_empty()
+    let chrome_rows: u16 = 2 + (if has_notice { 1u16 } else { 0u16 })
+    let body_h: u16 = if rows > chrome_rows { rows - chrome_rows } else { 0u16 }
+    let show_detail = body_h >= 13 && cols >= 40
+    let list_h: u16 = if !show_detail {
+        body_h
+    } else if body_h >= 24 {
+        body_h / 2
+    } else {
+        std.num.max(5u16, (body_h * 45u16) / 100u16)
+    }
+    let detail_h: u16 = if show_detail && body_h > list_h { body_h - list_h } else { 0u16 }
+
+    v.col_keyed("app_root", width: .Fill, height: .Fill, background: th.base) { v =>
+        draw_header(st, total_down, total_up, cols, mut v)
+        if has_notice {
+            let notice_txt = if st.quitting { st.quit_notice } else { st.status_notice }
+            let notice_pen = if st.quitting { th.warn } else { th.accent }
+            v.row_keyed("notice_bar", width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1)) { v =>
+                v.text_untrusted(notice_txt, width: .Fill, foreground: notice_pen.foreground, attributes: notice_pen.attributes, bold: true, cut: .Right)
+            }
+        }
+        draw_torrent_list(st, cols, list_h, mut v)
+        if show_detail && detail_h >= 6 {
+            draw_detail_pane(st, cols, detail_h, mut v)
+        }
+        draw_footer(st, cols, mut v)
+
+        draw_active_modal(st, cols, rows, mut v)
+    }
+}
+
+priv fn draw_header(st: AppState, total_down: u64, total_up: u64, cols: u16, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let n = st.torrents.len()
+    let active: u64 = 0
+    for t in st.torrents {
+        if t.running && !t.paused && !(t.state is .Error) { active += 1 }
+    }
+    let left = if cols >= 54 {
+        "bloodtorrent  ${n} torrent(s) (${active} active)"
+    } else {
+        "bt ${n} (${active})"
+    }
+    let right = if cols >= 72 {
+        "D ${format_rate(total_down)} (${format_limit(st.global_max_down)})  U ${format_rate(total_up)} (${format_limit(st.global_max_up)})"
+    } else {
+        "D ${format_rate(total_down)} U ${format_rate(total_up)}"
+    }
+    v.row_keyed("hdr", width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1)) { v =>
+        v.text(left, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.spacer(.Fill, .fixed(1))
+        v.text(right, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+    }
+}
+
+priv fn state_style(k: TorrentStateKind, th: tui.Theme) -> tui.InkPen {
+    match k {
+        .Seeding => th.ok,
+        .Downloading => th.accent,
+        .Fetching | .Checking | .Stopping => th.warn,
+        .Paused => th.quiet,
+        .Error => th.danger,
+    }
+}
+
+priv fn draw_torrent_list(st: AppState, cols: u16, list_h: u16, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let bordered = cols >= 50 && list_h >= 5
+    let pane_border = if st.focus_pane is .Torrents { th.border_focus } else { th.border }
+    let inner_w: u16 = if bordered { if cols > 4 { cols - 4 } else { 0 } } else { cols }
+    let header_rows: u16 = 1
+    let border_rows: u16 = if bordered { 2u16 } else { 0u16 }
+    let avail_rows: u64 = if list_h > border_rows + header_rows {
+        (list_h - border_rows - header_rows).to_u64()
+    } else {
+        0u64
+    }
+
+    let box_opts = if bordered {
+        tui.Box {
+            width: .Fill,
+            height: .fixed(list_h),
+            background: th.base,
+            border: .Single,
+            border_color: pane_border,
+            padding: .x(1),
+            clip: true,
+        }
+    } else {
+        tui.Box {
+            width: .Fill,
+            height: .fixed(list_h),
+            background: th.base,
+            clip: true,
+        }
+    }
+
+    let g = v.open_col_keyed("list_pane", box_opts)
+    defer v.end(move g)
+
+    draw_list_header(inner_w, mut v)
+    if st.torrents.is_empty() {
+        if avail_rows > 0 {
+            v.row_keyed("empty_row", width: .Fill, height: .fixed(1)) { v =>
+                let msg = if cols >= 56 {
+                    "No torrents. Press 'a' to add a .torrent file or magnet link."
+                } else {
+                    "No torrents. Press 'a' to add."
+                }
+                v.text(msg, width: .Fill, foreground: th.quiet.foreground, attributes: th.quiet.attributes, cut: .Right)
+            }
+        }
+        return
+    }
+
+    let (first, end) = window_range(st.selected, st.torrents.len(), avail_rows)
+    for idx in first..end {
+        draw_torrent_row(st.torrents[idx], idx, idx == st.selected, inner_w, mut v)
+    }
+}
+
+priv fn draw_list_header(inner_w: u16, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let h_fg = th.quiet.foreground
+    let h_attr = th.quiet.attributes
+    v.row_keyed("list_hdr", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { v =>
+        if inner_w >= 92 {
+            v.text("PRI", width: .fixed(5), foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("NAME", width: .Fill, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("PROGRESS", width: .fixed(15), foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("STATE", width: .fixed(8), foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("DOWN", width: .fixed(9), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("UP", width: .fixed(9), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("PEERS", width: .fixed(5), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("ETA", width: .fixed(6), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+        } else if inner_w >= 60 {
+            v.text("PRI", width: .fixed(5), foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("NAME", width: .Fill, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("PROG", width: .fixed(5), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("STATE", width: .fixed(8), foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("DOWN", width: .fixed(9), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("UP", width: .fixed(9), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("ETA", width: .fixed(6), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+        } else {
+            v.text("NAME", width: .Fill, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("%", width: .fixed(4), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("STATE", width: .fixed(6), foreground: h_fg, attributes: h_attr, bold: true)
+            v.text("DOWN", width: .fixed(8), align: .End, foreground: h_fg, attributes: h_attr, bold: true)
+        }
+    }
+}
+
+priv fn draw_torrent_row(t: TorrentEntry, idx: u64, selected: bool, inner_w: u16, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let row_bg = if selected { th.selected } else { th.base }
+    let fg_pen = th.text
+    let st_pen = state_style(t.state, th)
+    let pm = t.progress_permille()
+    let pct_str = if t.status.fetching { "  --%" } else { "${pm / 10}%" }
+    let down_str = format_rate(t.down_bps)
+    let up_str = format_rate(t.up_bps)
+    let eta_str = format_eta(t.status.wanted_left, t.down_bps, t.state)
+    let marker = if selected { ">" } else { " " }
+
+    v.indexed(idx) { v =>
+        v.row_keyed("trow", width: .Fill, height: .fixed(1), gap: 1, background: row_bg, selected: selected) { v =>
+            v.on_click(UiMsg.SelectTorrent { idx })
+            if inner_w >= 92 {
+                v.text("${marker}${t.priority.label()}", width: .fixed(5), foreground: th.quiet.foreground, attributes: th.quiet.attributes, bold: selected)
+                v.text_untrusted(t.name, width: .Fill, foreground: fg_pen.foreground, attributes: fg_pen.attributes, bold: selected, cut: .Middle)
+                v.row(width: .fixed(15), gap: 1, align: .Center) { v =>
+                    let bar_fg = if t.state is .Seeding { th.ok.foreground } else if t.paused { th.quiet.foreground } else { th.accent.foreground }
+                    v.progress(width: .fixed(9), permille: pm, foreground: bar_fg, track_color: th.sunken)
+                    v.text(pct_str, width: .fixed(5), align: .End, foreground: fg_pen.foreground, attributes: fg_pen.attributes, bold: selected)
+                }
+                v.text(t.state.label(), width: .fixed(8), foreground: st_pen.foreground, attributes: st_pen.attributes, bold: selected)
+                v.text(down_str, width: .fixed(9), align: .End, foreground: th.ok.foreground, attributes: th.ok.attributes)
+                v.text(up_str, width: .fixed(9), align: .End, foreground: th.accent.foreground, attributes: th.accent.attributes)
+                v.text("${t.status.peers}", width: .fixed(5), align: .End, foreground: fg_pen.foreground, attributes: fg_pen.attributes)
+                v.text(eta_str, width: .fixed(6), align: .End, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            } else if inner_w >= 60 {
+                v.text("${marker}${t.priority.label()}", width: .fixed(5), foreground: th.quiet.foreground, attributes: th.quiet.attributes, bold: selected)
+                v.text_untrusted(t.name, width: .Fill, foreground: fg_pen.foreground, attributes: fg_pen.attributes, bold: selected, cut: .Middle)
+                v.text(pct_str, width: .fixed(5), align: .End, foreground: fg_pen.foreground, attributes: fg_pen.attributes, bold: selected)
+                v.text(t.state.label(), width: .fixed(8), foreground: st_pen.foreground, attributes: st_pen.attributes, bold: selected)
+                v.text(down_str, width: .fixed(9), align: .End, foreground: th.ok.foreground, attributes: th.ok.attributes)
+                v.text(up_str, width: .fixed(9), align: .End, foreground: th.accent.foreground, attributes: th.accent.attributes)
+                v.text(eta_str, width: .fixed(6), align: .End, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            } else {
+                let name_line = if selected { "> ${t.name}" } else { "  ${t.name}" }
+                v.text_untrusted(name_line, width: .Fill, foreground: fg_pen.foreground, attributes: fg_pen.attributes, bold: selected, cut: .Middle)
+                v.text(pct_str, width: .fixed(4), align: .End, foreground: fg_pen.foreground, attributes: fg_pen.attributes)
+                v.text(t.state.label(), width: .fixed(6), foreground: st_pen.foreground, attributes: st_pen.attributes, cut: .Right)
+                v.text(down_str, width: .fixed(8), align: .End, foreground: th.ok.foreground, attributes: th.ok.attributes, cut: .Right)
+            }
+        }
+    }
+}
+
+priv fn draw_detail_pane(st: AppState, cols: u16, detail_h: u16, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let bordered = cols >= 50
+    let box_opts = if bordered {
+        tui.Box {
+            width: .Fill,
+            height: .fixed(detail_h),
+            background: th.base,
+            border: .Single,
+            border_color: th.border,
+            padding: .x(1),
+            clip: true,
+        }
+    } else {
+        tui.Box {
+            width: .Fill,
+            height: .fixed(detail_h),
+            background: th.base,
+            clip: true,
+        }
+    }
+    let g = v.open_col_keyed("detail_pane", box_opts)
+    defer v.end(move g)
+
+    let .Some(t) = st.current_torrent() else {
+        v.text("Select a torrent to inspect rates, files, and info hash.", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        return
+    }
+
+    // Metadata summary row: InfoHash + Size + Note/Error
+    let hash_shown = if cols >= 96 { t.info_hash_hex } else if t.info_hash_hex.len() >= 12 { "${t.info_hash_hex[0..12]}…" } else { t.info_hash_hex }
+    let size_txt = if t.status.fetching { "fetching size" } else { "${format_bytes(t.wanted_total())} (${t.status.have}/${t.status.pieces} pcs)" }
+    let tail_txt = if !t.error.is_empty() {
+        "ERR: ${t.error}"
+    } else if !t.note.is_empty() {
+        t.note
+    } else {
+        ""
+    }
+    let tail_pen = if !t.error.is_empty() { th.danger } else { th.warn }
+
+    v.row_keyed("detail_meta", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text("Hash: ${hash_shown}", foreground: th.quiet.foreground, attributes: th.quiet.attributes, cut: .Right)
+        v.text(size_txt, foreground: th.text.foreground, attributes: th.text.attributes, cut: .Right)
+        if !tail_txt.is_empty() {
+            v.text_untrusted(tail_txt, width: .Fill, foreground: tail_pen.foreground, attributes: tail_pen.attributes, cut: .Right)
+        }
+    }
+
+    let inner_h = if bordered && detail_h > 3 { detail_h - 3 } else if !bordered && detail_h > 1 { detail_h - 1 } else { 0u16 }
+    if inner_h < 4 { return }
+
+    if cols >= 84 {
+        v.row_keyed("detail_split", width: .Fill, height: .Fill, gap: 1) { v =>
+            draw_rate_graph_panel(t, inner_h, true, mut v)
+            draw_files_panel(t, st, inner_h, true, mut v)
+        }
+    } else if inner_h >= 9 {
+        let gh = inner_h / 2
+        let fh = inner_h - gh
+        v.col_keyed("detail_stack", width: .Fill, height: .Fill) { v =>
+            draw_rate_graph_panel(t, gh, false, mut v)
+            draw_files_panel(t, st, fh, false, mut v)
+        }
+    } else if st.focus_pane is .Files {
+        draw_files_panel(t, st, inner_h, false, mut v)
+    } else {
+        draw_rate_graph_panel(t, inner_h, false, mut v)
+    }
+}
+
+priv fn draw_rate_graph_panel(t: TorrentEntry, fixed_h: u16, side_by_side: bool, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let peak = t.history.peak()
+    let legend = "Rates (3m)  D ${format_rate(t.down_bps)}  U ${format_rate(t.up_bps)}  Peak ${format_rate(peak)}"
+    let w: tui.Sizing = if side_by_side { .FillWeight { weight: 1 } } else { .Fill }
+    let h: tui.Sizing = if side_by_side { .Fill } else { .fixed(fixed_h) }
+    v.col_keyed("graph_pane", width: w, height: h, background: th.sunken, border: .Single, border_color: th.border, padding: .x(1), clip: true) { v =>
+        v.text(legend, width: .Fill, foreground: th.quiet.foreground, attributes: th.quiet.attributes, cut: .Right)
+        v.canvas(RATE_GRAPH_KEY, width: .Fill, height: .Fill, background: th.sunken)
+    }
+}
+
+priv fn draw_files_panel(t: TorrentEntry, st: AppState, avail_h: u16, side_by_side: bool, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let focused = st.focus_pane is .Files
+    let bcol = if focused { th.border_focus } else { th.border }
+    let w: tui.Sizing = if side_by_side { .FillWeight { weight: 1 } } else { .Fill }
+    let h: tui.Sizing = if side_by_side { .Fill } else { .fixed(avail_h) }
+    let visible_rows: u64 = if avail_h > 3 { (avail_h - 3).to_u64() } else { 0u64 }
+
+    v.col_keyed("files_pane", width: w, height: h, background: th.base, border: .Single, border_color: bcol, padding: .x(1), clip: true) { v =>
+        let hdr = if focused { "Files (${t.files.len()}) [focused: 0=skip 1=low 2=norm 3=high]" } else { "Files (${t.files.len()}) [Tab to focus]" }
+        v.text(hdr, width: .Fill, foreground: if focused { th.accent.foreground } else { th.quiet.foreground }, attributes: th.quiet.attributes, bold: focused, cut: .Right)
+        if t.files.is_empty() {
+            let empty_msg = if t.status.fetching { "Waiting for metadata..." } else { "No files reported yet." }
+            v.text(empty_msg, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        } else {
+            let (first, end) = window_range(st.file_selected, t.files.len(), visible_rows)
+            for fi in first..end {
+                let f = t.files[fi]
+                let is_sel = focused && fi == st.file_selected
+                let row_bg = if is_sel { th.selected } else { th.base }
+                let pri_pen = match f.priority {
+                    .Skip => th.faint,
+                    .Low => th.quiet,
+                    .Normal => th.text,
+                    .High => th.accent,
+                }
+                v.indexed(fi) { v =>
+                    v.row_keyed("frow", width: .Fill, height: .fixed(1), gap: 1, background: row_bg, selected: is_sel) { v =>
+                        v.on_click(UiMsg.SelectFile { idx: fi })
+                        v.text("[${f.priority.label()}]", width: .fixed(6), foreground: pri_pen.foreground, attributes: pri_pen.attributes, bold: is_sel)
+                        v.text_untrusted(f.path, width: .Fill, foreground: th.text.foreground, attributes: th.text.attributes, bold: is_sel, cut: .Left)
+                        v.text(format_bytes(f.length), width: .fixed(8), align: .End, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_footer(st: AppState, cols: u16, mut v: tui.View<UiMsg>) {
+    let hints: Vec<tui.kit.KeyHint> = if cols >= 92 {
+        let base: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "a", label: "Add" },
+            tui.kit.KeyHint { key: "p", label: "Pause" },
+            tui.kit.KeyHint { key: "x", label: "Remove" },
+            tui.kit.KeyHint { key: "+/-", label: if st.focus_pane is .Files { "FilePri" } else { "Pri" } },
+            tui.kit.KeyHint { key: "l", label: "Limits" },
+            tui.kit.KeyHint { key: "Tab", label: "Pane" },
+            tui.kit.KeyHint { key: "?", label: "Help" },
+            tui.kit.KeyHint { key: "q", label: "Quit" },
+        ]
+        if st.focus_pane is .Files {
+            base.push(tui.kit.KeyHint { key: "0-3", label: "Skip..High" })
+        }
+        base
+    } else if cols >= 56 {
+        [
+            tui.kit.KeyHint { key: "a", label: "Add" },
+            tui.kit.KeyHint { key: "p", label: "Pause" },
+            tui.kit.KeyHint { key: "x", label: "Del" },
+            tui.kit.KeyHint { key: "l", label: "Lim" },
+            tui.kit.KeyHint { key: "?", label: "Help" },
+            tui.kit.KeyHint { key: "q", label: "Quit" },
+        ]
+    } else {
+        [
+            tui.kit.KeyHint { key: "a", label: "Add" },
+            tui.kit.KeyHint { key: "p", label: "Pause" },
+            tui.kit.KeyHint { key: "?", label: "Help" },
+            tui.kit.KeyHint { key: "q", label: "Quit" },
+        ]
+    }
+    tui.kit.key_hints(mut v, "footer_hints", hints)
+}
+
+priv fn draw_active_modal(st: AppState, cols: u16, rows: u16, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    if st.quitting {
+        let mw = std.num.min(cols, 54u16)
+        tui.kit.modal(mut v, "quit_modal", "Shutting Down", .{ width: .fixed(mw), height: .Hug, backdrop: true, trap_focus: true }) { v =>
+            v.text_untrusted(st.quit_notice, width: .Fill, wrap: true, foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true)
+            v.text("Saving resume state and closing connections...", width: .Fill, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
+        return
+    }
+
+    match st.modal {
+        .None => {}
+        .AddTorrent { input, error } => {
+            let mw = std.num.min(cols, 68u16)
+            tui.kit.modal(mut v, "add_modal", "Add Torrent or Magnet", .{ width: .fixed(mw), height: .Hug, gap: 1, backdrop: true, trap_focus: true }) { v =>
+                v.text("Enter a .torrent file path or magnet:? URI (paste supported):", width: .Fill, wrap: true, foreground: th.text.foreground)
+                let txt = input.text()
+                let empty = input.is_empty()
+                let cur_col = if empty {
+                    0u32
+                } else {
+                    let cpos = std.num.min(input.caret(), txt.len())
+                    ui.tokens.str_width_range_with(txt, 0u64, cpos, v.width_method, 0u64).to_u32()
+                }
+                v.input_box("add_input", if empty { "/path/to/file.torrent or magnet:?xt=urn:btih:..." } else { txt },
+                    width: .Fill,
+                    height: .fixed(3),
+                    foreground: th.text.foreground,
+                    background: th.sunken,
+                    border: .Single,
+                    border_color: th.border_focus,
+                    placeholder_color: th.faint.foreground,
+                    padding: .x(1),
+                    cursor_col: cur_col,
+                    is_placeholder: empty,
+                )
+                if !error.is_empty() {
+                    v.text_untrusted(error, width: .Fill, wrap: true, foreground: th.danger.foreground, attributes: th.danger.attributes)
+                }
+                v.row_keyed("add_actions", width: .Fill, gap: 2, justify: .End) { v =>
+                    v.button("cancel", "Cancel", UiMsg.ModalCancel, padding: .zero())
+                    v.button("ok", "Add", UiMsg.AddSubmit, padding: .zero(), emphasis: .Primary)
+                }
+            }
+        }
+        .ConfirmRemove { torrent_id: _, name } => {
+            let mw = std.num.min(cols, 54u16)
+            tui.kit.confirm_dialog(
+                mut v,
+                "remove_modal",
+                "Remove Torrent",
+                "Remove '${sanitize_display(name)}' from the list? Downloaded files on disk are never deleted.",
+                UiMsg.RemoveConfirm,
+                UiMsg.ModalCancel,
+                .{ ok_label: "Remove", cancel_label: "Cancel", width: .fixed(mw) },
+            )
+        }
+        .Limits { down_input, up_input, active_field, error } => {
+            let mw = std.num.min(cols, 56u16)
+            tui.kit.modal(mut v, "limits_modal", "Global Bandwidth Limits", .{ width: .fixed(mw), height: .Hug, gap: 1, backdrop: true, trap_focus: true }) { v =>
+                v.text("Enter bytes/s or K/M/G suffix (0 = unlimited). Tab switches field:", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+                draw_limit_field("down_input", "Download limit", down_input, active_field == 0, mut v)
+                draw_limit_field("up_input", "Upload limit", up_input, active_field == 1, mut v)
+                if !error.is_empty() {
+                    v.text_untrusted(error, width: .Fill, wrap: true, foreground: th.danger.foreground, attributes: th.danger.attributes)
+                }
+                v.row_keyed("lim_actions", width: .Fill, gap: 2, justify: .End) { v =>
+                    v.button("cancel", "Cancel", UiMsg.ModalCancel, padding: .zero())
+                    v.button("ok", "Apply", UiMsg.LimitsSubmit, padding: .zero(), emphasis: .Primary)
+                }
+            }
+        }
+        .Help => {
+            let mw = std.num.min(cols, 64u16)
+            let mh = std.num.min(rows, 18u16)
+            tui.kit.modal(mut v, "help_modal", "Keyboard Shortcuts", .{ width: .fixed(mw), height: .fixed(mh), backdrop: true, trap_focus: true }) { v =>
+                let rows_help: Vec<(str, str)> = [
+                    ("Up/Down, j/k", "Move selection"),
+                    ("Tab / f", "Switch Torrent list / Files pane"),
+                    ("a", "Add .torrent file or magnet link (paste OK)"),
+                    ("p / Space", "Pause or resume selected torrent"),
+                    ("x / d / Del", "Remove torrent (keeps downloaded files)"),
+                    ("+ / - / ] / [", "Cycle torrent or file priority"),
+                    ("0 / 1 / 2 / 3", "File priority: skip / low / norm / high"),
+                    ("l", "Set global download / upload limits"),
+                    ("? / h", "Toggle this help overlay"),
+                    ("q / Ctrl-C", "Quit cleanly (2nd press shows status)"),
+                ]
+                v.box_keyed("help_body", width: .Fill, height: .Fill, clip: true) { v =>
+                    for pair in rows_help {
+                        v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                            v.text(pair.0, width: .fixed(16), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+                            v.text(pair.1, width: .Fill, foreground: th.text.foreground, cut: .Right)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_limit_field(key: str, label: str, input: tui.TextInputState, active: bool, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let txt = input.text()
+    let empty = input.is_empty()
+    let cur_col = if empty {
+        0u32
+    } else {
+        let cpos = std.num.min(input.caret(), txt.len())
+        ui.tokens.str_width_range_with(txt, 0u64, cpos, v.width_method, 0u64).to_u32()
+    }
+    let bcol = if active { th.border_focus } else { th.border }
+    v.col_keyed("${key}_wrap", width: .Fill) { v =>
+        v.text(label, foreground: if active { th.accent.foreground } else { th.quiet.foreground }, bold: active)
+        v.input_box(key, if empty { "0" } else { txt },
+            width: .Fill,
+            height: .fixed(3),
+            foreground: th.text.foreground,
+            background: th.sunken,
+            border: .Single,
+            border_color: bcol,
+            placeholder_color: th.faint.foreground,
+            padding: .x(1),
+            cursor_col: cur_col,
+            is_placeholder: empty,
+        )
+    }
+}
+
+/// Paints the 3-minute download/upload rate graph onto the `rate_graph` canvas node.
+pub fn paint_rate_graph(st: AppState, th: tui.Theme, d: tui.engine.Decl, l: tui.engine.Laid, mut g: terminal.Grid) {
+    let .Some(t) = st.current_torrent() else { return }
+    let graph_id = tui.Id.root().child("app_root").child("detail_pane").child("detail_split").child("graph_pane").child(RATE_GRAPH_KEY)
+    let area_opt = tui.canvas_area(d, l, graph_id)
+    let area = match area_opt {
+        .Some(a) => a,
+        .None => {
+            let stack_id = tui.Id.root().child("app_root").child("detail_pane").child("detail_stack").child("graph_pane").child(RATE_GRAPH_KEY)
+            match tui.canvas_area(d, l, stack_id) {
+                .Some(a) => a,
+                .None => {
+                    let short_id = tui.Id.root().child("app_root").child("detail_pane").child("graph_pane").child(RATE_GRAPH_KEY)
+                    match tui.canvas_area(d, l, short_id) {
+                        .Some(a) => a,
+                        .None => return,
+                    }
+                }
+            }
+        }
+    }
+    if area.w == 0 || area.h == 0 { return }
+
+    let w = area.w.to_u64()
+    let h = area.h.to_u64()
+    let x0 = area.x.to_u64()
+    let y0 = area.y.to_u64()
+    let peak = std.num.max(1024u64, t.history.peak())
+    let n_samples = t.history.len()
+
+    let down_style = tui.to_term_style(th.ok.foreground, th.sunken, th.ok.attributes)
+    let up_style = tui.to_term_style(th.accent.foreground, th.sunken, th.accent.attributes)
+    let both_style = tui.to_term_style(th.text.foreground, th.sunken, th.text.attributes)
+
+    // Each cell is 2 x 4 sub-dots (braille in Octant, quadrant in Block, ASCII in Ascii).
+    let dot_cols = w * 2
+    let dot_rows = h * 4
+
+    // Build column heights for download and upload aligned to the right edge ("now").
+    for cx in 0..w {
+        let masks_down: Vec<u8> = [0u8 for _ in 0..h]
+        let masks_up: Vec<u8> = [0u8 for _ in 0..h]
+
+        for sub_x in 0u64..2 {
+            let dx = cx * 2 + sub_x
+            let from_right = dot_cols - 1 - dx
+            if from_right >= n_samples { continue }
+            let sample_idx = n_samples - 1 - from_right
+            let (d_bps, u_bps) = t.history.sample(sample_idx)
+            let d_dots = scaled_dots(d_bps, peak, dot_rows)
+            let u_dots = scaled_dots(u_bps, peak, dot_rows)
+
+            fill_dot_column(mut masks_down, h, sub_x, d_dots)
+            fill_dot_column(mut masks_up, h, sub_x, u_dots)
+        }
+
+        for cy in 0..h {
+            let md = masks_down[cy]
+            let mu = masks_up[cy]
+            if md == 0 && mu == 0 { continue }
+            let col = x0 + cx
+            let row = y0 + cy
+            if md != 0 && mu != 0 {
+                // Combine dots so both traces remain visible; download color wins unless upload dominates.
+                let combined = md | mu
+                let st_cell = if th.depth is terminal.ColorDepth.Mono {
+                    both_style
+                } else if mu.popcount() > md.popcount() {
+                    up_style
+                } else {
+                    down_style
+                }
+                terminal.put_braille(mut g, col, row, combined, st_cell)
+            } else if md != 0 {
+                terminal.put_braille(mut g, col, row, md, down_style)
+            } else {
+                terminal.put_braille(mut g, col, row, mu, up_style)
+            }
+        }
+    }
+}
+
+priv fn scaled_dots(val: u64, peak: u64, dot_rows: u64) -> u64 {
+    if val == 0 || peak == 0 || dot_rows == 0 { return 0 }
+    let q = val / peak
+    let r = val % peak
+    let scaled = q.saturating_mul(dot_rows).saturating_add((r.saturating_mul(dot_rows)) / peak)
+    std.num.min(dot_rows, std.num.max(1u64, scaled))
+}
+
+priv fn fill_dot_column(mut masks: Vec<u8>, cell_h: u64, sub_x: u64, dots_from_bottom: u64) {
+    if dots_from_bottom == 0 { return }
+    let total_dots = cell_h * 4
+    let start_dot = total_dots.saturating_sub(dots_from_bottom)
+    for dy in start_dot..total_dots {
+        let cy = dy / 4
+        let sub_y = dy % 4
+        let bit_idx = (sub_y * 2 + sub_x).to_u8()
+        masks[cy] = masks[cy] | (1u8 << bit_idx)
+    }
+}

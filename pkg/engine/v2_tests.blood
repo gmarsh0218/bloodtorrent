@@ -1,0 +1,230 @@
+/// v2 torrents, file priorities and web seeds, over simulated sockets, disks and time.
+namespace bt.engine
+
+const V2_PIECE: u64 = 32768
+
+priv struct Sample { meta: bt.metainfo.TorrentMeta, files: Vec<(str, Vec<u8>)> }
+
+priv fn v2_noise(length: u64, salt: u64) -> Vec<u8> { [((i * 7 + i / 256 * salt + salt) % 256).to_u8() for i in 0..length] }
+
+/// Two files with several pieces, one with less than a piece, and an empty one. `hybrid` adds v1
+/// hashes and padding.
+priv fn v2_sample(hybrid: bool) -> Sample fails { bt.metainfo.MetaError } {
+    // Long enough that the first needs two requests for its hashes.
+    let files: Vec<(str, Vec<u8>)> = [("a", v2_noise(600 * V2_PIECE + 10, 1)), ("b", v2_noise(77, 2)), ("c", []), ("d", v2_noise(3 * V2_PIECE, 3))]
+    let info = std.bytes.Bytes.new()
+    let layers: Vec<Vec<u8>> = []
+    info.push_str("d9:file treed")
+    for (name, data) in files {
+        info.push_str("1:${name}d0:d6:lengthi${data.len()}e")
+        let layer: Vec<u8> = []
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + V2_PIECE, data.len())
+            if bt.hashtree.piece_root(data.view_of()[at..end], V2_PIECE, data.len()) is .Some(root) { layer.push_bytes(root) }
+            at = end
+        }
+        if bt.hashtree.file_root(data) is .Some(root) {
+            info.push_str("11:pieces root32:")
+            info.push_bytes(root)
+        }
+        info.push_str("ee")
+        layers.push(layer)
+    }
+    info.push_str("e")
+    if hybrid {
+        let all: Vec<u8> = []
+        info.push_str("5:filesl")
+        for (name, data) in files {
+            if !data.is_empty() && all.len() % V2_PIECE != 0 {
+                let gap = V2_PIECE - all.len() % V2_PIECE
+                info.push_str("d4:attr1:p6:lengthi${gap}e4:pathl4:.pad3:padee")
+                for _ in 0..gap { all.push(0) }
+            }
+            info.push_str("d6:lengthi${data.len()}e4:pathl1:${name}ee")
+            all.push_bytes(data)
+        }
+        info.push_str("e12:meta versioni2e4:name1:t12:piece lengthi${V2_PIECE}e")
+        let count = (all.len() - 1) / V2_PIECE + 1
+        info.push_str("6:pieces${count * 20}:")
+        for p in 0..count { info.push_bytes(std.crypto.sha1(all.view_of()[p * V2_PIECE..std.num.min((p + 1) * V2_PIECE, all.len())])) }
+        info.push_str("e")
+    } else {
+        info.push_str("12:meta versioni2e4:name1:t12:piece lengthi${V2_PIECE}ee")
+    }
+    let meta = bt.metainfo.parse_info(info, if hybrid { std.crypto.sha1(info)[..] } else { std.crypto.sha256(info)[..] }, [])?
+    for i in meta.missing_layers() { meta.install_layer(i, layers[i])? }
+    Sample { meta, files }
+}
+
+priv fn v2_node(root: str, s: Sample, seeds: bool, magnet: bool) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let options = client_options(false)
+    let layout = new_layout(s.meta, root)
+    let setup = bt.storage.FileCache.new(8)
+    let prepared = try bt.storage.prepare(layout, mut setup)
+    setup.close()
+    prepared?
+    if seeds { for (name, data) in s.files { std.sys.Fs.write("$root/t/$name", data)? } }
+    let have: Vec<bool> = [seeds for _ in 0..s.meta.piece_count()]
+    let engine = if magnet { Engine.open_magnet(link_to(s.meta), options, .None)? } else { Engine.open(s.meta, options, have, .None)? }
+    Client { engine, q: Queues.new(s.meta.piece_count(), options), layout, cache: bt.storage.FileCache.new(8) }
+}
+
+/// One round, going from metadata to piece hashes to data as `run` would.
+priv fn v2_turn(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bt.metainfo.MetaError } {
+    run_disk_jobs(c.layout, mut c.cache, c.q)
+    let whole = c.engine.take_layers()
+    if c.engine.take_metadata() is .Some(raw) {
+        let meta = bt.metainfo.parse_info(raw, if c.engine.v2 { std.crypto.sha256(raw)[..] } else { std.crypto.sha1(raw)[..] }, [])?
+        if meta.pieces.is_empty() && !meta.missing_layers().is_empty() { c.engine.want_layers(move meta) } else { whole = .Some(move meta) }
+    }
+    if move whole is .Some(meta) {
+        let have: Vec<bool> = [false for _ in 0..meta.piece_count()]
+        c.engine.begin(c.q, meta, have)
+    }
+    c.engine.turn(c.q, 20000000)?
+}
+
+priv fn v2_transfer(hybrid: bool, magnet: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, bt.metainfo.MetaError } {
+    let s = v2_sample(hybrid)?
+    let seed = v2_node("/seed", s, true, false)?
+    defer Client.close(move seed)
+    let leech = v2_node("/leech", s, false, magnet)?
+    defer Client.close(move leech)
+    leech.engine.add_peer(seed.addr(), Source.User)
+    for _ in 0..20000 {
+        v2_turn(mut seed)?
+        v2_turn(mut leech)?
+        if leech.is_complete() { break }
+    }
+    if !leech.is_complete() { return false }
+    for (name, data) in s.files { if std.sys.Fs.read("/leech/t/$name")? != data { return false } }
+    true
+}
+
+test "a v2 torrent and a hybrid move between engines, padding and all" {
+    for hybrid in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.seed(21)
+            assert v2_transfer(hybrid, false)?
+        }
+    }
+}
+
+test "a v2 magnet link fetches the piece hashes too, and a hybrid's v1 link does without" {
+    for hybrid in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.seed(22)
+            assert v2_transfer(hybrid, true)?
+        }
+    }
+}
+
+test "what is remembered of a v2 magnet link includes its piece hashes" {
+    let s = v2_sample(false)?
+    let kept = to_remember(s.meta)
+    let .Some(meta) = recall(link_to(s.meta), kept) else { assert false; return }
+    assert meta == s.meta
+    // Another torrent's record, or one without its hashes, is no use.
+    assert recall(link_to(v2_sample(true)?.meta), kept).is_none()
+    assert recall(link_to(s.meta), s.meta.raw_info).is_none()
+    let h = v2_sample(true)?
+    assert to_remember(h.meta) == h.meta.raw_info
+    assert recall(link_to(h.meta), h.meta.raw_info).is_some()
+}
+
+test "only wanted files are fetched, and changing one's mind fetches the rest" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(23)
+        let s = v2_sample(false)?
+        let seed = v2_node("/seed", s, true, false)?
+        defer Client.close(move seed)
+        let leech = v2_node("/leech", s, false, true)?
+        defer Client.close(move leech)
+        // Given before the files are even known.
+        leech.engine.obey(leech.q, Orders { priorities: [0, 2, 2, 3] })
+        leech.engine.add_peer(seed.addr(), Source.User)
+        for _ in 0..6000 {
+            v2_turn(mut seed)?
+            v2_turn(mut leech)?
+            if !leech.engine.status().fetching && leech.engine.status().wanted_left == 0 { break }
+        }
+        let now = leech.engine.status()
+        assert now.wanted_left == 0 && now.have == 4 && now.bytes_left == 600 * V2_PIECE + 10
+        leech.engine.obey(leech.q, Orders {})
+        assert leech.engine.status().wanted_left == 600 * V2_PIECE + 10
+        for _ in 0..20000 {
+            v2_turn(mut seed)?
+            v2_turn(mut leech)?
+            if leech.is_complete() { break }
+        }
+        assert leech.is_complete()
+    }
+}
+
+/// Answers every fetch from memory; `damage` flips a bit in each.
+priv fn serve_web(c: Client, s: Sample, damage: bool, failing: bool) -> u64 {
+    let served: u64 = 0
+    while c.q.fetches.try_recv() is .Ok(job) {
+        let bytes = std.bytes.Bytes.zeroed(job.length).into_vec()
+        for part in job.parts {
+            assert part.url == "http://web.test/t/${s.files[part.file_idx].0}"
+            bytes.copy_from_slice(part.buf_offset, s.files[part.file_idx].1, part.file_offset, part.len)
+        }
+        if damage { bytes[0] ^= 1 }
+        let result = if failing { FetchResult.Failed { kind: bt.webseed.FailureKind.Transient, retry_after_s: 0, detail: "busy" } } else { FetchResult.Data { bytes } }
+        let _ = c.q.done.send(Done.Fetched { seed: job.seed, peer: job.peer, result })
+        served += 1
+    }
+    served
+}
+
+test "a web seed alone completes a download, survives a failure and a pause, and is then left alone" {
+    for hybrid in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.seed(24)
+            let s = v2_sample(hybrid)?
+            s.meta.web_seeds = ["http://web.test/", "ftp://no.test/"]
+            let c = v2_node("/dl", s, false, false)?
+            defer Client.close(move c)
+            let paused_at: u64 = 0
+            for turn in 0..20000 {
+                v2_turn(mut c)?
+                let _ = serve_web(c, s, false, turn < 60)
+                if turn == 40 { assert c.engine.note() == "web seed: busy" }
+                if paused_at == 0 && c.engine.status().have > 9 {
+                    paused_at = turn
+                    c.engine.obey(c.q, Orders { paused: true })
+                }
+                if paused_at > 0 && turn == paused_at + 100 {
+                    assert !c.is_complete()
+                    c.engine.obey(c.q, Orders {})
+                }
+                if c.is_complete() { break }
+            }
+            assert c.is_complete() && c.engine.note() == ""
+            for (name, data) in s.files { assert std.sys.Fs.read("/dl/t/$name")? == data }
+            for _ in 0..200 {
+                v2_turn(mut c)?
+                assert serve_web(c, s, false, false) == 0
+            }
+        }
+    }
+}
+
+test "a web seed with the wrong files is dropped for good" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(25)
+        let s = v2_sample(false)?
+        s.meta.web_seeds = ["http://web.test/"]
+        let c = v2_node("/dl", s, false, false)?
+        defer Client.close(move c)
+        let last: u64 = 0
+        for turn in 0..20000 {
+            v2_turn(mut c)?
+            if serve_web(c, s, true, false) > 0 { last = turn }
+        }
+        assert last > 0 && last < 5000
+        assert c.engine.status().have < c.engine.status().pieces
+    }
+}

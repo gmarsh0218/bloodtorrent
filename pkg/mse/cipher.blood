@@ -1,0 +1,53 @@
+namespace bt.mse
+
+/// A negotiated direction. Plaintext leaves bytes untouched.
+pub struct Cipher {
+    priv s: [u8; 256] = [0u8; 256]
+    priv i: u8 = 0
+    priv j: u8 = 0
+    priv active: bool = false
+}
+
+/// Leaves bytes as they are.
+pub fn Cipher.none() -> Cipher { Cipher {} }
+
+@overflow(wrap)
+priv fn rc4(key: [u8], drop: u64) -> Cipher {
+    let c = Cipher { active: true }
+    for i in 0..256 { c.s[i] = i.to_u8() }
+    let j = 0u8
+    for i in 0..256 {
+        j += c.s[i] + key[i % key.len()]
+        let tmp = c.s[i]
+        c.s[i] = c.s[j.to_u64()]
+        c.s[j.to_u64()] = tmp
+    }
+    let skipped: Vec<u8> = [0u8 for _ in 0..drop]
+    xor_bytes(mut c, mut skipped.items.slice_mut(0, drop))
+    c
+}
+
+@overflow(wrap)
+priv fn xor_bytes(mut c: Cipher, mut data: [u8]) {
+    if !c.active { return }
+    // Held in locals so they stay in registers: this loop is the cost of encryption.
+    let i = c.i
+    let j = c.j
+    for byte in mut data {
+        i += 1
+        let a = c.s[i.to_u64()]
+        j += a
+        let b = c.s[j.to_u64()]
+        c.s[i.to_u64()] = b
+        c.s[j.to_u64()] = a
+        byte ^= c.s[(a + b).to_u64()]
+    }
+    c.i = i
+    c.j = j
+}
+
+/// Apply the next keystream bytes to [start, end). Invalid ranges consume nothing.
+pub fn Cipher.apply(mut c: Cipher, mut data: std.bytes.Bytes, start: u64, end: u64) fails { Error } {
+    if start > end || end > data.len() { fail .BadRange }
+    xor_bytes(mut c, mut data.slice_mut(start, end))
+}

@@ -1,0 +1,256 @@
+/// Tests for `bt.webfetch`: HTTP/HTTPS range fetching, redirects, private-IP policy,
+/// Content-Range validation, whole-file 200 vs 206, Retry-After, FailureKind mapping, and IPv6.
+namespace bt.webfetch
+
+priv fn make_req(url: str, off: u64, len: u64, file_len: u64) -> bt.webseed.Request {
+    bt.webseed.Request {
+        url: url.clone(),
+        file_idx: 0u64,
+        file_offset: off,
+        len,
+        file_length: file_len,
+        buf_offset: 0u64,
+    }
+}
+
+priv fn expected_slice(off: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in off..(off + len) {
+        out.push(((i * 17u64 + 3u64) & 0xffu64).to_u8())
+    }
+    out
+}
+
+priv fn make_http_reply(status_line: str, extra_headers: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    out.push_str(extra_headers)
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn read_http_head(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(conn, mut rx, 4096u64) ?? 0u64
+        if got == 0u64 { break }
+        let view = rx.view_of()
+        if std.bytes.find(view, 0u64, view.len(), b"\r\n\r\n") < view.len() { break }
+        if view.len() > 16384u64 { break }
+    }
+    rx.into_str_lossy()
+}
+
+priv fn serve_loopback(listener: std.os.Fd, replies: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    for reply in replies {
+        let .Ok(conn) = (try std.sys.Net.accept(listener)) else { break }
+        defer std.sys.Net.close_quiet(move conn)
+        seen.push(read_http_head(conn))
+        let _ = try std.sys.Net.send(conn, reply.view_of())
+    }
+    seen
+}
+
+test "Error maps cleanly to FailureKind and Retry-After" {
+    assert Error.InvalidRequest { detail: "bad" }.failure_kind() == bt.webseed.FailureKind.Permanent
+    assert Error.Transport { detail: "timed out" }.failure_kind() == bt.webseed.FailureKind.Transient
+    assert Error.HttpStatus { status: 404u16, retry_after_s: .None, detail: "" }.failure_kind() == bt.webseed.FailureKind.Permanent
+    assert Error.HttpStatus { status: 416u16, retry_after_s: .None, detail: "" }.failure_kind() == bt.webseed.FailureKind.Permanent
+    assert Error.HttpStatus { status: 429u16, retry_after_s: .Some(30u64), detail: "" }.failure_kind() == bt.webseed.FailureKind.Transient
+    assert Error.HttpStatus { status: 503u16, retry_after_s: .Some(17u64), detail: "" }.retry_after_s() == .Some(17u64)
+    assert Error.InvalidResponse { err: .UnexpectedFullBody }.failure_kind() == bt.webseed.FailureKind.Permanent
+    assert Error.InvalidResponse { err: .RangeMismatch }.failure_kind() == bt.webseed.FailureKind.Permanent
+    assert Error.InvalidResponse { err: .UnexpectedStatus { status: 503u16 } }.failure_kind() == bt.webseed.FailureKind.Transient
+}
+
+test "rejects invalid Request bounds, bad URLs, and private IPv4/IPv6 addresses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        assert match (try fetch(make_req("http://example.com/a", 0u64, 0u64, 100u64))) {
+            .Err(Error.InvalidRequest { .. }) => true,
+            _ => false,
+        }
+        assert match (try fetch(make_req("http://example.com/a", 90u64, 20u64, 100u64))) {
+            .Err(Error.InvalidRequest { .. }) => true,
+            _ => false,
+        }
+        assert match (try fetch(make_req("ftp://example.com/a", 0u64, 10u64, 100u64))) {
+            .Err(Error.InvalidRequest { .. }) => true,
+            _ => false,
+        }
+        for priv_host in ["127.0.0.1", "[::1]", "[fe80::1]", "[fc00::1]", "[::ffff:127.0.0.1]", "[64:ff9b::127.0.0.1]", "[2002:7f00:1::1]"] {
+            let r = try fetch(make_req("http://$priv_host:9/a", 0u64, 10u64, 100u64))
+            assert match r {
+                .Err(err) => err.failure_kind() == bt.webseed.FailureKind.Permanent,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "plain http fetches 206, whole-file 200, redirects with Range, and runs on PoolTasks over IPv4 and IPv6" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let l4 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l4)
+        let p4 = std.sys.Net.local_port(l4)?
+
+        let slice1 = expected_slice(100u64, 25u64)
+        let whole = expected_slice(0u64, 16u64)
+        let replies4: Vec<Vec<u8>> = [
+            make_http_reply("302 Found", "Location: /hop\r\n", b"moved"),
+            make_http_reply("206 Partial Content", "Content-Range: bytes 100-124/4096\r\n", slice1.view_of()),
+            make_http_reply("200 OK", "", whole.view_of()),
+            make_http_reply("429 Too Many Requests", "Retry-After: 45\r\n", b"slow down please, rate limited"),
+        ]
+        let opts = Options { allow_private_ips: true, total_timeout_ms: 5000u64 }
+
+        let (seen4, b1, b2, e429) = scope {
+            let srv = fork { serve_loopback(l4, replies4) }
+            let w1 = fork {
+                try {
+                    Result<Vec<u8>, Error>.Ok(fetch(make_req("http://127.0.0.1:$p4/start", 100u64, 25u64, 4096u64), opts)?)
+                } catch { e => Result<Vec<u8>, Error>.Err(e) }
+            }
+            let r1 = std.tasks.Task.join_ok(move w1)
+            let r2 = try fetch(make_req("http://127.0.0.1:$p4/whole", 0u64, 16u64, 16u64), opts)
+            let r3 = try fetch(make_req("http://127.0.0.1:$p4/limit", 0u64, 8u64, 100u64), opts)
+            let s = std.tasks.Task.join_ok(move srv)
+            (s, r1, r2, r3)
+        }
+        assert seen4.len() == 4u64
+        assert seen4[0].contains("Range: bytes=100-124\r\n")
+        assert seen4[1].contains("Range: bytes=100-124\r\n")
+        assert b1? == slice1
+        assert b2? == whole
+        assert match e429 {
+            .Err(err) => err.retry_after_s() == .Some(45u64) && err.failure_kind() == bt.webseed.FailureKind.Transient,
+            _ => false,
+        }
+
+        // IPv6 loopback plain HTTP with redirect and 206 Content-Range validation.
+        let l6 = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l6)
+        let p6 = std.sys.Net.local_port(l6)?
+        let slice6 = expected_slice(50u64, 12u64)
+        let replies6: Vec<Vec<u8>> = [
+            make_http_reply("307 Temporary Redirect", "Location: /v6data\r\n", b"ignored redirect body"),
+            make_http_reply("206 Partial Content", "Content-Range: bytes 50-61/200\r\n", slice6.view_of()),
+        ]
+        let (seen6, b6) = scope {
+            let srv6 = fork { serve_loopback(l6, replies6) }
+            let got6 = try fetch(make_req("http://[::1]:$p6/init", 50u64, 12u64, 200u64), opts)
+            (std.tasks.Task.join_ok(move srv6), got6)
+        }
+        assert seen6.len() == 2u64
+        assert seen6[1].starts_with("GET /v6data ")
+        assert seen6[1].contains("Range: bytes=50-61\r\n")
+        assert b6? == slice6
+    }
+}
+
+test "https WebSeed fetch handles TLS 1.2/1.3, 206, 200 rules, body cap, redirects, Retry-After, and deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bt.tls_ffi.Native } {
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "pkg/webfetch/test_server.py")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer { let _ = try std.sys.IoChild.close(move child) }
+        let out = std.bytes.Bytes.new()
+        while !out.to_str()?.ends_with("\n") {
+            assert child.read_stdout_within(mut out, 5000000000)? > 0
+        }
+        let parts = out.to_str()?.trim().split(" ")
+        assert parts.len() == 4
+        let ca = parts[0].clone()
+        let p12 = parts[1]
+        let p13 = parts[2]
+        let _p_plain = parts[3]
+
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("seed.test", ["127.0.0.1"])
+            // Refused without allow_private_ips.
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/file.bin", 0u64, 16u64, 4096u64), Options {}, ca)) {
+                .Err(err) => err.failure_kind() == bt.webseed.FailureKind.Permanent,
+                _ => false,
+            }
+
+            let opts = Options { allow_private_ips: true, total_timeout_ms: 5000u64 }
+
+            // TLS 1.2 partial fetch > 1 MiB capability works; test a 3000-byte slice.
+            let got12 = fetch_with_ca(make_req("https://seed.test:$p12/file.bin", 500u64, 3000u64, 4096u64), opts, ca)?
+            assert got12 == expected_slice(500u64, 3000u64)
+
+            // TLS 1.3 partial fetch.
+            let got13 = fetch_with_ca(make_req("https://seed.test:$p13/file.bin", 10u64, 20u64, 4096u64), opts, ca)?
+            assert got13 == expected_slice(10u64, 20u64)
+
+            // Whole-file 200 accepted only when request covers 0..file_length.
+            let got_whole = fetch_with_ca(make_req("https://seed.test:$p12/whole200", 0u64, 4096u64, 4096u64), opts, ca)?
+            assert got_whole == expected_slice(0u64, 4096u64)
+
+            // Partial request getting 200 full body (larger than req.len) is rejected.
+            assert (try fetch_with_ca(make_req("https://seed.test:$p12/ignore_range_big", 0u64, 10u64, 4096u64), opts, ca)).is_err()
+
+            // Partial request getting 200 when whole file is 10 bytes (Wait: if file_length is 4096 and req.len is 4096, ok; if req.len < file_length and server sends 200 of 10 bytes -> UnexpectedFullBody).
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/bad_cr", 0u64, 10u64, 4096u64), opts, ca)) {
+                .Err(Error.InvalidResponse { err: .RangeMismatch }) => true,
+                _ => false,
+            }
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/missing_cr", 0u64, 10u64, 4096u64), opts, ca)) {
+                .Err(Error.InvalidResponse { err: .MissingContentRange }) => true,
+                _ => false,
+            }
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/oversize_206", 0u64, 10u64, 4096u64), opts, ca)) {
+                .Err(Error.InvalidResponse { err: .LengthMismatch }) => true,
+                _ => false,
+            }
+
+            // Redirect preserves Range even when 302 has a body larger than req.len.
+            let got_redir = fetch_with_ca(make_req("https://seed.test:$p12/redir", 7u64, 5u64, 4096u64), opts, ca)?
+            assert got_redir == expected_slice(7u64, 5u64)
+
+            // Downgrade refused and redirect limit enforced.
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/downgrade", 0u64, 5u64, 4096u64), opts, ca)) {
+                .Err(Error.InvalidRequest { .. }) => true,
+                _ => false,
+            }
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/loop0", 0u64, 5u64, 4096u64), opts, ca)) {
+                .Err(Error.InvalidRequest { .. }) => true,
+                _ => false,
+            }
+
+            // 503 with Retry-After (and body > req.len) maps to Transient + retry_after_s, 404 to Permanent.
+            let e503 = try fetch_with_ca(make_req("https://seed.test:$p12/busy", 0u64, 5u64, 4096u64), opts, ca)
+            assert match e503 {
+                .Err(err) => err.failure_kind() == bt.webseed.FailureKind.Transient && err.retry_after_s() == .Some(17u64),
+                _ => false,
+            }
+            let e404 = try fetch_with_ca(make_req("https://seed.test:$p12/missing", 0u64, 5u64, 4096u64), opts, ca)
+            assert match e404 {
+                .Err(err) => err.failure_kind() == bt.webseed.FailureKind.Permanent,
+                _ => false,
+            }
+
+            // Total deadline expires on slow drip.
+            let short_opts = Options { allow_private_ips: true, total_timeout_ms: 200u64 }
+            assert match (try fetch_with_ca(make_req("https://seed.test:$p12/drip", 0u64, 10u64, 4096u64), short_opts, ca)) {
+                .Err(err) => err.failure_kind() == bt.webseed.FailureKind.Transient,
+                _ => false,
+            }
+
+            // Redirect to private IPv4/IPv6 destinations is re-checked per hop and refused.
+            let pub_u = http.parse_url("https://cdn.example/file.bin")?
+            std.sys.DnsTable.set("loop.test", ["64:ff9b::127.0.0.1"])
+            for priv_loc in ["https://127.0.0.1/x", "https://[::1]/x", "https://loop.test/x"] {
+                assert match (try plan_redirect_hop(pub_u, 302u16, .Some(priv_loc.clone()), 0u32, Options {})) {
+                    .Err(Error.InvalidRequest { .. }) => true,
+                    _ => false,
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,165 @@
+namespace bt.wire
+
+test "reserved bits are independent of one another and unrelated capabilities" {
+    for i in 0..8 {
+        let f = Features { extensions: (i & 1) != 0, dht: (i & 2) != 0, fast: (i & 4) != 0 }
+        let bits = reserved(f)
+        if i == 7 { assert bits == [0u8, 0, 0, 0, 0, 16, 0, 5] }
+        bits[5] = bits[5] | 239
+        bits[7] = bits[7] | 250
+        assert has_extensions(bits) == f.extensions
+        assert has_dht(bits) == f.dht
+        assert has_fast_extension(bits) == f.fast
+    }
+}
+
+test "BEP 10 canonical handshake with and without PEX and metadata size" {
+    let out = std.bytes.Bytes.new()
+    let h = ExtHandshake { ut_metadata: 3, ut_pex: 7, port: 6881, reqq: 250, metadata_size: 34256 }
+    push_ext_handshake(mut out, h, "bt")
+    assert out.to_str()? == "d1:md11:ut_metadatai3e6:ut_pexi7ee13:metadata_sizei34256e1:pi6881e4:reqqi250e1:v2:bte"
+    for n in 0..out.len() { assert (try decode_ext_handshake(out.view_of()[..n])).is_err() }
+    assert decode_ext_handshake(out)? == h
+    out.clear()
+    h.ut_pex = 0
+    h.metadata_size = 0
+    push_ext_handshake(mut out, h, "bt")
+    assert out.to_str()? == "d1:md11:ut_metadatai3ee1:pi6881e4:reqqi250e1:v2:bte"
+    assert decode_ext_handshake(out)? == h
+}
+
+test "BEP 10 tolerates unknown and unsorted keys and discards bad fields independently" {
+    assert decode_ext_handshake("d1:vi1e1:p1:x1:md6:ut_pexi0e11:ut_metadatai255ee4:reqqi42ee")? == ExtHandshake { ut_metadata: 255, reqq: 42 }
+    assert decode_ext_handshake("d1:md11:ut_metadatai256e6:ut_pexi-1ee1:pi65536e4:reqqi4294967296e13:metadata_sizei16777217ee")? == ExtHandshake {}
+    assert decode_ext_handshake("d1:mi1e4:reqqle13:metadata_size1:xe")? == ExtHandshake {}
+    assert (try decode_ext_handshake("lee")).is_err()
+    assert (try decode_ext_handshake("deX")).is_err()
+}
+
+priv fn check_metadata(src: [u8], expected: Metadata) fails { Error } {
+    for n in 0..src.len() { assert (try decode_metadata(src[..n])).is_err() }
+    assert decode_metadata(src)? == expected
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(src)
+    extra.push_byte(0)
+    assert (try decode_metadata(extra)).is_err()
+}
+
+test "BEP 9 requests and rejects use types zero and two" {
+    let out = std.bytes.Bytes.new()
+    push_metadata_request(mut out, 0)
+    assert out.to_str()? == "d8:msg_typei0e5:piecei0ee"
+    check_metadata(out, Metadata.Request { piece: 0 })?
+    out.clear()
+    push_metadata_reject(mut out, 0)
+    assert out.to_str()? == "d8:msg_typei2e5:piecei0ee"
+    check_metadata(out, Metadata.Reject { piece: 0 })?
+}
+
+test "BEP 9 published data header, full block and short final block" {
+    let out = std.bytes.Bytes.new()
+    let header: [u8] = "d8:msg_typei1e5:piecei0e10:total_sizei34256ee"
+    let body = [120u8; 16384]
+    push_metadata_data(mut out, 0, 34256, body)?
+    assert out.view_of()[..header.len()] == header
+    assert out.view_of()[header.len()..] == body
+    check_metadata(out, Metadata.Data { piece: 0, total_size: 34256, data: Span { start: header.len(), end: out.len() } })?
+    out.clear()
+    push_metadata_data(mut out, 1, 16387, [0u8, 255, 101])?
+    check_metadata(out, Metadata.Data { piece: 1, total_size: 16387, data: Span { start: out.len() - 3, end: out.len() } })?
+}
+
+test "metadata ignores nested fields and rejects invalid sizes, types and indices" {
+    let raw: [u8] = "d1:xld1:e3:eeeee5:piecei0e10:total_sizei2e8:msg_typei1eeed"
+    check_metadata(raw, Metadata.Data { piece: 0, total_size: 2, data: Span { start: raw.len() - 2, end: raw.len() } })?
+    for bad in ["de", "d8:msg_typei1e5:piecei0ee", "d8:msg_typei3e5:piecei0ee", "d8:msg_typei0e5:piecei-1ee",
+        "d8:msg_typei1e5:piecei1e10:total_sizei16384eex", "d8:msg_typei1e5:piecei0e10:total_sizei0ee",
+        "d8:msg_typei1e5:piecei4294967296e10:total_sizei1eex"] {
+        assert (try decode_metadata(bad)).is_err()
+    }
+    let out = std.bytes.Bytes.new()
+    assert (try push_metadata_data(mut out, 0, 16385, "x")).is_err()
+    assert (try push_metadata_data(mut out, 1024, 16777217, "x")).is_err()
+    assert out.is_empty()
+}
+
+test "BEP 11 exact compact IPv4 strings and flag alignment" {
+    let peer = PexPeer { ip: [1u8, 2, 3, 4], port: 6881, flags: 5 }
+    let gone = PexPeer { ip: [5u8, 6, 7, 8], port: 258 }
+    let out = std.bytes.Bytes.new()
+    push_pex(mut out, [peer], [gone])
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("d5:added6:")
+    expected.push_bytes([1u8, 2, 3, 4, 26, 225])
+    expected.push_str("7:added.f1:\x057:dropped6:\x05\x06\x07\x08\x01\x02e")
+    assert out.view_of() == expected.view_of()
+    for n in 0..out.len() { assert (try decode_pex(out.view_of()[..n])).is_err() }
+    let p = decode_pex(out)?
+    assert p.added.len() == 1 && p.added[0] == peer
+    assert p.dropped.len() == 1 && p.dropped[0] == gone
+    let filtered = decode_pex("d5:added12:abcd\x00\x00abcdAB7:added.f2:XY7:dropped1:xe")?
+    assert filtered.added.len() == 1 && filtered.added[0].flags == 'Y'
+    assert filtered.dropped.is_empty()
+    let malformed = decode_pex("d5:added6:abcdAB7:added.f2:XYe")?
+    assert malformed.added.len() == 1 && malformed.added[0].flags == 0
+}
+
+test "PEX caps each list on send and receive" {
+    let peers: Vec<PexPeer> = []
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..51 {
+        peers.push(PexPeer { ip: [1u8; 4], port: 1 })
+        raw.push_str("abcdef")
+    }
+    let out = std.bytes.Bytes.new()
+    push_pex(mut out, peers, peers)
+    let d = bt.bencode.decode(out, limits())?
+    assert field_bytes(d, out, "added").len() == 300
+    assert field_bytes(d, out, "added.f").len() == 50
+    assert field_bytes(d, out, "dropped").len() == 300
+    out.clear()
+    out.push_str("d5:added306:")
+    out.push_bytes(raw)
+    out.push_str("7:dropped306:")
+    out.push_bytes(raw)
+    out.push_byte('e')
+    let p = decode_pex(out)?
+    assert p.added.len() == 50 && p.dropped.len() == 50
+}
+
+test "arbitrary and mutated extension payloads never trap" {
+    verify.property(seed: 19, trials: 1500) { mut t =>
+        let b = std.bytes.Bytes.new()
+        match t.pick(4) {
+            0 => b.push_str("d8:msg_typei1e5:piecei0e10:total_sizei2eeab"),
+            1 => b.push_str("d1:md11:ut_metadatai1eee"),
+            2 => b.push_str("d5:added6:abcdef7:added.f1:xe"),
+            _ => {}
+        }
+        let src = std.bytes.Bytes.into_vec(move b)
+        if !src.is_empty() { src[t.pick(src.len())] = t.draw<u8>() }
+        else { for _ in 0..t.pick(128) { src.push(t.draw<u8>()) } }
+        let _ = try decode_ext_handshake(src)
+        let _ = try decode_metadata(src)
+        let _ = try decode_pex(src)
+        true
+    }
+}
+
+test "extension dictionaries bound input length, node count and nesting" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("d1:x65528:")
+    for _ in 0..65528 { src.push_byte('a') }
+    src.push_byte('e')
+    assert (try decode_ext_handshake(src)).is_err()
+    src.clear()
+    src.push_str("d1:xl")
+    for _ in 0..510 { src.push_str("0:") }
+    src.push_str("ee")
+    assert (try decode_pex(src)).is_err()
+    src.clear()
+    src.push_str("d8:msg_typei0e5:piecei0e1:x")
+    for _ in 0..16 { src.push_byte('l') }
+    for _ in 0..17 { src.push_byte('e') }
+    assert (try decode_metadata(src)).is_err()
+}

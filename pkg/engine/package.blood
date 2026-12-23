@@ -3,14 +3,25 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     deps: [
+        Dep { name: "bt.bencode", source: .Path { path: "../bencode" } }
         Dep { name: "bt.core", source: .Path { path: "../core" } }
+        Dep { name: "bt.dht", source: .Path { path: "../dht" } }
+        Dep { name: "bt.hashtree", source: .Path { path: "../hashtree" } }
+        Dep { name: "bt.lan_net", source: .Path { path: "../lan_net" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bt.metainfo", source: .Path { path: "../metainfo" } }
+        Dep { name: "bt.mse", source: .Path { path: "../mse" } }
+        Dep { name: "bt.resume", source: .Path { path: "../resume" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bt.tracker", source: .Path { path: "../tracker" } }
+        Dep { name: "bt.utp", source: .Path { path: "../utp" } }
         Dep { name: "bt.wire", source: .Path { path: "../wire" } }
         Dep { name: "bt.storage", source: .Path { path: "../storage" }, caps: [.Clock, .Fs, .Scheduler, .Stdio] }
-        Dep { name: "bt.tracker_http", source: .Path { path: "../tracker_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bt.tls_ffi", source: .Path { path: "../tls_ffi" }, allow_ffi: true, caps: [.Clock, .Fs, .Net] }
+        Dep { name: "bt.webseed", source: .Path { path: "../webseed" } }
+        Dep { name: "bt.webfetch", source: .Path { path: "../webfetch" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bt.tracker_http", source: .Path { path: "../tracker_http" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
     ]
+    ffi: Ffi { symbols: ["bt_tls_open", "bt_tls_read", "bt_tls_close"] }
 }

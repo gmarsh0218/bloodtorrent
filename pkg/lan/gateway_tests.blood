@@ -1,0 +1,36 @@
+/// Tests for Linux `/proc/net/route` default gateway parsing (`bt.lan`).
+namespace bt.lan
+
+test "parses default gateway from realistic /proc/net/route and picks lowest metric" {
+    let route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT                                                       \n"
+        .concat("wlan0\t00000000\t0100000A\t0003\t0\t0\t600\t00000000\t0\t0\t0                                                                               \n")
+        .concat("eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0                                                                               \n")
+        .concat("eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0                                                                               \n")
+        .concat("docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0                                                                               \n")
+
+    assert parse_linux_default_gateway(route)
+        == Option.Some(std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 1u8]))
+}
+
+test "skips routes without RTF_GATEWAY or RTF_UP or non-zero destination/mask" {
+    let no_gw_flag = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+        .concat("eth0\t00000000\t0101A8C0\t0001\t0\t0\t100\t00000000\t0\t0\t0\n")
+        .concat("eth1\t00000000\t00000000\t0003\t0\t0\t50\t00000000\t0\t0\t0\n")
+        .concat("eth2\t0000000A\t0100000A\t0003\t0\t0\t10\t00000000\t0\t0\t0\n")
+    assert parse_linux_default_gateway(no_gw_flag).is_none()
+    assert parse_linux_default_gateway("").is_none()
+    assert parse_linux_default_gateway("Iface\tDestination\tGateway\n").is_none()
+}
+
+test "fuzz arbitrary strings against parse_linux_default_gateway never traps" {
+    verify.property(seed: 105, trials: 1000) { mut t =>
+        let b = std.bytes.Bytes.new()
+        for _ in 0..t.pick(250) {
+            let c = t.draw<u8>() & 0x7fu8
+            b.push_byte(if c == 0u8 { '\n' } else { c })
+        }
+        let s = (try b.to_str()).ok() ?? ""
+        let _ = parse_linux_default_gateway(s)
+        true
+    }
+}

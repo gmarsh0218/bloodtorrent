@@ -1,0 +1,91 @@
+/// BEP 29 v1. All sequence comparisons use distances within a bounded window.
+namespace bt.utp
+
+pub const bt.utp.DATA: u8 = 0
+pub const bt.utp.FIN: u8 = 1
+pub const bt.utp.STATE: u8 = 2
+pub const bt.utp.RESET: u8 = 3
+pub const bt.utp.SYN: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub kind: u8,
+    pub connection_id: u16,
+    pub timestamp: u32,
+    pub difference: u32,
+    pub window: u32,
+    pub seq: u16,
+    pub ack: u16,
+    pub payload_offset: u64 = 20,
+    pub sack: u64 = 0,
+}
+
+/// Only the first 64 SACK bits can address packets in our send window.
+pub fn parse_header(packet: [u8]) -> Option<Header> {
+    if packet.len() < 20 || packet[0] & 15 != 1 || packet[0] > 65 { return .None }
+    let r = std.bytes.Reader.new(packet[2..])
+    let h = Header {
+        kind: packet[0] >> 4,
+        connection_id: r.u16_be() ?? 0,
+        timestamp: r.u32_be() ?? 0,
+        difference: r.u32_be() ?? 0,
+        window: r.u32_be() ?? 0,
+        seq: r.u16_be() ?? 0,
+        ack: r.u16_be() ?? 0,
+    }
+    let ext = packet[1]
+    while ext != 0 {
+        let at = h.payload_offset
+        if packet.len() - at < 2 { return .None }
+        let n = packet[at + 1].to_u64()
+        if n > packet.len() - at - 2 { return .None }
+        if ext == 1 {
+            if n == 0 || n % 4 != 0 { return .None }
+            for i in 0..std.num.min(n, 8) {
+                h.sack |= packet[at + 2 + i].to_u64() << (8 * i)
+            }
+        }
+        ext = packet[at]
+        h.payload_offset = at + 2 + n
+    }
+    .Some(h)
+}
+
+priv fn encode(mut out: std.bytes.Bytes, h: Header) {
+    out.clear()
+    out.push_byte((h.kind << 4) | 1)
+    out.push_byte(if h.sack == 0 { 0 } else { 1 })
+    out.push_u16_be(h.connection_id)
+    out.push_u32_be(h.timestamp)
+    out.push_u32_be(h.difference)
+    out.push_u32_be(h.window)
+    out.push_u16_be(h.seq)
+    out.push_u16_be(h.ack)
+    if h.sack != 0 {
+        out.push_byte(0)
+        out.push_byte(8)
+        out.push_u64_le(h.sack)
+    }
+}
+
+priv fn micros(ns: u64) -> u32 { ((ns / 1000) % 4294967296).to_u32() }
+
+@overflow(wrap)
+priv fn elapsed_us(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn plus(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn distance(a: u16, b: u16) -> u64 { (a - b).to_u64() }
+
+/// Echo the unknown id. Never answer a RESET with another RESET.
+pub fn write_reset(h: Header, seq_seed: u16, now_ns: u64, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if h.kind == RESET { return false }
+    encode(mut out, Header {
+        kind: RESET, connection_id: h.connection_id, timestamp: micros(now_ns),
+        difference: elapsed_us(micros(now_ns), h.timestamp), window: 0, seq: seq_seed, ack: h.seq,
+    })
+    true
+}

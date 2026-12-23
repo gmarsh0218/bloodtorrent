@@ -24,14 +24,14 @@ test "wrong body lengths and oversized frames fail before the body arrives" {
     }
     assert (try decode([0u8, 0, 1, 0], 255)) == Result.Err(Error.FrameTooLarge { len: 256 })
     assert (try decode([255u8, 255, 255, 255], MAX_BLOCK_LEN)).is_err()
-    assert decode([0u8, 0, 0, 2, 20, 0], 100)? == Decoded.Frame { msg: Msg.Unknown { id: 20 }, consumed: 6 }
+    assert decode([0u8, 0, 0, 2, 21, 0], 100)? == Decoded.Frame { msg: Msg.Unknown { id: 21 }, consumed: 6 }
 }
 
 priv fn push_random(mut t: std.Tape, mut out: std.bytes.Bytes) {
     let req = BlockReq { piece: t.draw<u32>(), begin: t.draw<u32>(), len: t.draw<u32>() }
     let data: Vec<u8> = []
     for _ in 0..1 + t.pick(20) { data.push(t.draw<u8>()) }
-    match t.pick(10) {
+    match t.pick(17) {
         0 => push_keep_alive(mut out),
         1 => push_choke(mut out),
         2 => push_unchoke(mut out),
@@ -41,6 +41,13 @@ priv fn push_random(mut t: std.Tape, mut out: std.bytes.Bytes) {
         6 => push_bitfield(mut out, data),
         7 => push_request(mut out, req),
         8 => push_cancel(mut out, req),
+        9 => push_port(mut out, t.draw<u16>()),
+        10 => push_suggest(mut out, req.piece),
+        11 => push_have_all(mut out),
+        12 => push_have_none(mut out),
+        13 => push_reject(mut out, req),
+        14 => push_allowed_fast_piece(mut out, req.piece),
+        15 => push_extended(mut out, t.draw<u8>(), data),
         _ => push_piece(mut out, req.piece, req.begin, data),
     }
 }
@@ -58,6 +65,13 @@ priv fn push_msg(mut out: std.bytes.Bytes, frame: [u8], msg: Msg) {
         .Request { req } => push_request(mut out, req),
         .Piece { piece, begin, data } => push_piece(mut out, piece, begin, frame[data.start..data.end]),
         .Cancel { req } => push_cancel(mut out, req),
+        .Port { port } => push_port(mut out, port),
+        .Suggest { piece } => push_suggest(mut out, piece),
+        .HaveAll => push_have_all(mut out),
+        .HaveNone => push_have_none(mut out),
+        .Reject { req } => push_reject(mut out, req),
+        .AllowedFast { piece } => push_allowed_fast_piece(mut out, piece),
+        .Extended { id, payload } => push_extended(mut out, id, frame[payload.start..payload.end]),
         .Unknown { .. } => {}
     }
 }
@@ -94,10 +108,52 @@ test "a message stream decodes the same however it is chunked" {
 
 test "random bytes never trap" {
     verify.property(seed: 4, trials: 1000) { mut t =>
-        let rx: Vec<u8> = [0u8, 0u8, 0u8, t.pick(20).to_u8(), t.pick(11).to_u8()]
+        let rx: Vec<u8> = [0u8, 0u8, 0u8, t.pick(20).to_u8(), t.pick(22).to_u8()]
         for _ in 0..t.pick(24) { rx.push(t.draw<u8>()) }
         let _ = try decode(rx, 1000)
         let _ = try decode_handshake(rx)
         true
     }
+}
+
+test "BEP 6 published seven and nine piece sets and IPv4 network masking" {
+    let hash = [170u8; 20]
+    let ip = [80u8, 4, 4, 200]
+    let expected: Vec<u32> = [1059, 431, 808, 1217, 287, 376, 1188, 353, 508]
+    assert allowed_fast_set(ip, hash, 1313, 7) == expected.slice(0, 7)
+    assert allowed_fast_set(ip, hash, 1313, 9) == expected
+    assert allowed_fast_set([80u8, 4, 4, 1], hash, 1313, 9) == expected
+    assert allowed_fast_set(ip, hash, 0, 10).is_empty()
+    assert allowed_fast_set(ip, hash, 10, 0).is_empty()
+    let small = allowed_fast_set(ip, hash, 2, 10)
+    assert small.len() == 2 && small.contains(0) && small.contains(1)
+}
+
+priv fn check_frame(raw: [u8], msg: Msg) fails { Error } {
+    for n in 0..raw.len() { assert decode(raw[..n], 128)? == Decoded.NeedMore }
+    assert decode(raw, 128)? == Decoded.Frame { msg, consumed: raw.len() }
+    let out = std.bytes.Bytes.new()
+    push_msg(mut out, raw, msg)
+    assert out.view_of() == raw
+    let id = raw[4]
+    for len in 0..15 {
+        if len == raw.len() - 5 || (id == 20 && len > 0) { continue }
+        let bad = std.bytes.Bytes.new()
+        bad.push_u32_be((1 + len).to_u32())
+        bad.push_byte(id)
+        for _ in 0..len { bad.push_byte(0) }
+        assert (try decode(bad, 128)) == Result.Err(Error.Malformed { id })
+    }
+}
+
+test "BEP 5, 6 and 10 exact frames, all truncations and invalid body sizes" {
+    check_frame([0u8, 0, 0, 3, 9, 26, 225], Msg.Port { port: 6881 })?
+    check_frame([0u8, 0, 0, 5, 13, 1, 2, 3, 4], Msg.Suggest { piece: 16909060 })?
+    check_frame([0u8, 0, 0, 1, 14], Msg.HaveAll)?
+    check_frame([0u8, 0, 0, 1, 15], Msg.HaveNone)?
+    let req = BlockReq { piece: 1, begin: 256, len: 16384 }
+    check_frame([0u8, 0, 0, 13, 16, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 64, 0], Msg.Reject { req })?
+    check_frame([0u8, 0, 0, 5, 17, 0, 0, 4, 35], Msg.AllowedFast { piece: 1059 })?
+    check_frame([0u8, 0, 0, 2, 20, 0], Msg.Extended { id: 0, payload: Span { start: 6, end: 6 } })?
+    check_frame([0u8, 0, 0, 4, 20, 7, 255, 0], Msg.Extended { id: 7, payload: Span { start: 6, end: 8 } })?
 }

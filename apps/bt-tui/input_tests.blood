@@ -1,0 +1,72 @@
+/// Input handling tests covering normal navigation, modals, paste, file priorities, and double-quit.
+namespace bt.tui
+
+priv fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn key_mods(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "normal mode dispatches list navigation, actions, and help" {
+    let s = AppState {}
+    assert handle_terminal_event(s, key('j'), []) is .Some(AppMsg.MoveSelection { delta: 1 })
+    assert handle_terminal_event(s, key(terminal.KEY_UP), []) is .Some(AppMsg.MoveSelection { delta: -1 })
+    assert handle_terminal_event(s, key('G'), []) is .Some(AppMsg.SelectLast)
+    assert handle_terminal_event(s, terminal.Event.Key { code: 'G', mods: 0, kind: terminal.KEY_PRESS, key: 'g' }, []) is .Some(AppMsg.SelectLast)
+    assert handle_terminal_event(s, key('g'), []) is .Some(AppMsg.SelectFirst)
+    assert handle_terminal_event(s, key('p'), []) is .Some(AppMsg.TogglePauseSelected)
+    assert handle_terminal_event(s, key('a'), []) is .Some(AppMsg.OpenAddModal)
+    assert handle_terminal_event(s, key('x'), []) is .Some(AppMsg.OpenRemoveModal)
+    assert handle_terminal_event(s, key('l'), []) is .Some(AppMsg.OpenLimitsModal)
+    assert handle_terminal_event(s, key('?'), []) is .Some(AppMsg.OpenHelpModal)
+    assert handle_terminal_event(s, key('q'), []) is .Some(AppMsg.RequestQuit)
+    assert handle_terminal_event(s, key('+'), []) is .Some(AppMsg.CycleTorrentPriority { forward: true })
+    assert handle_terminal_event(s, key('-'), []) is .Some(AppMsg.CycleTorrentPriority { forward: false })
+    assert handle_terminal_event(s, key_mods('c', terminal.MOD_CTRL), []) is .Some(AppMsg.RequestQuit)
+    // Key release events are ignored.
+    assert handle_terminal_event(s, terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_RELEASE }, []).is_none()
+}
+
+test "files pane routes numeric and cycle file priority keys" {
+    let s = AppState { focus_pane: FocusPane.Files }
+    assert handle_terminal_event(s, key('0'), []) is .Some(AppMsg.SetFilePriority { priority: FilePriority.Skip })
+    assert handle_terminal_event(s, key('1'), []) is .Some(AppMsg.SetFilePriority { priority: FilePriority.Low })
+    assert handle_terminal_event(s, key('2'), []) is .Some(AppMsg.SetFilePriority { priority: FilePriority.Normal })
+    assert handle_terminal_event(s, key('3'), []) is .Some(AppMsg.SetFilePriority { priority: FilePriority.High })
+    assert handle_terminal_event(s, key(' '), []) is .Some(AppMsg.CycleFilePriority { forward: true })
+    assert handle_terminal_event(s, key('['), []) is .Some(AppMsg.CycleFilePriority { forward: false })
+}
+
+test "add modal handles paste, typing, enter submit, and escape cancel" {
+    let s = AppState { modal: Modal.AddTorrent { input: tui.TextInputState.single_line(), error: "" } }
+    let rx = std.bytes.of_str("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0, len: rx.len().to_u32() } }
+    assert handle_terminal_event(s, ev, rx) is .Some(AppMsg.AddPaste { .. })
+    assert handle_terminal_event(s, key(terminal.KEY_ENTER), []) is .Some(AppMsg.SubmitAdd)
+    assert handle_terminal_event(s, key(terminal.KEY_ESCAPE), []) is .Some(AppMsg.CloseModal)
+    assert handle_terminal_event(s, key('q'), []) is .Some(AppMsg.AddKey { .. })
+}
+
+test "confirm remove and limits modals handle confirm/cancel/tab and quitting ignores non-quit keys" {
+    let rem = AppState { modal: Modal.ConfirmRemove { torrent_id: 1, name: "x" } }
+    assert handle_terminal_event(rem, key('y'), []) is .Some(AppMsg.ConfirmRemove)
+    assert handle_terminal_event(rem, key('n'), []) is .Some(AppMsg.CloseModal)
+
+    let lim = AppState {
+        modal: Modal.Limits {
+            down_input: tui.TextInputState.single_line(),
+            up_input: tui.TextInputState.single_line(),
+            active_field: 0,
+            error: "",
+        },
+    }
+    assert handle_terminal_event(lim, key(terminal.KEY_TAB), []) is .Some(AppMsg.LimitsNextField)
+    assert handle_terminal_event(lim, key(terminal.KEY_ENTER), []) is .Some(AppMsg.SubmitLimits)
+    assert handle_terminal_event(lim, key(terminal.KEY_ESCAPE), []) is .Some(AppMsg.CloseModal)
+
+    let quitting = AppState { quitting: true }
+    assert handle_terminal_event(quitting, key('a'), []).is_none()
+    assert handle_terminal_event(quitting, key('q'), []) is .Some(AppMsg.RequestQuit)
+}

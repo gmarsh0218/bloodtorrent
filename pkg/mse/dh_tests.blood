@@ -1,0 +1,32 @@
+namespace bt.mse
+
+pub fn bench_exponentiation(mut b: std.perf.Bencher) -> u64 {
+    let base = [0xabu64; 12]
+    let key = [0xcdu8; 20]
+    while b.step() {
+        let y = power(base, key)
+        for i in 0..20 { key[i] = y[i] }
+    }
+    key[0].to_u64()
+}
+
+test "DH agreement" {
+    let a = [0xabu8; 20]
+    let b = [0xcdu8; 20]
+    assert shared(public_key(a), b)? == shared(public_key(b), a)?
+}
+
+test "reject 0, 1, P-1, P and larger public keys" {
+    let peer = [0u8; 96]
+    let key = [0xabu8; 20]
+    assert (try shared(peer, key)).is_err()
+    peer[95] = 1
+    assert (try shared(peer, key)).is_err()
+    for i in 0..96 { peer[95 - i] = ((PRIME[i / 8] >> (8 * (i % 8))) & 255).to_u8() }
+    assert (try shared(peer, key)).is_err()
+    peer[95] -= 1
+    assert (try shared(peer, key)).is_err()
+    peer[95] -= 1
+    assert (try shared(peer, key)).is_ok()
+    assert (try shared([255u8; 96], key)).is_err()
+}

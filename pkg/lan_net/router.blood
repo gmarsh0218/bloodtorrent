@@ -1,0 +1,15 @@
+namespace bt.lan_net
+
+/// A UDP connect selects the route without transmitting a packet.
+fn local_ip(to: std.sys.SocketAddr) -> std.sys.Ipv4Addr needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.connect_fd(fd, to)?
+    let sin = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 16 }
+    try {
+        let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut sin, mut len)?
+        let .V4 { ip, .. } = std.os.sockaddr_decode(sin, len.len)? else { fail std.os.Errno { code: std.os.EAFNOSUPPORT } }
+        ip
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "route") }
+}

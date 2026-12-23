@@ -1,0 +1,58 @@
+namespace bt.wire
+
+test "hash exchange uses bit 0x10 of the last byte and exact BEP 52 frames" {
+    let bits = [0u8; 8]
+    bits[5] = 16
+    assert !has_hash_exchange(bits)
+    bits[7] = V2_BIT | 5
+    assert has_hash_exchange(bits)
+    let req = HashReq { root: [7u8; 32], base: 1, index: 4, length: 4, proof_layers: 2 }
+    let out = std.bytes.Bytes.new()
+    push_hash_request(mut out, req, 4)?
+    assert out.len() == 53 && out.view_of()[3] == 49 && out.view_of()[4] == 21
+    assert out.view_of()[37..] == [0u8, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 2][..]
+    assert decode_hash(out, 4)? == .HashRequest { req }
+    for n in 0..out.len() { assert (try decode_hash(out.view_of()[..n], 4)).is_err() }
+    out.clear()
+    push_hash_reject(mut out, req, 4)?
+    assert out.view_of()[4] == 23 && decode_hash(out, 4)? == .HashReject { req }
+    for n in 0..out.len() { assert (try decode_hash(out.view_of()[..n], 4)).is_err() }
+    out.clear()
+    push_hashes(mut out, req, 4, [9u8; 160])?
+    assert out.view_of()[4] == 22 && decode_hash(out, 4)? == .Hashes { req, data: Span { start: 53, end: 213 } }
+    for n in 0..out.len() { assert (try decode_hash(out.view_of()[..n], 4)).is_err() }
+    assert (try decode_hash(out, 3)).is_err()
+    assert (try push_hashes(mut out, req, 4, [9u8; 192])).is_err()
+}
+
+test "hash request alignment, length and tree height are checked before writing" {
+    let req = HashReq { root: [0u8; 32], base: 0, index: 0, length: 2, proof_layers: 0 }
+    let out = std.bytes.Bytes.new()
+    for n in [0u32, 1, 3, 511, 513, 1024, std.u32.MAX] {
+        req.length = n
+        assert (try push_hash_request(mut out, req, 16)).is_err()
+    }
+    req.length = 512
+    req.index = 1
+    assert (try push_hash_request(mut out, req, 10)).is_err()
+    req.index = 512
+    assert (try push_hash_request(mut out, req, 9)).is_err()
+    req.proof_layers = 10
+    assert (try push_hash_request(mut out, req, 10)).is_err()
+    assert out.len() == 0
+    req.proof_layers = 9
+    push_hash_request(mut out, req, 10)?
+    assert decode_hash(out, 10)? == .HashRequest { req }
+}
+
+test "arbitrary hash frames and tree heights never trap" {
+    verify.property(seed: 521, trials: 1000) { mut t =>
+        let frame = std.bytes.Bytes.new()
+        frame.push_u32_be(49)
+        frame.push_byte((21 + t.pick(3)).to_u8())
+        for _ in 0..48 { frame.push_byte(t.draw<u8>()) }
+        let _ = try decode_hash(frame, t.pick(52))
+        let _ = try decode_hash(frame.view_of()[..t.pick(54)], t.draw<u64>())
+        true
+    }
+}

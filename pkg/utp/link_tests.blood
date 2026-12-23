@@ -1,0 +1,103 @@
+namespace bt.utp
+
+priv struct Datagram { priv at: u64, priv to_a: bool, priv bytes: std.bytes.Bytes }
+priv struct Link { priv seed: u64, priv queue: Vec<Datagram> }
+
+@overflow(wrap)
+priv fn Link.random(mut l: Link, n: u64) -> u64 {
+    l.seed = l.seed * 6364136223846793005 + 1442695040888963407
+    (l.seed >> 32) % n
+}
+
+priv fn Link.send(mut l: Link, mut c: Conn, now: u64, to_a: bool) {
+    let buf = std.bytes.Bytes.new()
+    while c.poll(now, mut buf) {
+        assert buf.len() >= 20 && buf.len() <= 1400
+        if l.random(100) < 4 { continue }
+        let copies = if l.random(100) < 5 { 2u64 } else { 1u64 }
+        for _ in 0..copies {
+            let at = now + 1000000 * (5 + l.random(30))
+            l.queue.push(Datagram { at, to_a, bytes: buf.clone() })
+        }
+    }
+}
+
+priv fn Link.deliver(mut l: Link, mut p: Pair, now: u64) fails { std.NotFound } {
+    let i = l.queue.len()
+    while i > 0 {
+        i -= 1
+        if l.queue[i].at <= now {
+            let d = l.queue.remove(i)?
+            if d.to_a { p.a.receive(now, d.bytes) } else { p.b.receive(now, d.bytes) }
+        }
+    }
+}
+
+priv fn transfer(seed: u64, src: [u8], reverse: [u8]) fails { std.NotFound } {
+    let now: u64 = 4294967290000
+    let link = Link { seed, queue: [] }
+    let p = pair(now)?
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let x: u64 = 0
+    let y: u64 = 0
+    for _ in 0..100000 {
+        link.deliver(mut p, now)?
+        x += p.a.write(src[x..])
+        y += p.b.write(reverse[y..])
+        let _ = p.a.read(mut a, 65536)
+        let _ = p.b.read(mut b, 65536)
+        if x == src.len() && y == reverse.len() {
+            p.a.close()
+            p.b.close()
+        }
+        link.send(mut p.a, now, false)
+        link.send(mut p.b, now, true)
+        if p.a.state() == State.Closed && p.b.state() == State.Closed { break }
+        let wake = std.num.min(p.a.next_wake_ns() ?? std.u64.MAX, p.b.next_wake_ns() ?? std.u64.MAX)
+        for d in link.queue { wake = std.num.min(wake, d.at) }
+        assert wake > now && wake != std.u64.MAX
+        now = wake
+    }
+    assert p.a.state() == State.Closed && p.b.state() == State.Closed
+    assert a.view_of() == reverse && b.view_of() == src
+}
+
+test "sixteen bidirectional 3 MiB transfers survive delay, duplication, reordering and loss" {
+    let src = std.bytes.Bytes.with_capacity(3145728)
+    let reverse = std.bytes.Bytes.with_capacity(3145728)
+    for i in 0..393216 {
+        src.push_u64_be(i)
+        reverse.push_u64_le(393216 - i)
+    }
+    for seed in 1..=16 { transfer(seed, src, reverse)? }
+}
+
+test "arbitrary datagrams and structured hostile headers before and after the handshake" {
+    verify.property(seed: 29, trials: 1000) { mut t =>
+        let c = Conn.connect(0, 0, t.draw<u16>())
+        let buf = std.bytes.Bytes.new()
+        let _ = c.poll(0, mut buf)
+        let raw = std.bytes.Bytes.new()
+        for _ in 0..t.pick(1500) { raw.push_byte(t.draw<u8>()) }
+        let _ = parse_header(raw)
+        let _ = Conn.accept(raw, 0, 0)
+        c.receive(0, raw)
+        encode(mut buf, Header { kind: STATE, connection_id: 0, seq: 65535, ack: c.syn, window: 1, timestamp: 0, difference: 0 })
+        c.receive(0, buf)
+        let _ = c.write(raw)
+        let _ = c.poll(0, mut buf)
+        for _ in 0..8 {
+            let now = t.draw<u64>()
+            encode(mut buf, Header {
+                kind: t.pick(5).to_u8(), connection_id: 0, seq: plus(c.ack, t.pick(70).to_u16()),
+                ack: if t.pick(2) == 0 { t.draw<u16>() } else { plus(c.next, 65535) },
+                window: t.draw<u32>(), timestamp: t.draw<u32>(), difference: t.draw<u32>(), sack: t.draw<u64>(),
+            })
+            buf.push_bytes(raw)
+            c.receive(now, buf)
+            let _ = c.poll(now, mut buf)
+        }
+        true
+    }
+}

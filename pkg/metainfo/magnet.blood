@@ -1,0 +1,278 @@
+/// BitTorrent magnet URI (BEP 9) parser.
+namespace bt.metainfo
+
+/// Maximum accepted magnet URI length in bytes.
+pub const MAX_MAGNET_LEN: u64 = 65536
+
+/// Maximum distinct tracker URLs retained from a single magnet URI.
+pub const MAX_MAGNET_TRACKERS: u64 = 128
+
+/// Maximum distinct peer endpoints (`x.pe`) retained from a single magnet URI.
+pub const MAX_MAGNET_PEERS: u64 = 128
+
+/// Parsed fields of a BitTorrent magnet URI.
+@derive(Eq, Show)
+pub struct MagnetLink {
+    pub info_hash: [u8; 20],
+    pub info_hash_v2: Option<Sha256Hash> = .None,
+    pub has_v1: bool = true,
+    pub name: Option<str>,
+    pub trackers: Vec<str>,
+    pub peers: Vec<str>,
+    /// HTTP servers that hold the files (`ws`), for the caller to validate.
+    pub web_seeds: Vec<str> = [],
+}
+
+/// Typed errors produced while parsing a magnet URI.
+@derive(Copy, Eq, Show)
+pub enum MagnetError {
+    TooLong,
+    NotMagnet,
+    BadEscape,
+    InvalidUtf8,
+    MissingHash,
+    UnsupportedV2Only,
+    BadInfoHash,
+    ConflictingHashes,
+}
+
+/// Parses and validates a BitTorrent magnet URI (`magnet:?...`).
+///
+/// Accepts `magnet:?` case-insensitively, `xt`/`xt.N` with `urn:btih:` (40 hex or 32 base32 chars
+/// in either case), `dn`/`dn.N` (with `+` decoded as space and control characters stripped),
+/// `tr`/`tr.N` (`http`, `https`, and `udp` only, preserving order and deduplicating), and
+/// `x.pe`/`x.pe.N` (`host:port` text), and `ws`/`ws.N` web seeds. Accepts SHA-256 btmh alone or with btih. Conflicting hashes fail.
+pub fn parse_magnet(uri: str) -> MagnetLink fails { MagnetError } {
+    let bs: [u8] = uri
+    if bs.len() > MAX_MAGNET_LEN { fail MagnetError.TooLong }
+    if bs.len() < 8 || !std.bytes.eq_ignore_ascii_case(bs, 0, 8, "magnet:?") {
+        fail MagnetError.NotMagnet
+    }
+
+    let query_end = std.bytes.find_byte(bs, 8, bs.len(), '#')
+    let btih: Option<[u8; 20]> = .None
+    let btmh: Option<Sha256Hash> = .None
+    let name: Option<str> = .None
+    let trackers: Vec<str> = []
+    let peers: Vec<str> = []
+    let web_seeds: Vec<str> = []
+
+    let pos: u64 = 8
+    while pos < query_end {
+        let amp = std.bytes.find_byte(bs, pos, query_end, '&')
+        if amp == pos {
+            pos = amp + 1
+            continue
+        }
+        let eq = std.bytes.find_byte(bs, pos, amp, '=')
+        let key_raw = bs[pos..eq]
+        let val_raw = if eq < amp { bs[(eq + 1)..amp] } else { bs[amp..amp] }
+        pos = amp + 1
+
+        let key = decode_utf8_percent(key_raw, false)?
+        if is_numbered_key(key, "xt") {
+            let val = decode_utf8_percent(val_raw, false)?
+            let vbs: [u8] = val
+            if vbs.len() >= 9 && std.bytes.eq_ignore_ascii_case(vbs, 0, 9, "urn:btih:") {
+                let hash = decode_btih(vbs[9..vbs.len()])?
+                if btih is .Some(prev) {
+                    if prev != hash { fail MagnetError.ConflictingHashes }
+                } else {
+                    btih = .Some(hash)
+                }
+            } else if vbs.len() >= 9 && std.bytes.eq_ignore_ascii_case(vbs, 0, 9, "urn:btmh:") {
+                if vbs.len() != 77 || !std.bytes.eq_ignore_ascii_case(vbs, 9, 13, "1220") { fail MagnetError.BadInfoHash }
+                let hash = [0u8; 32]
+                let n = std.enc.hex_decode(val[13..], mut hash) catch {
+                    std.Malformed { .. } => fail MagnetError.BadInfoHash
+                }
+                if n != 32 { fail MagnetError.BadInfoHash }
+                if btmh is .Some(prev) {
+                    if prev.bytes != hash { fail MagnetError.ConflictingHashes }
+                }
+                btmh = .Some(Sha256Hash { bytes: hash })
+            }
+        } else if is_numbered_key(key, "dn") {
+            let raw_name = decode_utf8_percent(val_raw, true)?
+            if name.is_none() {
+                let clean = strip_controls(raw_name)
+                if !clean.is_empty() {
+                    name = .Some(clean)
+                }
+            }
+        } else if is_numbered_key(key, "tr") {
+            let tr_url = decode_utf8_percent(val_raw, false)?
+            if trackers.len() < MAX_MAGNET_TRACKERS && is_allowed_tracker_url(tr_url) && !trackers.contains(tr_url) {
+                trackers.push(tr_url)
+            }
+        } else if is_numbered_key(key, "ws") {
+            let url = decode_utf8_percent(val_raw, false)?
+            if web_seeds.len() < MAX_WEB_SEEDS && !url.is_empty() && !has_control_or_space(url) && !web_seeds.contains(url) {
+                web_seeds.push(url)
+            }
+        } else if is_numbered_key(key, "x.pe") {
+            let peer = decode_utf8_percent(val_raw, false)?
+            if peers.len() < MAX_MAGNET_PEERS && is_valid_host_port(peer) && !peers.contains(peer) {
+                peers.push(peer)
+            }
+        }
+    }
+
+    let info_hash = if btih is .Some(v1) {
+        v1
+    } else if btmh is .Some(v2) {
+        truncated_hash(v2.bytes)
+    } else {
+        fail MagnetError.MissingHash
+    }
+
+    MagnetLink { info_hash, info_hash_v2: btmh, has_v1: btih.is_some(), name, trackers, peers, web_seeds }
+}
+
+/// Check cached or freshly fetched info against every exact topic in this link.
+pub fn MagnetLink.parse_info(link: MagnetLink, info: [u8], trackers: Vec<Vec<str>>) -> TorrentMeta fails { MetaError } {
+    if link.info_hash_v2 is .Some(hash) {
+        let meta = bt.metainfo.parse_info(info, hash.bytes, trackers)?
+        if link.has_v1 && (meta.pieces.is_empty() || meta.info_hash != link.info_hash) { fail MetaError.HashMismatch }
+        return meta
+    }
+    if !link.has_v1 { fail MetaError.HashMismatch }
+    bt.metainfo.parse_info(info, link.info_hash, trackers)?
+}
+
+priv fn decode_utf8_percent(raw: [u8], form_plus: bool) -> str fails { MagnetError } {
+    let decoded = try {
+        if form_plus {
+            std.enc.percent_decode_form_bytes(raw)?
+        } else {
+            std.enc.percent_decode_bytes(raw)?
+        }
+    } catch {
+        std.Malformed { .. } => fail MagnetError.BadEscape
+    }
+    try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => fail MagnetError.InvalidUtf8
+    }
+}
+
+priv fn is_numbered_key(key: str, base: str) -> bool {
+    let kbs: [u8] = key
+    let bbs: [u8] = base
+    if kbs.len() == bbs.len() {
+        return std.bytes.eq_ignore_ascii_case(kbs, 0, bbs.len(), base)
+    }
+    if kbs.len() <= bbs.len() + 1 { return false }
+    if !std.bytes.eq_ignore_ascii_case(kbs, 0, bbs.len(), base) { return false }
+    if kbs[bbs.len()] != '.' { return false }
+    for i in (bbs.len() + 1)..kbs.len() {
+        if kbs[i] < '0' || kbs[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn decode_btih(raw: [u8]) -> [u8; 20] fails { MagnetError } {
+    let out: [u8; 20] = [0u8; 20]
+    if raw.len() == 40 {
+        let hex_str = try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            std.Malformed { .. } => fail MagnetError.BadInfoHash
+        }
+        let n = try {
+            std.enc.hex_decode(hex_str, mut out)?
+        } catch {
+            std.Malformed { .. } => fail MagnetError.BadInfoHash
+        }
+        if n != 20 { fail MagnetError.BadInfoHash }
+        return out
+    }
+    if raw.len() == 32 {
+        let upper: [u8; 32] = [0u8; 32]
+        for i in 0..32 {
+            let b = raw[i]
+            upper[i] = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        }
+        let n = try {
+            std.enc.base32_decode_into(upper, std.enc.Base32.StandardNoPad, mut out)?
+        } catch {
+            std.Malformed { .. } => fail MagnetError.BadInfoHash
+        }
+        if n != 20 { fail MagnetError.BadInfoHash }
+        return out
+    }
+    fail MagnetError.BadInfoHash
+}
+
+priv fn strip_controls(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c: u32 in s.chars() {
+        if c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) {
+            continue
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn has_control_or_space(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if c <= 32u32 || c == 127u32 || (c >= 128u32 && c <= 159u32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_allowed_tracker_url(url: str) -> bool {
+    if url.is_empty() || has_control_or_space(url) { return false }
+    let bs: [u8] = url
+    let host_at: u64 = if bs.len() > 7 && std.bytes.eq_ignore_ascii_case(bs, 0, 7, "http://") {
+        7
+    } else if bs.len() > 8 && std.bytes.eq_ignore_ascii_case(bs, 0, 8, "https://") {
+        8
+    } else if bs.len() > 6 && std.bytes.eq_ignore_ascii_case(bs, 0, 6, "udp://") {
+        6
+    } else {
+        return false
+    }
+    let first = bs[host_at]
+    first != '/' && first != '?' && first != '#'
+}
+
+priv fn is_valid_host_port(text: str) -> bool {
+    if text.is_empty() || has_control_or_space(text) { return false }
+    let bs: [u8] = text
+    let colon: Option<u64> = .None
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(c_at) = colon else { return false }
+    if c_at == 0 || c_at + 1 >= bs.len() { return false }
+
+    // Validate host part: either bracketed `[ipv6]` or unbracketed without `:`/`[`/`]`.
+    if bs[0] == '[' {
+        if c_at < 3 || bs[c_at - 1] != ']' { return false }
+    } else {
+        for j in 0..c_at {
+            if bs[j] == ':' || bs[j] == '[' || bs[j] == ']' { return false }
+        }
+    }
+
+    // Validate port in 1..=65535.
+    let port_len = bs.len() - (c_at + 1)
+    if port_len == 0 || port_len > 5 { return false }
+    let port: u64 = 0
+    for j in (c_at + 1)..bs.len() {
+        let d = bs[j]
+        if d < '0' || d > '9' { return false }
+        port = port * 10 + (d - '0').to_u64()
+    }
+    port >= 1 && port <= 65535
+}

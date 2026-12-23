@@ -1,0 +1,26 @@
+/// Framing must not allocate once its buffers have grown: it runs for every block of every peer.
+namespace bt.wire
+
+@budget(max_heap_allocs: 0)
+priv fn frame_blocks(mut out: std.bytes.Bytes, block: [u8]) -> u64 fails { Error } {
+    let bytes: u64 = 0
+    for piece in 0u32..64 {
+        out.clear()
+        push_have(mut out, piece)
+        push_request(mut out, BlockReq { piece, begin: 0, len: 16384 })
+        push_piece(mut out, piece, 0, block)
+        let at: u64 = 0
+        while at < out.len() {
+            let .Frame { msg, consumed } = decode(out.view_range(at, out.len()), MAX_BLOCK_LEN + 9)? else { break }
+            if msg is .Piece { data, .. } { bytes += data.end - data.start }
+            at += consumed
+        }
+    }
+    bytes
+}
+
+test "encoding and decoding messages in a warm buffer allocates nothing" {
+    let block: Vec<u8> = [7u8 for _ in 0..BLOCK_LEN]
+    let out = std.bytes.Bytes.with_capacity(2 * BLOCK_LEN)
+    assert frame_blocks(mut out, block)? == 64 * BLOCK_LEN
+}

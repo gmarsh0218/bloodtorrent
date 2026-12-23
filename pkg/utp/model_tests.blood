@@ -1,0 +1,98 @@
+/// Exhaustive schedules for a real, already established pair. Keep the schedule
+/// as the state key and replay it so the graph need not own two large rings per node.
+namespace bt.utp
+
+@derive(Copy)
+priv struct CloseSpec {}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Schedule {
+    priv path: u64 = 0,
+    priv steps: u64 = 0,
+    priv losses: u64 = 0,
+    priv queued: u64 = 1,
+    priv done: bool = false,
+    priv bad: bool = false,
+}
+
+priv fn collect_packets(mut c: Conn, now: u64, to_a: bool, mut q: Vec<Datagram>) {
+    let buf = std.bytes.Bytes.new()
+    while c.poll(now, mut buf) { q.push(Datagram { at: now, to_a, bytes: buf.clone() }) }
+}
+
+priv fn replay(mut s: Schedule) fails { std.NotFound } {
+    let p = pair(0)?
+    let buf = std.bytes.Bytes.new()
+    let q: Vec<Datagram> = []
+    let now: u64 = 0
+    // The application frees a full receive window. Its update can be lost.
+    p.b.rx.len = CAP
+    p.b.ack_at = .Some(0)
+    assert p.b.poll(0, mut buf)
+    p.a.receive(0, buf)
+    assert p.b.read(mut buf, CAP) == CAP
+    assert p.a.write("xy") == 2
+    p.a.close()
+    collect_packets(mut p.b, now, true, mut q)
+    for i in 0..s.steps {
+        let action = (s.path >> (2 * i)) & 3
+        if q.is_empty() {
+            now = std.num.min(p.a.next_wake_ns() ?? std.u64.MAX, p.b.next_wake_ns() ?? std.u64.MAX)
+        } else {
+            let d = q.remove(action % 2)?
+            if action < 2 {
+                if d.to_a { p.a.receive(now, d.bytes) } else { p.b.receive(now, d.bytes) }
+            }
+        }
+        collect_packets(mut p.a, now, false, mut q)
+        collect_packets(mut p.b, now, true, mut q)
+    }
+    s.queued = q.len()
+    s.done = p.a.state() == State.Closed && p.b.state() == State.Closed
+    buf.clear()
+    let _ = p.b.read(mut buf, CAP)
+    let expected: [u8] = "xy"
+    s.bad = q.len() > 2 || buf.len() > 2 || buf.view_of() != expected[..buf.len()] ||
+        (s.done && buf.len() != 2) || (!s.done && s.steps >= 30)
+}
+
+impl verify.Model<Schedule, u64> for CloseSpec {
+    fn init(_m: Self, mut out: Vec<Schedule>) { out.push(Schedule {}) }
+
+    fn actions(_m: Self, s: Schedule, mut out: Vec<u64>) {
+        out.push(0)
+        if s.done || s.bad { return }
+        if s.queued > 1 { out.push(1) }
+        if s.losses < 2 {
+            for i in 0..s.queued { out.push(i + 2) }
+        }
+    }
+
+    fn step(_m: Self, s: Schedule, action: u64) -> Option<Schedule> {
+        if s.done || s.bad { return .Some(s) }
+        let next = s
+        next.path |= action << (2 * s.steps)
+        next.steps += 1
+        if action >= 2 { next.losses += 1 }
+        try { replay(mut next)? } catch { std.NotFound { .. } => { return .None } }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Schedule, mut broken: Vec<verify.FailureId>) {
+        if s.bad { broken.push(verify.FailureId.invariant("stream", .Custom("delivery_or_progress"))) }
+    }
+}
+
+impl verify.Temporal<Schedule, u64, bool, bool> for CloseSpec {
+    fn holds(_m: Self, _p: bool, s: Schedule) -> bool { s.done }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
+        props.push(verify.Property.Eventually { pred: true })
+    }
+}
+
+test "every two-loss schedule reopens a zero window and delivers data before clean close" {
+    let spec = verify.spec<CloseSpec, Schedule, u64>(CloseSpec {})
+    let graph = spec.try_explore(.{ name: "close", deadlock: true })
+    assert graph.verdict is .Proved { stats: .Graph { states, edges, .. } } && states >= 1000 && edges >= 1200
+    spec.try_liveness(graph.space, .{ name: "close" }).assert_proved()
+}

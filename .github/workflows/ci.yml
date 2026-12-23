@@ -27,14 +27,18 @@ jobs:
           mkdir blood
           tar -xzf "$archive" -C blood
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install OpenSSL headers, and clients to test against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev transmission-daemon transmission-cli python3-libtorrent
+          sudo systemctl stop transmission-daemon
+          # The transfers each run in a network namespace of their own.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
       - run: blood test
       - run: blood build bt.main -o target/bt
-      - name: Transfer files to and from Transmission
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends transmission-daemon transmission-cli
-          sudo systemctl stop transmission-daemon
-          tools/interop.sh
+      - run: blood build bt.tui.main -o target/bt-tui
+      - name: Transfer files to and from Transmission and libtorrent
+        run: tools/interop.sh

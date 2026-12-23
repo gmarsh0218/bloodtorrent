@@ -1,4 +1,400 @@
-/// Skeleton of `bt.utp`; see OUTLINE.md.
+/// A single BEP 29 stream. Supply monotonic nanoseconds and drain poll after each event.
+/// Route DATA, FIN and STATE by (remote, ids.recv_id). A SYN carries ids.send_id
+/// of the accepting endpoint, so look up its id + 1 modulo 65536 for retransmits.
+/// RESET may echo either id (including an outgoing SYN's recv_id). Reserve both
+/// ids per address to avoid ambiguity. Keep draining reads through TimeWait.
 namespace bt.utp
 
-pub const bt.utp.PHASE: u64 = 0
+@derive(Copy, Eq, Show)
+pub enum State { Connecting, Accepting, Connected, Closing, TimeWait, Closed, Reset, TimedOut }
+
+@derive(Copy, Eq, Show)
+pub struct Ids { pub recv_id: u16, pub send_id: u16 }
+
+@derive(Copy)
+priv struct Sent {
+    priv len: u64 = 0,
+    priv sent: u64 = 0,
+    priv retries: u64 = 0,
+    priv sacked: bool = false,
+    priv fast: bool = false,
+    priv probe: bool = false,
+}
+
+pub struct Conn {
+    priv pair: Ids,
+    priv phase: State,
+    priv next: u16,
+    priv ack: u16,
+    priv syn: u16,
+    priv incoming: bool,
+    priv difference: u32 = 0,
+    priv peer_window: u64 = 0,
+    priv cc: Control,
+    priv tx: Ring,
+    priv rx: Ring,
+    priv saved: std.bytes.Bytes,
+    priv lengths: [u64; 64] = [0u64; 64],
+    priv pending: u64 = 0,
+    priv held: u64 = 0,
+    priv eof: Option<u16> = .None,
+    priv slots: [Sent; 64],
+    priv count: u64 = 0,
+    priv assigned: u64 = 0,
+    priv flight: u64 = 0,
+    priv duplicates: u64 = 0,
+    priv closing: bool = false,
+    priv fin_sent: bool = false,
+    priv fin_acked: bool = false,
+    priv remote_done: bool = false,
+    priv ack_at: Option<u64> = .None,
+    priv idle_at: u64,
+    priv deadline: u64,
+    priv attempts: u64 = 0,
+    priv probe_at: u64 = 0,
+    priv mtu: u64 = 1200,
+    priv probing: bool = true,
+}
+
+pub fn Conn.connect(recv_id: u16, now_ns: u64, seq_seed: u16) -> Conn {
+    Conn {
+        pair: Ids { recv_id, send_id: plus(recv_id, 1) },
+        phase: State.Connecting, next: seq_seed, ack: 0, syn: seq_seed, incoming: false,
+        cc: Control {}, tx: new_ring(), rx: new_ring(), saved: std.bytes.Bytes.zeroed(64 * MAX_BODY),
+        slots: [Sent {}; 64], idle_at: after(now_ns, 29 * SECOND), deadline: now_ns,
+    }
+}
+
+pub fn Conn.accept(syn: [u8], seq_seed: u16, now_ns: u64) -> Option<Conn> {
+    if syn.len() > MAX_PACKET { return .None }
+    let .Some(h) = parse_header(syn) else { return .None }
+    if h.kind != SYN || syn.len() != h.payload_offset { return .None }
+    let c = Conn.connect(plus(h.connection_id, 1), now_ns, seq_seed)
+    c.pair.send_id = h.connection_id
+    c.incoming = true
+    c.phase = State.Accepting
+    c.syn = h.seq
+    c.ack = h.seq
+    c.peer_window = h.window.to_u64()
+    c.difference = elapsed_us(micros(now_ns), h.timestamp)
+    .Some(c)
+}
+
+pub fn Conn.state(c: Conn) -> State { c.phase }
+pub fn Conn.ids(c: Conn) -> Ids { c.pair }
+
+priv fn Conn.terminal(c: Conn) -> bool { c.phase is .Closed | .Reset | .TimedOut }
+
+pub fn Conn.write(mut c: Conn, data: [u8]) -> u64 {
+    if c.closing || c.terminal() { return 0 }
+    append(mut c.tx, data)
+}
+
+/// Append up to max bytes. Reopening a small window warrants an immediate update.
+pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes, max: u64) -> u64 {
+    let n = std.num.min(max, c.rx.len)
+    if n > 0 {
+        if CAP - c.rx.len - c.held < MAX_BODY { c.ack_at = .Some(0) }
+        copy_to(c.rx, mut into, 0, n)
+        consume(mut c.rx, n)
+    }
+    n
+}
+
+/// Drain queued writes before FIN. An in-order peer FIN also initiates close.
+pub fn Conn.close(mut c: Conn) {
+    c.closing = true
+    if c.phase == State.Connected { c.phase = State.Closing }
+}
+
+priv fn Conn.finish(mut c: Conn, now: u64) {
+    if c.fin_acked && c.remote_done && c.phase != State.TimeWait {
+        c.phase = State.TimeWait
+        c.deadline = after(now, 120 * SECOND)
+    }
+}
+
+priv fn Conn.data(mut c: Conn, now: u64, h: Header, body: [u8]) {
+    let d = distance(h.seq, c.ack)
+    let delayed = d == 1 && c.pending == 0 && h.kind == DATA && c.ack_at.is_none()
+    c.ack_at = .Some(if delayed { after(now, 20000000) } else { 0 })
+    if d == 0 || d > 64 || c.remote_done { return }
+    let bit = 1u64 << (d - 1)
+    if c.pending & bit != 0 { return }
+    if c.eof is .Some(end) && d > distance(end, c.ack) { return }
+    let free = CAP - c.rx.len - c.held
+    if body.len() > free { return }
+    if d > 1 && free - body.len() < MAX_BODY { return }
+    if h.kind == FIN {
+        if c.eof.is_some() || c.pending >= bit { return }
+        c.eof = .Some(h.seq)
+    }
+    if d == 1 {
+        let _ = append(mut c.rx, body)
+    } else {
+        let i = h.seq.to_u64() % 64
+        c.saved.copy_from_slice(i * MAX_BODY, body, 0, body.len())
+        c.lengths[i] = body.len()
+        c.held += body.len()
+    }
+    c.pending |= bit
+    while c.pending & 1 != 0 {
+        c.pending >>= 1
+        c.ack = plus(c.ack, 1)
+        if c.ack != h.seq {
+            let i = c.ack.to_u64() % 64
+            let n = c.lengths[i]
+            c.held -= n
+            let _ = append(mut c.rx, c.saved.view_of()[i * MAX_BODY..i * MAX_BODY + n])
+        }
+        if c.eof == Option.Some(c.ack) {
+            c.remote_done = true
+            c.close()
+            c.ack_at = .Some(0)
+            c.finish(now)
+            return
+        }
+    }
+}
+
+priv fn Conn.oldest(c: Conn) -> u16 { plus(c.next, ((65536 - c.count) % 65536).to_u16()) }
+
+priv fn Conn.credit(mut c: Conn, now: u64, i: u64) -> u64 {
+    let slot = c.slots[i]
+    if slot.sacked { return 0 }
+    if slot.probe && c.probing && slot.retries == 0 {
+        c.probing = false
+        c.mtu = 1400
+    }
+    if slot.retries == 0 && now >= slot.sent { sample(mut c.cc, now - slot.sent) }
+    c.flight -= slot.len
+    c.slots[i].sacked = true
+    slot.len
+}
+
+priv fn Conn.acknowledge(mut c: Conn, now: u64, h: Header) {
+    let first = c.oldest()
+    let advance = distance(plus(h.ack, 1), first)
+    if advance > c.count { return }
+    if h.window == 0 && c.peer_window != 0 { c.probe_at = after(now, SECOND) }
+    c.peer_window = h.window.to_u64()
+    let credited: u64 = 0
+    for k in 0..advance {
+        let i = (first.to_u64() + k) % 64
+        credited += c.credit(now, i)
+        let n = c.slots[i].len
+        consume(mut c.tx, n)
+        c.assigned -= n
+        if n == 0 { c.fin_acked = true }
+    }
+    c.count -= advance
+    if advance > 0 {
+        c.duplicates = 0
+        c.attempts = 0
+        c.deadline = after(now, c.cc.rto)
+        c.finish(now)
+    } else if h.kind == STATE && c.count > 0 && c.duplicates < 3 {
+        c.duplicates += 1
+    }
+    let evidence: u64 = 0
+    let k = c.count
+    while k > 0 {
+        k -= 1
+        let i = (c.oldest().to_u64() + k) % 64
+        if k > 0 && h.sack & (1u64 << (k - 1)) != 0 { credited += c.credit(now, i) }
+        if c.slots[i].sacked {
+            evidence += 1
+        } else if c.slots[i].retries == 0 && (evidence >= 3 || (k == 0 && c.duplicates >= 3)) {
+            c.slots[i].fast = true
+            loss(mut c.cc, now)
+        }
+    }
+    if credited > 0 { gain(mut c.cc, now, h.difference, credited) }
+}
+
+/// Malformed, unrelated and stale packets are harmless.
+pub fn Conn.receive(mut c: Conn, now_ns: u64, packet: [u8]) {
+    if c.terminal() || packet.len() > MAX_PACKET { return }
+    let .Some(h) = parse_header(packet) else { return }
+    if h.kind == RESET {
+        if h.connection_id == c.pair.send_id || h.connection_id == c.pair.recv_id { c.phase = State.Reset }
+        return
+    }
+    if h.kind == SYN {
+        if c.incoming && h.connection_id == c.pair.send_id && h.seq == c.syn {
+            c.ack_at = .Some(0)
+        }
+        return
+    }
+    if h.connection_id != c.pair.recv_id { return }
+    c.difference = elapsed_us(micros(now_ns), h.timestamp)
+    if c.phase == State.Connecting {
+        if c.attempts == 0 || h.kind != STATE || h.ack != c.syn { return }
+        // libutp STATE does not consume sequence space, even during handshake.
+        c.ack = plus(h.seq, 65535)
+        c.next = plus(c.next, 1)
+        c.ack_at = .Some(0)
+    }
+    if c.phase is .Connecting | .Accepting {
+        if c.attempts == 0 || plus(h.ack, 1) != c.next { return }
+        c.phase = if c.closing { State.Closing } else { State.Connected }
+        c.attempts = 0
+        c.cc.rto = SECOND
+    }
+    if h.kind == STATE && plus(h.ack, 2) == c.oldest() { c.ack_at = .Some(0) }
+    if !c.incoming && h.kind == STATE && h.ack == c.syn && h.seq == plus(c.ack, 1) && c.next == plus(c.syn, 1) {
+        c.ack_at = .Some(0)
+    }
+    c.acknowledge(now_ns, h)
+    if h.kind == DATA || h.kind == FIN { c.data(now_ns, h, packet[h.payload_offset..]) }
+}
+
+priv fn Conn.emit(mut c: Conn, now: u64, kind: u8, seq: u16, mut out: std.bytes.Bytes) {
+    // SACK always rides a STATE. A retransmitted full-size DATA must still fit.
+    let sack = if kind == STATE { c.pending >> 1 } else { 0 }
+    encode(mut out, Header {
+        kind, connection_id: if kind == SYN { c.pair.recv_id } else { c.pair.send_id },
+        timestamp: micros(now), difference: c.difference,
+        window: (CAP - c.rx.len - c.held).to_u32(), seq, ack: c.ack, sack,
+    })
+    if c.pending == 0 || kind == STATE { c.ack_at = .None }
+    c.idle_at = after(now, 29 * SECOND)
+}
+
+priv fn Conn.allowance(c: Conn) -> u64 {
+    let limit = std.num.min(c.peer_window, c.cc.cwnd)
+    if c.flight >= limit { return 0 }
+    let wanted = std.num.min(c.mtu - 20, c.tx.len - c.assigned)
+    // Wait for credit instead of filling a small congestion-window remainder.
+    if c.flight > 0 && wanted > c.cc.cwnd - c.flight { return 0 }
+    std.num.min(wanted, limit - c.flight)
+}
+
+priv fn Conn.can_fin(c: Conn) -> bool {
+    c.closing && !c.fin_sent && c.tx.len == c.assigned
+}
+
+priv fn Conn.blocked(c: Conn) -> bool {
+    c.peer_window == 0 && c.tx.len > c.assigned && c.count == 0
+}
+
+priv fn Conn.retry(mut c: Conn, now: u64) -> bool {
+    if c.attempts >= 8 {
+        c.phase = State.TimedOut
+        return false
+    }
+    if c.count > 0 || c.attempts > 0 { c.cc.rto = std.num.min(c.cc.rto * 2, 60 * SECOND) }
+    c.deadline = after(now, c.cc.rto)
+    c.attempts += 1
+    true
+}
+
+/// Absolute deadline. Zero means poll immediately. Drain poll until false.
+pub fn Conn.next_wake_ns(c: Conn) -> Option<u64> {
+    if c.terminal() { return .None }
+    let wake = c.ack_at ?? std.u64.MAX
+    if c.phase is .Connecting | .Accepting | .TimeWait { return .Some(std.num.min(wake, c.deadline)) }
+    if c.count < 64 && (c.allowance() > 0 || c.can_fin()) { return .Some(0) }
+    if c.blocked() { wake = std.num.min(wake, c.probe_at) }
+    if c.count > 0 {
+        wake = std.num.min(wake, c.deadline)
+        for k in 0..c.count {
+            let slot = c.slots[(c.oldest().to_u64() + k) % 64]
+            if slot.fast && !slot.sacked { return .Some(0) }
+        }
+    }
+    .Some(std.num.min(wake, c.idle_at))
+}
+
+/// Replaces out with one datagram. Reserve 1400 bytes once and reuse it.
+pub fn Conn.poll(mut c: Conn, now_ns: u64, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if c.terminal() { return false }
+    let due = if c.ack_at is .Some(t) { now_ns >= t } else { false }
+    if c.phase is .Connecting | .Accepting {
+        if now_ns >= c.deadline {
+            if !c.retry(now_ns) { return false }
+        } else if !due { return false }
+        let kind = if c.incoming { STATE } else { SYN }
+        let seq = c.next
+        c.emit(now_ns, kind, seq, mut out)
+        return true
+    }
+    let next = c.next
+    if due && (c.pending != 0 || c.phase == State.TimeWait) {
+        c.emit(now_ns, STATE, next, mut out)
+        return true
+    }
+    if c.phase == State.TimeWait {
+        if now_ns >= c.deadline { c.phase = State.Closed }
+        return false
+    }
+    let offset: u64 = 0
+    for k in 0..c.count {
+        let seq = plus(c.oldest(), k.to_u16())
+        let i = seq.to_u64() % 64
+        let slot = c.slots[i]
+        let expired = k == 0 && now_ns >= c.deadline
+        if expired || (slot.fast && !slot.sacked) {
+            if expired {
+                if !c.retry(now_ns) { return false }
+                c.cc.cwnd = MSS
+                if (slot.probe || slot.len > 1180) && c.attempts >= 2 {
+                    c.probing = false
+                    c.mtu = 1200
+                }
+            }
+            // An assigned sequence is immutable. Splitting it could duplicate a
+            // suffix if the first copy arrived and only its ACK was lost.
+            c.slots[i].fast = false
+            c.slots[i].retries += 1
+            c.emit(now_ns, if slot.len == 0 { FIN } else { DATA }, seq, mut out)
+            if slot.probe && c.probing && expired { pad_probe(mut out) }
+            copy_to(c.tx, mut out, offset, slot.len)
+            return true
+        }
+        offset += slot.len
+    }
+    let n = c.allowance()
+    if c.count < 64 && (n > 0 || c.can_fin()) {
+        if c.count == 0 {
+            c.deadline = after(now_ns, c.cc.rto)
+            c.attempts = 0
+        }
+        if n == 0 { c.fin_sent = true }
+        c.emit(now_ns, if n == 0 { FIN } else { DATA }, next, mut out)
+        let probe = c.probing && n == 1180
+        if probe { pad_probe(mut out) }
+        copy_to(c.tx, mut out, c.assigned, n)
+        c.slots[next.to_u64() % 64] = Sent { len: n, sent: now_ns, probe }
+        c.count += 1
+        c.assigned += n
+        c.flight += n
+        c.next = plus(next, 1)
+        return true
+    }
+    if due {
+        c.emit(now_ns, STATE, next, mut out)
+        return true
+    }
+    if now_ns < std.u64.MAX && ((c.blocked() && now_ns >= c.probe_at) || now_ns >= c.idle_at) {
+        // libutp keep-alive convention: request a fresh STATE with ack_nr - 1.
+        let ack = c.ack
+        c.ack = plus(ack, 65535)
+        c.emit(now_ns, STATE, next, mut out)
+        c.ack = ack
+        c.probe_at = after(now_ns, SECOND)
+        return true
+    }
+    false
+}
+
+/// Probe with a skippable extension. Dropping its padding on retransmission
+/// preserves the sequence number and byte stream even if the ACK was lost.
+priv fn pad_probe(mut out: std.bytes.Bytes) {
+    let ext = out.slice_mut(1, 2)
+    ext[0] = 255
+    out.push_byte(0)
+    out.push_byte(198)
+    out.push_bytes([0u8; 198])
+}
