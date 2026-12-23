@@ -7,3 +7,9 @@ publish = false
 [dependencies]
 librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+crypto-hash = "0.3"
+libc = "0.2"
+
+[[bin]]
+name = "rqbit-download"
+path = "src/main.rs"

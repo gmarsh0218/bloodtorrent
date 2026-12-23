@@ -23,4 +23,6 @@ async fn main() {
         .await.unwrap();
     let AddTorrentResponse::Added(_, handle) = result else { panic!("torrent not added") };
     handle.wait_until_completed().await.unwrap();
+    // Tells large.py when the last piece is in.
+    eprintln!("complete");
 }
