@@ -24,13 +24,19 @@ test "LSD shares the port, splits batches and ignores its own cookie" {
         let hashes = [[7u8; 20]; 32]
         for i in 0..32 { hashes[i][0] = i.to_u8() }
         assert a.announce(43123, hashes) == 32
+        let poller = std.sys.Poll.open()?
+        defer { let _ = std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register_fd(mut poller, b.fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
         let seen: u64 = 0
-        for _ in 0..50 {
-            for (hash, addr) in b.receive(4) {
+        while seen < 32 {
+            let batch = b.receive(4)
+            for (hash, addr) in batch {
                 if hash[1] == 7 && addr == std.sys.SocketAddr.localhost(43123) { seen += 1 }
             }
-            if seen == 32 { break }
-            std.sys.Clock.sleep(std.time.millis(10))
+            if !batch.is_empty() { continue }
+            events.clear()
+            if std.sys.Poll.wait(mut poller, mut events, .Some(500_000_000))? == 0 { break }
         }
         assert seen == 32
         for (hash, _) in a.receive(4) { assert hash != hashes[0] }

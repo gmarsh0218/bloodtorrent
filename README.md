@@ -13,7 +13,7 @@ Blood is pre-alpha, so treat this as an experiment, not as software to trust wit
 
 ## Use
 
-Needs Linux, Blood v0.0.19, Clang 16 or newer, and OpenSSL 3 with its headers (`libssl-dev`).
+Needs Linux, Blood v0.0.21, Clang 16 or newer, and OpenSSL 3 with its headers (`libssl-dev`).
 
 ```sh
 blood pkg fetch

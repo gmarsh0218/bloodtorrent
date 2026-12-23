@@ -9,7 +9,7 @@ An engineering blueprint for building a modern, high-throughput BitTorrent engin
 Tick an item only when it works and its tests pass. Phase details and exit gates are in [section 6](#6-toolchain-setup--phased-implementation-roadmap).
 
 ### Phase 0: Bootstrap
-- [x] Blood `v0.0.19` and Clang installed in the `bloodtorrent` WSL2 distro
+- [x] Blood `v0.0.21` and Clang installed in the `bloodtorrent` WSL2 distro
 - [x] Throwaway project passes check, lint, test, build and run
 - [x] `workspace.blood` and skeleton packages with strict `caps`
 - [ ] CI runs check, lint and test (workflow written; not run on GitHub yet)
@@ -187,7 +187,7 @@ bloodtorrent/
 
 ```blood
 Workspace {
-    toolchain: "0.0.19"
+    toolchain: "0.0.21"
     members: [
         "pkg/*",
         "apps/*",

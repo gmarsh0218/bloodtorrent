@@ -31,7 +31,7 @@ response fails with `Truncated`.
 
 ## Dependencies
 
-Build with Blood 0.0.19, Clang and OpenSSL 3 development files (Ubuntu
+Build with Blood 0.0.21, Clang and OpenSSL 3 development files (Ubuntu
 `libssl-dev`). Runtime needs libc, `libssl.so.3`, `libcrypto.so.3` (Ubuntu 24.04
 `libssl3t64`) and `ca-certificates` for system trust. The native code runs with
 process privileges. It has not been independently audited.
