@@ -26,7 +26,7 @@ pub struct Handshake { pub reserved: [u8; 8], pub info_hash: [u8; 20], pub peer_
 @derive(Copy, Eq, Show)
 pub struct Span { pub start: u64, pub end: u64 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub struct BlockReq { pub piece: u32, pub begin: u32, pub len: u32 }
 
 /// `Unknown` is a well-framed message of a type this codec does not recognize; skip it.

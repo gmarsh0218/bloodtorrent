@@ -1,0 +1,29 @@
+namespace bt.engine
+
+test "the extension handshake limits requests even before magnet metadata arrives" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Env.seed(11)
+        let m = bare_torrent(false)?
+        for magnet in [false, true] {
+            let c = client("/leech", m, false, magnet, false)?
+            defer Client.close(move c)
+            let peer = c.engine.next_id
+            assert c.engine.add_conn(NO_FD, .None, Phase.Open, 0)
+            c.engine.conns[0].ext.on = true
+            if !magnet { c.engine.apply(c.q, bt.core.Event.Joined { peer, fast: false }, []) }
+            bt.wire.push_bitfield(mut c.engine.conns[0].rx, [240u8])
+            bt.wire.push_extended(mut c.engine.conns[0].rx, 0, "d1:mde4:reqqi2ee")
+            bt.wire.push_extended(mut c.engine.conns[0].rx, 0, "d1:mdee")
+            bt.wire.push_unchoke(mut c.engine.conns[0].rx)
+            c.engine.read_messages(c.q, peer)
+            if magnet { c.engine.begin(c.q, m, [false, false, false, false]) }
+            let requests: u64 = 0
+            while !c.engine.conns[0].tx.is_empty() {
+                let .Frame { msg, consumed } = bt.wire.decode(c.engine.conns[0].tx, 1024)? else { fail std.NotFound {} }
+                if msg is .Request { .. } { requests += 1 }
+                c.engine.conns[0].tx.consume(consumed)
+            }
+            assert requests == 2
+        }
+    }
+}

@@ -53,8 +53,10 @@ def watch(pipe, box, log):
 
 
 def trial(name, args, layout, peers, torrent):
-    swarm = subprocess.Popen([SWARM, "serve", layout, str(args.piece), torrent, str(peers), str(args.sources or peers),
-                              str(args.rate)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    serve = [SWARM, "serve", layout, str(args.piece), torrent, str(peers), str(args.sources or peers), str(args.rate)]
+    if args.reqq is not None:
+        serve.append(str(args.reqq))
+    swarm = subprocess.Popen(serve, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     dest = Path(tempfile.mkdtemp(dir=args.out))
     try:
         endpoints = swarm.stdout.readline().split()
@@ -141,6 +143,7 @@ if __name__ == "__main__":
     parser.add_argument("--peers", type=int, nargs="+", default=[1, 8, 32])
     parser.add_argument("--sources", type=int, default=0, help="peers holding each piece (default: all of them)")
     parser.add_argument("--rate", type=float, default=0, help="upload limit of each connection in MiB/s")
+    parser.add_argument("--reqq", type=int, help="advertise a BEP 10 request queue (default: no extensions)")
     parser.add_argument("--clients", nargs="+", default=list(CLIENTS))
     parser.add_argument("--build", action="append", default=[], metavar="NAME=PATH", help="another bt binary to compare")
     parser.add_argument("--rounds", type=int, default=3)
@@ -150,6 +153,10 @@ if __name__ == "__main__":
     parser.add_argument("--profile", default="loopback")
     parser.add_argument("--trials", type=Path, help="append every trial to this CSV")
     args = parser.parse_args()
+    if args.reqq is not None:
+        if not 0 <= args.reqq < 2**32:
+            parser.error("--reqq must fit in a u32")
+        args.profile += f"-reqq{args.reqq}"
     for build in args.build:
         name, _, path = build.partition("=")
         CLIENTS[name] = Path(path).resolve()

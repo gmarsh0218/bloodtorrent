@@ -2,7 +2,7 @@
 //! computed instead of stored, so neither the disk nor an event loop on this side limits the client.
 //!
 //! swarm-peers make LAYOUT PIECE_KIB OUT.torrent
-//! swarm-peers serve LAYOUT PIECE_KIB OUT.torrent PEERS SOURCES RATE_MIB   (until stdin closes)
+//! swarm-peers serve LAYOUT PIECE_KIB OUT.torrent PEERS SOURCES RATE_MIB [REQQ]   (until stdin closes)
 //! swarm-peers verify LAYOUT DIR
 //!
 //! LAYOUT lists file sizes in MiB, such as `4096` or `8x1024` or `700,3x0.5`.
@@ -119,6 +119,7 @@ struct Peer {
     peers: u64,
     sources: u64,
     rate: f64,
+    reqq: Option<u32>,
     digest: Vec<u8>,
     sent: AtomicU64,
     repeat: AtomicU64,
@@ -149,11 +150,22 @@ impl Peer {
             bits[(i / 8) as usize] |= 128 >> (i % 8);
         }
         let mut out = b"\x13BitTorrent protocol\0\0\0\0\0\0\0\0".to_vec();
+        // BEP 10 uses bit 20 from the end of the reserved bytes. Keep the old handshake by default.
+        if self.reqq.is_some() {
+            out[25] |= 0x10;
+        }
         out.extend(&self.digest);
         out.extend(format!("-BN0001-{:012}", self.index).bytes());
         out.extend((bits.len() as u32 + 1).to_be_bytes());
         out.push(5);
         out.extend(bits);
+        if let Some(reqq) = self.reqq.filter(|_| hello[25] & 0x10 != 0) {
+            // Extended message, handshake id zero, no extension messages of our own.
+            let payload = format!("d1:mde4:reqqi{reqq}ee");
+            out.extend((payload.len() as u32 + 2).to_be_bytes());
+            out.extend([20, 0]);
+            out.extend(payload.bytes());
+        }
         out.extend([0, 0, 0, 1, 1]);
         stream.write_all(&out)?;
 
@@ -253,7 +265,7 @@ impl Peer {
     }
 }
 
-fn serve(payload: Payload, piece: u64, torrent: &Path, peers: u64, sources: u64, rate: f64) {
+fn serve(payload: Payload, piece: u64, torrent: &Path, peers: u64, sources: u64, rate: f64, reqq: Option<u32>) {
     let payload = Arc::new(payload);
     let digest = fs::read(torrent.with_extension("hash")).unwrap();
     let seen: Arc<Vec<AtomicU8>> = Arc::new((0..payload.total.div_ceil(piece) * piece.div_ceil(BLOCK)).map(|_| AtomicU8::new(0)).collect());
@@ -268,6 +280,7 @@ fn serve(payload: Payload, piece: u64, torrent: &Path, peers: u64, sources: u64,
             peers,
             sources: sources.min(peers),
             rate: rate * 1048576.0,
+            reqq,
             digest: digest.clone(),
             sent: AtomicU64::new(0),
             repeat: AtomicU64::new(0),
@@ -341,7 +354,8 @@ fn main() {
         "make" => make(&payload, piece(2), Path::new(&args[3])),
         "serve" => {
             let number = |i: usize| args[i].parse().unwrap();
-            serve(payload, piece(2), Path::new(&args[3]), number(4), number(5), args[6].parse().unwrap())
+            let reqq = args.get(7).map(|n| n.parse().expect("reqq must be a u32"));
+            serve(payload, piece(2), Path::new(&args[3]), number(4), number(5), args[6].parse().unwrap(), reqq)
         }
         "verify" => verify(&payload, Path::new(&args[2])),
         other => panic!("unknown command {other}"),

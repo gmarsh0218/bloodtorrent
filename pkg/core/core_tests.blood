@@ -88,6 +88,28 @@ test "endgame asks a second peer for the same blocks and cancels the loser" {
     assert t.cancelled_bytes() == 16384 && t.duplicate_bytes() == 16384
 }
 
+test "a shallow peer can take the tail of a deep queue in endgame" {
+    let size = MAX_PIPELINE * bt.wire.BLOCK_LEN
+    let t = Torrent.new(Config { piece_length: size, total_length: size, seed: 1 }, [false])
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    t.step(T0, Event.RequestLimit { peer: 1, reqq: std.u32.MAX }, mut out)
+    t.peers[0].pipeline = MAX_PIPELINE
+    t.step(T0, Event.Unchoked { peer: 1 }, mut out)
+    assert t.picker.is_endgame()
+    let last = t.picker.block(0, MAX_PIPELINE - 1)
+    t.step(T0, Event.Joined { peer: 2, fast: true }, mut out)
+    t.step(T0, Event.RequestLimit { peer: 2, reqq: 1 }, mut out)
+    t.step(T0, Event.HaveAll { peer: 2 }, mut out)
+    t.step(T0, Event.Unchoked { peer: 2 }, mut out)
+    assert requests(out, 2) == [last]
+    out.clear()
+    t.step(T0 + SECOND / 10, Event.Block { peer: 2, req: last }, mut out)
+    assert out.contains(Action.SendCancel { peer: 1, req: last })
+    assert !t.peers[0].in_flight.contains(last)
+    assert t.peers[0].in_flight.len() == MAX_PIPELINE - 1 && t.peers[1].in_flight.len() == 1
+}
+
 test "endgame leaves blocks with a peer about to deliver them, and takes the newest from a slow one" {
     for pace in [SECOND / 1000, SECOND / 10] {
         let t = small(16)
@@ -98,8 +120,8 @@ test "endgame leaves blocks with a peer about to deliver them, and takes the new
         let now = T0 + SECOND / 10
         answer(mut t, 2, 1, now, mut out)
         t.peers[1].pace_ns = pace
-        let newest = t.peers[1].in_flight[0]
-        for r in t.peers[1].in_flight { if r.seq > newest.seq { newest = r } }
+        let newest = t.peers[1].in_flight.values_view()[0]
+        for r in t.peers[1].in_flight.values_view() { if r.seq > newest.seq { newest = r } }
         out.clear()
         answer(mut t, 1, 15, now, mut out)
         // Peer 2 has 15 blocks to go: 100 ms at the quicker pace, no longer than peer 1 needs for one.
@@ -143,7 +165,7 @@ test "blocks that time out go to a peer that answers, not back to the one that d
     join_seed(mut t, 1, 1, mut out)
     join_seed(mut t, 2, 1, mut out)
     // As if peer 2 were too slow for the endgame to try it.
-    for r in t.peers[1].in_flight { t.picker.release(r.req) }
+    for r in t.peers[1].in_flight.values_view() { t.picker.release(r.req) }
     t.peers[1].in_flight.clear()
     t.peers[1].delivered = 1
     t.peers[1].quickest_ns = SECOND
@@ -268,8 +290,8 @@ test "malformed piece claims and impossible requests disconnect" {
 priv fn answer(mut t: Torrent, peer: u64, n: u64, now: u64, mut out: Vec<Action>) {
     let i = find_peer(t, peer) ?? 0
     for _ in 0..n {
-        let oldest = t.peers[i].in_flight[0]
-        for r in t.peers[i].in_flight { if r.at_ns < oldest.at_ns { oldest = r } }
+        let oldest = t.peers[i].in_flight.values_view()[0]
+        for r in t.peers[i].in_flight.values_view() { if r.at_ns < oldest.at_ns { oldest = r } }
         t.step(now, Event.Block { peer, req: oldest.req }, mut out)
     }
 }
@@ -295,7 +317,7 @@ test "the pipeline follows what the path holds, not the queue in front of it" {
         now += SECOND / 10
         answer(mut t, 1, t.peers[0].in_flight.len(), now, mut out)
     }
-    assert t.peers[0].pipeline == MAX_PIPELINE
+    assert t.peers[0].pipeline == DEFAULT_PIPELINE
     // One block every 10 ms: the path holds ten at most, so the rest of the pipeline is queue.
     let u = small(2000)
     join_seed(mut u, 1, 2000, mut out)
@@ -305,6 +327,52 @@ test "the pipeline follows what the path holds, not the queue in front of it" {
         now += SECOND / 100
     }
     assert u.peers[0].pipeline == EARLY_PIPELINE
+}
+
+test "a peer's request queue bounds initial, prompt, tick and backlogged refills" {
+    let t = Torrent.new(Config { piece_length: 32768, total_length: 400 * 32768, seed: 1, max_buffered: 40 * 32768 }, flags(400, false))
+    let out: Vec<Action> = []
+    t.step(T0, Event.Joined { peer: 1, fast: false }, mut out)
+    t.step(T0, Event.RequestLimit { peer: 1, reqq: 3 }, mut out)
+    t.step(T0, Event.Bitfield { peer: 1, bits: full_bits(400) }, mut out)
+    t.step(T0, Event.Unchoked { peer: 1 }, mut out)
+    assert requests(out, 1).len() == 3
+    let now = T0
+    while !t.picker.is_backed_up() {
+        now += SECOND / 10
+        answer(mut t, 1, 1, now, mut out)
+        t.step(now, Event.Tick, mut out)
+        assert t.peers[0].in_flight.len() == 3
+    }
+}
+
+test "a smaller queue drains outstanding requests before refilling" {
+    let t = small(400)
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 400, mut out)
+    t.step(T0, Event.RequestLimit { peer: 1, reqq: 1 }, mut out)
+    out.clear()
+    answer(mut t, 1, MIN_PIPELINE - 1, T0 + SECOND / 10, mut out)
+    assert requests(out, 1).is_empty()
+    answer(mut t, 1, 1, T0 + SECOND / 10, mut out)
+    assert requests(out, 1).len() == 1
+}
+
+test "the peer's queue can lift the default, but only as far as the local ceiling" {
+    for (reqq, limit) in [(0u32, DEFAULT_PIPELINE), (900u32, 900u64), (std.u32.MAX, MAX_PIPELINE)] {
+        let t = Torrent.new(Config { piece_length: 67108864, total_length: 2 * 67108864, seed: 1 }, flags(2, false))
+        let out: Vec<Action> = []
+        join_seed(mut t, 1, 2, mut out)
+        t.step(T0, Event.RequestLimit { peer: 1, reqq }, mut out)
+        let now = T0
+        for _ in 0..7 {
+            now += SECOND / 10
+            answer(mut t, 1, t.peers[0].in_flight.len(), now, mut out)
+        }
+        assert t.peers[0].in_flight.len() == limit
+        t.step(now, Event.Tick, mut out)
+        assert t.peers[0].in_flight.len() == limit
+    }
 }
 
 test "a disk that falls behind shrinks the pipeline until it catches up" {
@@ -344,7 +412,7 @@ test "the choker keeps to its slots, rewards the best uploaders and rotates the 
         for peer in 8u64..11 {
             let i = find_peer(t, peer) ?? 0
             for _ in 0..3 {
-                let req = t.peers[i].in_flight[0].req
+                let req = t.peers[i].in_flight.keys_view()[0]
                 t.step(now, Event.Block { peer, req }, mut out)
             }
         }
@@ -399,7 +467,7 @@ priv fn consistent(t: Torrent) -> bool {
         let received: u64 = 0
         for b in 0..a.from.len() {
             let asked: u32 = 0
-            for p in t.peers { if find_request(p.in_flight, t.picker.block(a.piece, b)).is_some() { asked += 1 } }
+            for p in t.peers { if p.in_flight.contains(t.picker.block(a.piece, b)) { asked += 1 } }
             if asked != a.asked[b] { return false }
             if a.from[b] != NO_PEER { received += 1 } else if asked == 0 { idle += 1 }
         }
@@ -435,14 +503,14 @@ priv fn random_event(mut tape: std.Tape, t: Torrent) -> Event {
         14 => if tape.pick(4) == 0 { Event.HaveNone { peer } } else { Event.HaveAll { peer } },
         15 => {
             if find_peer(t, peer) is .Some(i) {
-                if !t.peers[i].in_flight.is_empty() { return Event.Rejected { peer, req: t.peers[i].in_flight[0].req } }
+                if !t.peers[i].in_flight.is_empty() { return Event.Rejected { peer, req: t.peers[i].in_flight.keys_view()[0] } }
             }
             Event.Rejected { peer, req }
         }
         _ => {
             // Mostly answer real requests, so runs get past the first piece.
             if find_peer(t, peer) is .Some(i) {
-                if !t.peers[i].in_flight.is_empty() { return Event.Block { peer, req: t.peers[i].in_flight[0].req } }
+                if !t.peers[i].in_flight.is_empty() { return Event.Block { peer, req: t.peers[i].in_flight.keys_view()[0] } }
             }
             Event.Tick
         }

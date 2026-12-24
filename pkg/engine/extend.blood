@@ -52,7 +52,12 @@ fn Engine.on_extended(mut e: Engine, q: Queues, peer: u64, id: u8, payload: [u8]
     if !e.conns[i].ext.on { return }
     if id == 0 {
         let .Ok(theirs) = (try bt.wire.decode_ext_handshake(payload)) else { return }
+        // Later handshakes may omit reqq. Keep it for a magnet's eventual join.
+        if theirs.reqq == 0 { theirs.reqq = e.conns[i].ext.theirs.reqq }
         e.conns[i].ext.theirs = theirs
+        if e.fetch.is_none() && theirs.reqq != 0 {
+            e.apply(q, bt.core.Event.RequestLimit { peer, reqq: theirs.reqq }, [])
+        }
         if e.fetch is .Some(_) && theirs.ut_metadata != 0 {
             e.with_fetch { mut f => let _ = f.offer(peer, theirs.metadata_size.to_u64()) }
             e.ask_metadata(i, std.sys.Clock.now())

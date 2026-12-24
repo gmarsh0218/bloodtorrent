@@ -73,7 +73,7 @@ test "timeout slows the pipeline, sixty silent seconds cost a regular slot until
     let now = T0 + 60 * SECOND
     t.step(now, Event.Tick, mut out)
     assert t.peers[0].snubbed && (t.peers[0].am_choking || t.optimistic == 0)
-    let req = t.peers[0].in_flight[0].req
+    let req = t.peers[0].in_flight.keys_view()[0]
     t.step(now, Event.Block { peer: 0, req }, mut out)
     t.step(now + CHOKE_INTERVAL, Event.Tick, mut out)
     assert !t.peers[0].snubbed && !t.peers[0].am_choking && t.optimistic != 0

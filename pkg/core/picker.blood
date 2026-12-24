@@ -337,13 +337,6 @@ priv fn drop_at<T>(mut v: Vec<T>, i: u64) {
     v.truncate(last)
 }
 
-priv fn find_request(list: [InFlight], req: bt.wire.BlockReq) -> Option<u64> {
-    for i in 0..list.len() {
-        if list[i].req == req { return .Some(i) }
-    }
-    .None
-}
-
 /// SplitMix64: cheap, seeded, and good enough for tie-breaking. Not for secrets.
 @derive(Copy)
 struct Rng { state: u64 }

@@ -20,10 +20,27 @@ test "warm Have, Block with pipeline refill, Requested and Uploaded allocate not
     assert out == [Action.Upload { peer: 2, req }]
     warm_step(mut t, Event.Uploaded { peer: 2, bytes: 16384 }, mut out)
     assert t.peers[1].up_bytes == 16384
-    let first = t.peers[0].in_flight[0].req
+    let first = t.peers[0].in_flight.keys_view()[0]
     t.step(T0, Event.Block { peer: 1, req: first }, mut out)
     t.step(T0, Event.Verified { piece: first.piece.to_u64(), ok: true }, mut out)
-    let next = t.peers[0].in_flight[0].req
+    let next = t.peers[0].in_flight.keys_view()[0]
     warm_step(mut t, Event.Block { peer: 1, req: next }, mut out)
     assert out.contains(Action.KeepBlock { req: next }) && requests(out, 1).len() == 1
+}
+
+test "a full deep queue can take out-of-order blocks and refill without allocating" {
+    let size: u64 = 3 * MAX_PIPELINE * bt.wire.BLOCK_LEN
+    let t = Torrent.new(Config { piece_length: size, total_length: size, seed: 1 }, [false])
+    let out: Vec<Action> = []
+    join_seed(mut t, 1, 1, mut out)
+    t.step(T0, Event.RequestLimit { peer: 1, reqq: std.u32.MAX }, mut out)
+    t.peers[0].pipeline = MAX_PIPELINE
+    t.step(T0, Event.Unchoked { peer: 1 }, mut out)
+    assert t.peers[0].in_flight.len() == MAX_PIPELINE
+    for i in 0..MAX_PIPELINE {
+        let req = t.peers[0].in_flight.keys_view()[i]
+        warm_step(mut t, Event.Block { peer: 1, req }, mut out)
+        assert out.contains(Action.KeepBlock { req })
+        assert t.peers[0].in_flight.len() == MAX_PIPELINE
+    }
 }
