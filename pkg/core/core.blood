@@ -18,8 +18,9 @@ const PROMPT: u64 = SECOND
 const DEFAULT_PIPELINE: u64 = 250
 /// 32 MiB at 16 KiB per request, enough for 2 Gbit/s at 100 ms with room to spare.
 const MAX_PIPELINE: u64 = 2048
-/// Blocks that the queues of all peers may add up to, beyond what their paths hold: 64 MiB.
-const QUEUED: u64 = 4096
+/// Blocks that the queues of all peers may add up to, beyond what their paths hold: 32 MiB. Twice
+/// that was no faster and took more memory; half lost speed to one path with loss.
+const QUEUED: u64 = 2048
 /// Duplicates asked of a peer at once. Each block it delivers brings a chance to ask for more.
 const DUPLICATES: u64 = 4
 /// What to expect of a peer that has not delivered anything yet.
