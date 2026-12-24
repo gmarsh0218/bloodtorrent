@@ -1,0 +1,906 @@
+suite,input,client,unit,round,value
+decode,Fedora 30,bloodtorrent,us/op,0,0.16765
+decode,Fedora 30,bloodtorrent,us/op,1,0.17145
+decode,Fedora 30,bloodtorrent,us/op,2,0.17231
+decode,Fedora 30,bloodtorrent,us/op,3,0.17864
+decode,Fedora 30,bloodtorrent,us/op,4,0.18916
+decode,Fedora 30,libtorrent,us/op,0,0.27992
+decode,Fedora 30,libtorrent,us/op,1,0.26915
+decode,Fedora 30,libtorrent,us/op,2,0.26623
+decode,Fedora 30,libtorrent,us/op,3,0.27032
+decode,Fedora 30,libtorrent,us/op,4,0.30283
+decode,Fedora 30,rqbit,us/op,0,0.4388
+decode,Fedora 30,rqbit,us/op,1,0.4481
+decode,Fedora 30,rqbit,us/op,2,0.50602
+decode,Fedora 30,rqbit,us/op,3,0.45251
+decode,Fedora 30,rqbit,us/op,4,0.48349
+decode,Fedora 30,lt-python,us/op,0,157.92
+decode,Fedora 30,lt-python,us/op,1,175.93
+decode,Fedora 30,lt-python,us/op,2,160.94
+decode,Fedora 30,lt-python,us/op,3,159.19
+decode,Fedora 30,lt-python,us/op,4,172.04
+decode,Fedora 30,bencodepy,us/op,0,10.328
+decode,Fedora 30,bencodepy,us/op,1,10.744
+decode,Fedora 30,bencodepy,us/op,2,10.449
+decode,Fedora 30,bencodepy,us/op,3,10.348
+decode,Fedora 30,bencodepy,us/op,4,10.472
+decode,Fedora 30,blood-0.0.19,us/op,0,0.18216
+decode,Fedora 30,blood-0.0.19,us/op,1,0.18202
+decode,Fedora 30,blood-0.0.19,us/op,2,0.19157
+decode,Fedora 30,blood-0.0.19,us/op,3,0.18818
+decode,Fedora 30,blood-0.0.19,us/op,4,0.20209
+parse,Fedora 30,bloodtorrent,us/op,0,66.662
+parse,Fedora 30,bloodtorrent,us/op,1,76.66
+parse,Fedora 30,bloodtorrent,us/op,2,64.591
+parse,Fedora 30,bloodtorrent,us/op,3,66.044
+parse,Fedora 30,bloodtorrent,us/op,4,65.122
+parse,Fedora 30,libtorrent,us/op,0,136.56
+parse,Fedora 30,libtorrent,us/op,1,133.04
+parse,Fedora 30,libtorrent,us/op,2,130.2
+parse,Fedora 30,libtorrent,us/op,3,135.7
+parse,Fedora 30,libtorrent,us/op,4,131.17
+parse,Fedora 30,rqbit,us/op,0,62.324
+parse,Fedora 30,rqbit,us/op,1,62.054
+parse,Fedora 30,rqbit,us/op,2,62.391
+parse,Fedora 30,rqbit,us/op,3,61.821
+parse,Fedora 30,rqbit,us/op,4,62.183
+parse,Fedora 30,lt-python,us/op,0,263.32
+parse,Fedora 30,lt-python,us/op,1,260.02
+parse,Fedora 30,lt-python,us/op,2,264.01
+parse,Fedora 30,lt-python,us/op,3,252.66
+parse,Fedora 30,lt-python,us/op,4,262.6
+parse,Fedora 30,blood-0.0.19,us/op,0,66.401
+parse,Fedora 30,blood-0.0.19,us/op,1,66.209
+parse,Fedora 30,blood-0.0.19,us/op,2,64.472
+parse,Fedora 30,blood-0.0.19,us/op,3,65.623
+parse,Fedora 30,blood-0.0.19,us/op,4,65.078
+decode,Ubuntu 20.04.1,bloodtorrent,us/op,0,0.18464
+decode,Ubuntu 20.04.1,bloodtorrent,us/op,1,0.18318
+decode,Ubuntu 20.04.1,bloodtorrent,us/op,2,0.18148
+decode,Ubuntu 20.04.1,bloodtorrent,us/op,3,0.17388
+decode,Ubuntu 20.04.1,bloodtorrent,us/op,4,0.19007
+decode,Ubuntu 20.04.1,libtorrent,us/op,0,0.278
+decode,Ubuntu 20.04.1,libtorrent,us/op,1,0.26232
+decode,Ubuntu 20.04.1,libtorrent,us/op,2,0.26962
+decode,Ubuntu 20.04.1,libtorrent,us/op,3,0.26915
+decode,Ubuntu 20.04.1,libtorrent,us/op,4,0.27826
+decode,Ubuntu 20.04.1,rqbit,us/op,0,0.49158
+decode,Ubuntu 20.04.1,rqbit,us/op,1,0.49281
+decode,Ubuntu 20.04.1,rqbit,us/op,2,0.50039
+decode,Ubuntu 20.04.1,rqbit,us/op,3,0.50082
+decode,Ubuntu 20.04.1,rqbit,us/op,4,0.51067
+decode,Ubuntu 20.04.1,lt-python,us/op,0,67.768
+decode,Ubuntu 20.04.1,lt-python,us/op,1,65.201
+decode,Ubuntu 20.04.1,lt-python,us/op,2,74.992
+decode,Ubuntu 20.04.1,lt-python,us/op,3,71.672
+decode,Ubuntu 20.04.1,lt-python,us/op,4,66.662
+decode,Ubuntu 20.04.1,bencodepy,us/op,0,9.8937
+decode,Ubuntu 20.04.1,bencodepy,us/op,1,9.947
+decode,Ubuntu 20.04.1,bencodepy,us/op,2,9.8969
+decode,Ubuntu 20.04.1,bencodepy,us/op,3,10.211
+decode,Ubuntu 20.04.1,bencodepy,us/op,4,11.919
+decode,Ubuntu 20.04.1,blood-0.0.19,us/op,0,0.18592
+decode,Ubuntu 20.04.1,blood-0.0.19,us/op,1,0.19197
+decode,Ubuntu 20.04.1,blood-0.0.19,us/op,2,0.18606
+decode,Ubuntu 20.04.1,blood-0.0.19,us/op,3,0.18728
+decode,Ubuntu 20.04.1,blood-0.0.19,us/op,4,0.18412
+parse,Ubuntu 20.04.1,bloodtorrent,us/op,0,32.994
+parse,Ubuntu 20.04.1,bloodtorrent,us/op,1,32.464
+parse,Ubuntu 20.04.1,bloodtorrent,us/op,2,32.278
+parse,Ubuntu 20.04.1,bloodtorrent,us/op,3,31.781
+parse,Ubuntu 20.04.1,bloodtorrent,us/op,4,32.244
+parse,Ubuntu 20.04.1,libtorrent,us/op,0,66.88
+parse,Ubuntu 20.04.1,libtorrent,us/op,1,65.96
+parse,Ubuntu 20.04.1,libtorrent,us/op,2,66.145
+parse,Ubuntu 20.04.1,libtorrent,us/op,3,65.248
+parse,Ubuntu 20.04.1,libtorrent,us/op,4,64.91
+parse,Ubuntu 20.04.1,rqbit,us/op,0,31.32
+parse,Ubuntu 20.04.1,rqbit,us/op,1,31.381
+parse,Ubuntu 20.04.1,rqbit,us/op,2,31.141
+parse,Ubuntu 20.04.1,rqbit,us/op,3,30.688
+parse,Ubuntu 20.04.1,rqbit,us/op,4,30.978
+parse,Ubuntu 20.04.1,lt-python,us/op,0,70.157
+parse,Ubuntu 20.04.1,lt-python,us/op,1,70.498
+parse,Ubuntu 20.04.1,lt-python,us/op,2,69.851
+parse,Ubuntu 20.04.1,lt-python,us/op,3,69.212
+parse,Ubuntu 20.04.1,lt-python,us/op,4,71.293
+parse,Ubuntu 20.04.1,blood-0.0.19,us/op,0,32.652
+parse,Ubuntu 20.04.1,blood-0.0.19,us/op,1,33.058
+parse,Ubuntu 20.04.1,blood-0.0.19,us/op,2,32.731
+parse,Ubuntu 20.04.1,blood-0.0.19,us/op,3,31.782
+parse,Ubuntu 20.04.1,blood-0.0.19,us/op,4,33.022
+decode,TorA,bloodtorrent,us/op,0,0.15336
+decode,TorA,bloodtorrent,us/op,1,0.16152
+decode,TorA,bloodtorrent,us/op,2,0.15486
+decode,TorA,bloodtorrent,us/op,3,0.15206
+decode,TorA,bloodtorrent,us/op,4,0.13959
+decode,TorA,libtorrent,us/op,0,0.25309
+decode,TorA,libtorrent,us/op,1,0.26131
+decode,TorA,libtorrent,us/op,2,0.24648
+decode,TorA,libtorrent,us/op,3,0.22115
+decode,TorA,libtorrent,us/op,4,0.23359
+decode,TorA,rqbit,us/op,0,0.42483
+decode,TorA,rqbit,us/op,1,0.42824
+decode,TorA,rqbit,us/op,2,0.46671
+decode,TorA,rqbit,us/op,3,0.39208
+decode,TorA,rqbit,us/op,4,0.3931
+decode,TorA,lt-python,us/op,0,3.5849
+decode,TorA,lt-python,us/op,1,2.9855
+decode,TorA,lt-python,us/op,2,2.9122
+decode,TorA,lt-python,us/op,3,2.8839
+decode,TorA,lt-python,us/op,4,2.8672
+decode,TorA,bencodepy,us/op,0,9.4508
+decode,TorA,bencodepy,us/op,1,11.104
+decode,TorA,bencodepy,us/op,2,7.9148
+decode,TorA,bencodepy,us/op,3,8.0344
+decode,TorA,bencodepy,us/op,4,7.2553
+decode,TorA,blood-0.0.19,us/op,0,0.16012
+decode,TorA,blood-0.0.19,us/op,1,0.18242
+decode,TorA,blood-0.0.19,us/op,2,0.15765
+decode,TorA,blood-0.0.19,us/op,3,0.1563
+decode,TorA,blood-0.0.19,us/op,4,0.14406
+encode,TorA,bloodtorrent,us/op,0,0.44738
+encode,TorA,bloodtorrent,us/op,1,0.4861
+encode,TorA,bloodtorrent,us/op,2,0.48249
+encode,TorA,bloodtorrent,us/op,3,0.485
+encode,TorA,bloodtorrent,us/op,4,0.49414
+encode,TorA,libtorrent,us/op,0,16.727
+encode,TorA,libtorrent,us/op,1,16.881
+encode,TorA,libtorrent,us/op,2,17.494
+encode,TorA,libtorrent,us/op,3,17.774
+encode,TorA,libtorrent,us/op,4,18.977
+encode,TorA,rqbit,us/op,0,2.0785
+encode,TorA,rqbit,us/op,1,2.1819
+encode,TorA,rqbit,us/op,2,2.2728
+encode,TorA,rqbit,us/op,3,2.2299
+encode,TorA,rqbit,us/op,4,2.3374
+encode,TorA,lt-python,us/op,0,19.805
+encode,TorA,lt-python,us/op,1,21.408
+encode,TorA,lt-python,us/op,2,21.755
+encode,TorA,lt-python,us/op,3,21.264
+encode,TorA,lt-python,us/op,4,22.262
+encode,TorA,bencodepy,us/op,0,17.674
+encode,TorA,bencodepy,us/op,1,17.177
+encode,TorA,bencodepy,us/op,2,17.075
+encode,TorA,bencodepy,us/op,3,17.689
+encode,TorA,bencodepy,us/op,4,17.532
+encode,TorA,blood-0.0.19,us/op,0,0.52714
+encode,TorA,blood-0.0.19,us/op,1,0.52675
+encode,TorA,blood-0.0.19,us/op,2,0.52394
+encode,TorA,blood-0.0.19,us/op,3,0.54667
+encode,TorA,blood-0.0.19,us/op,4,0.51573
+decode,TorB,bloodtorrent,us/op,0,0.15854
+decode,TorB,bloodtorrent,us/op,1,0.15298
+decode,TorB,bloodtorrent,us/op,2,0.15311
+decode,TorB,bloodtorrent,us/op,3,0.15844
+decode,TorB,bloodtorrent,us/op,4,0.15362
+decode,TorB,libtorrent,us/op,0,0.23147
+decode,TorB,libtorrent,us/op,1,0.23355
+decode,TorB,libtorrent,us/op,2,0.2357
+decode,TorB,libtorrent,us/op,3,0.24038
+decode,TorB,libtorrent,us/op,4,0.23246
+decode,TorB,rqbit,us/op,0,0.41727
+decode,TorB,rqbit,us/op,1,0.41508
+decode,TorB,rqbit,us/op,2,0.4187
+decode,TorB,rqbit,us/op,3,0.42544
+decode,TorB,rqbit,us/op,4,0.42699
+decode,TorB,lt-python,us/op,0,2.9611
+decode,TorB,lt-python,us/op,1,2.9212
+decode,TorB,lt-python,us/op,2,3.0794
+decode,TorB,lt-python,us/op,3,3.0626
+decode,TorB,lt-python,us/op,4,3.6749
+decode,TorB,bencodepy,us/op,0,8.2829
+decode,TorB,bencodepy,us/op,1,8.3285
+decode,TorB,bencodepy,us/op,2,8.3273
+decode,TorB,bencodepy,us/op,3,8.5895
+decode,TorB,bencodepy,us/op,4,8.1171
+decode,TorB,blood-0.0.19,us/op,0,0.16574
+decode,TorB,blood-0.0.19,us/op,1,0.17108
+decode,TorB,blood-0.0.19,us/op,2,0.16589
+decode,TorB,blood-0.0.19,us/op,3,0.16753
+decode,TorB,blood-0.0.19,us/op,4,0.17281
+encode,TorB,bloodtorrent,us/op,0,0.486
+encode,TorB,bloodtorrent,us/op,1,0.48289
+encode,TorB,bloodtorrent,us/op,2,0.48839
+encode,TorB,bloodtorrent,us/op,3,0.4836
+encode,TorB,bloodtorrent,us/op,4,0.47922
+encode,TorB,libtorrent,us/op,0,17.093
+encode,TorB,libtorrent,us/op,1,16.736
+encode,TorB,libtorrent,us/op,2,16.973
+encode,TorB,libtorrent,us/op,3,17.363
+encode,TorB,libtorrent,us/op,4,17.033
+encode,TorB,rqbit,us/op,0,2.3693
+encode,TorB,rqbit,us/op,1,2.3181
+encode,TorB,rqbit,us/op,2,2.7701
+encode,TorB,rqbit,us/op,3,2.4205
+encode,TorB,rqbit,us/op,4,2.2299
+encode,TorB,lt-python,us/op,0,21.446
+encode,TorB,lt-python,us/op,1,21.191
+encode,TorB,lt-python,us/op,2,21.803
+encode,TorB,lt-python,us/op,3,21.299
+encode,TorB,lt-python,us/op,4,21.183
+encode,TorB,bencodepy,us/op,0,17.099
+encode,TorB,bencodepy,us/op,1,17.015
+encode,TorB,bencodepy,us/op,2,18.784
+encode,TorB,bencodepy,us/op,3,17.534
+encode,TorB,bencodepy,us/op,4,16.839
+encode,TorB,blood-0.0.19,us/op,0,0.47775
+encode,TorB,blood-0.0.19,us/op,1,0.4637
+encode,TorB,blood-0.0.19,us/op,2,0.46513
+encode,TorB,blood-0.0.19,us/op,3,0.47724
+encode,TorB,blood-0.0.19,us/op,4,0.46328
+decode,TorC,bloodtorrent,us/op,0,0.13617
+decode,TorC,bloodtorrent,us/op,1,0.13307
+decode,TorC,bloodtorrent,us/op,2,0.13046
+decode,TorC,bloodtorrent,us/op,3,0.13211
+decode,TorC,bloodtorrent,us/op,4,0.13263
+decode,TorC,libtorrent,us/op,0,0.21569
+decode,TorC,libtorrent,us/op,1,0.21793
+decode,TorC,libtorrent,us/op,2,0.20582
+decode,TorC,libtorrent,us/op,3,0.20576
+decode,TorC,libtorrent,us/op,4,0.20694
+decode,TorC,rqbit,us/op,0,0.35639
+decode,TorC,rqbit,us/op,1,0.35648
+decode,TorC,rqbit,us/op,2,0.36178
+decode,TorC,rqbit,us/op,3,0.40618
+decode,TorC,rqbit,us/op,4,0.3561
+decode,TorC,lt-python,us/op,0,2.3235
+decode,TorC,lt-python,us/op,1,2.2819
+decode,TorC,lt-python,us/op,2,2.3695
+decode,TorC,lt-python,us/op,3,2.3311
+decode,TorC,lt-python,us/op,4,2.5258
+decode,TorC,bencodepy,us/op,0,6.6099
+decode,TorC,bencodepy,us/op,1,6.6255
+decode,TorC,bencodepy,us/op,2,7.4612
+decode,TorC,bencodepy,us/op,3,6.5705
+decode,TorC,bencodepy,us/op,4,6.488
+decode,TorC,blood-0.0.19,us/op,0,0.14121
+decode,TorC,blood-0.0.19,us/op,1,0.13944
+decode,TorC,blood-0.0.19,us/op,2,0.1395
+decode,TorC,blood-0.0.19,us/op,3,0.14743
+decode,TorC,blood-0.0.19,us/op,4,0.15642
+encode,TorC,bloodtorrent,us/op,0,0.36219
+encode,TorC,bloodtorrent,us/op,1,0.3376
+encode,TorC,bloodtorrent,us/op,2,0.33584
+encode,TorC,bloodtorrent,us/op,3,0.34764
+encode,TorC,bloodtorrent,us/op,4,0.33987
+encode,TorC,libtorrent,us/op,0,14.031
+encode,TorC,libtorrent,us/op,1,15.653
+encode,TorC,libtorrent,us/op,2,14.581
+encode,TorC,libtorrent,us/op,3,13.854
+encode,TorC,libtorrent,us/op,4,14.792
+encode,TorC,rqbit,us/op,0,2.1593
+encode,TorC,rqbit,us/op,1,2.2196
+encode,TorC,rqbit,us/op,2,2.6065
+encode,TorC,rqbit,us/op,3,2.2705
+encode,TorC,rqbit,us/op,4,2.0789
+encode,TorC,lt-python,us/op,0,17.838
+encode,TorC,lt-python,us/op,1,18.102
+encode,TorC,lt-python,us/op,2,18.18
+encode,TorC,lt-python,us/op,3,17.884
+encode,TorC,lt-python,us/op,4,18.127
+encode,TorC,bencodepy,us/op,0,15.129
+encode,TorC,bencodepy,us/op,1,14.731
+encode,TorC,bencodepy,us/op,2,15.466
+encode,TorC,bencodepy,us/op,3,14.546
+encode,TorC,bencodepy,us/op,4,14.766
+encode,TorC,blood-0.0.19,us/op,0,0.39235
+encode,TorC,blood-0.0.19,us/op,1,0.34756
+encode,TorC,blood-0.0.19,us/op,2,0.35537
+encode,TorC,blood-0.0.19,us/op,3,0.34621
+encode,TorC,blood-0.0.19,us/op,4,0.3782
+decode,TorD,bloodtorrent,us/op,0,0.41752
+decode,TorD,bloodtorrent,us/op,1,0.4209
+decode,TorD,bloodtorrent,us/op,2,0.41403
+decode,TorD,bloodtorrent,us/op,3,0.41316
+decode,TorD,bloodtorrent,us/op,4,0.45026
+decode,TorD,libtorrent,us/op,0,0.63104
+decode,TorD,libtorrent,us/op,1,0.63596
+decode,TorD,libtorrent,us/op,2,0.63636
+decode,TorD,libtorrent,us/op,3,0.63737
+decode,TorD,libtorrent,us/op,4,0.64409
+decode,TorD,rqbit,us/op,0,1.4286
+decode,TorD,rqbit,us/op,1,1.4004
+decode,TorD,rqbit,us/op,2,1.3812
+decode,TorD,rqbit,us/op,3,1.4223
+decode,TorD,rqbit,us/op,4,1.3995
+decode,TorD,lt-python,us/op,0,277.35
+decode,TorD,lt-python,us/op,1,277.44
+decode,TorD,lt-python,us/op,2,289.76
+decode,TorD,lt-python,us/op,3,274.49
+decode,TorD,lt-python,us/op,4,268.93
+decode,TorD,bencodepy,us/op,0,28.31
+decode,TorD,bencodepy,us/op,1,28.149
+decode,TorD,bencodepy,us/op,2,29.084
+decode,TorD,bencodepy,us/op,3,28.675
+decode,TorD,bencodepy,us/op,4,29.431
+decode,TorD,blood-0.0.19,us/op,0,0.43328
+decode,TorD,blood-0.0.19,us/op,1,0.43608
+decode,TorD,blood-0.0.19,us/op,2,0.4572
+decode,TorD,blood-0.0.19,us/op,3,0.43205
+decode,TorD,blood-0.0.19,us/op,4,0.50184
+encode,TorD,bloodtorrent,us/op,0,2.3579
+encode,TorD,bloodtorrent,us/op,1,2.3035
+encode,TorD,bloodtorrent,us/op,2,2.3144
+encode,TorD,bloodtorrent,us/op,3,2.2053
+encode,TorD,bloodtorrent,us/op,4,2.1389
+encode,TorD,libtorrent,us/op,0,260.67
+encode,TorD,libtorrent,us/op,1,265.4
+encode,TorD,libtorrent,us/op,2,264.36
+encode,TorD,libtorrent,us/op,3,255.14
+encode,TorD,libtorrent,us/op,4,248.49
+encode,TorD,rqbit,us/op,0,198.87
+encode,TorD,rqbit,us/op,1,200.59
+encode,TorD,rqbit,us/op,2,204.41
+encode,TorD,rqbit,us/op,3,183.33
+encode,TorD,rqbit,us/op,4,185.91
+encode,TorD,lt-python,us/op,0,480.52
+encode,TorD,lt-python,us/op,1,473.38
+encode,TorD,lt-python,us/op,2,461.57
+encode,TorD,lt-python,us/op,3,486.52
+encode,TorD,lt-python,us/op,4,446.5
+encode,TorD,bencodepy,us/op,0,99.172
+encode,TorD,bencodepy,us/op,1,100.08
+encode,TorD,bencodepy,us/op,2,98.576
+encode,TorD,bencodepy,us/op,3,101.98
+encode,TorD,bencodepy,us/op,4,94.144
+encode,TorD,blood-0.0.19,us/op,0,2.7509
+encode,TorD,blood-0.0.19,us/op,1,2.9528
+encode,TorD,blood-0.0.19,us/op,2,2.6801
+encode,TorD,blood-0.0.19,us/op,3,2.6644
+encode,TorD,blood-0.0.19,us/op,4,2.5594
+decode,TorE,bloodtorrent,us/op,0,0.19427
+decode,TorE,bloodtorrent,us/op,1,0.19198
+decode,TorE,bloodtorrent,us/op,2,0.19659
+decode,TorE,bloodtorrent,us/op,3,0.19166
+decode,TorE,bloodtorrent,us/op,4,0.19486
+decode,TorE,libtorrent,us/op,0,0.31258
+decode,TorE,libtorrent,us/op,1,0.30393
+decode,TorE,libtorrent,us/op,2,0.31021
+decode,TorE,libtorrent,us/op,3,0.31201
+decode,TorE,libtorrent,us/op,4,0.31363
+decode,TorE,rqbit,us/op,0,0.57903
+decode,TorE,rqbit,us/op,1,0.57308
+decode,TorE,rqbit,us/op,2,0.57161
+decode,TorE,rqbit,us/op,3,0.57029
+decode,TorE,rqbit,us/op,4,0.57144
+decode,TorE,lt-python,us/op,0,2.7691
+decode,TorE,lt-python,us/op,1,2.7125
+decode,TorE,lt-python,us/op,2,2.6829
+decode,TorE,lt-python,us/op,3,3.0472
+decode,TorE,lt-python,us/op,4,2.9896
+decode,TorE,bencodepy,us/op,0,11.488
+decode,TorE,bencodepy,us/op,1,11.076
+decode,TorE,bencodepy,us/op,2,10.947
+decode,TorE,bencodepy,us/op,3,10.835
+decode,TorE,bencodepy,us/op,4,11.137
+decode,TorE,blood-0.0.19,us/op,0,0.20966
+decode,TorE,blood-0.0.19,us/op,1,0.21183
+decode,TorE,blood-0.0.19,us/op,2,0.20987
+decode,TorE,blood-0.0.19,us/op,3,0.21255
+decode,TorE,blood-0.0.19,us/op,4,0.23274
+encode,TorE,bloodtorrent,us/op,0,0.34396
+encode,TorE,bloodtorrent,us/op,1,0.33938
+encode,TorE,bloodtorrent,us/op,2,0.34249
+encode,TorE,bloodtorrent,us/op,3,0.34277
+encode,TorE,bloodtorrent,us/op,4,0.34527
+encode,TorE,libtorrent,us/op,0,4.689
+encode,TorE,libtorrent,us/op,1,4.618
+encode,TorE,libtorrent,us/op,2,5.5225
+encode,TorE,libtorrent,us/op,3,4.6297
+encode,TorE,libtorrent,us/op,4,4.6753
+encode,TorE,rqbit,us/op,0,2.279
+encode,TorE,rqbit,us/op,1,2.1184
+encode,TorE,rqbit,us/op,2,2.0129
+encode,TorE,rqbit,us/op,3,2.1794
+encode,TorE,rqbit,us/op,4,1.9655
+encode,TorE,lt-python,us/op,0,10.155
+encode,TorE,lt-python,us/op,1,10.575
+encode,TorE,lt-python,us/op,2,10.003
+encode,TorE,lt-python,us/op,3,12.885
+encode,TorE,lt-python,us/op,4,9.8159
+encode,TorE,bencodepy,us/op,0,11.938
+encode,TorE,bencodepy,us/op,1,11.982
+encode,TorE,bencodepy,us/op,2,13.247
+encode,TorE,bencodepy,us/op,3,11.701
+encode,TorE,bencodepy,us/op,4,12.2
+encode,TorE,blood-0.0.19,us/op,0,0.37181
+encode,TorE,blood-0.0.19,us/op,1,0.37014
+encode,TorE,blood-0.0.19,us/op,2,0.37809
+encode,TorE,blood-0.0.19,us/op,3,0.37596
+encode,TorE,blood-0.0.19,us/op,4,0.39417
+decode,find_node,bloodtorrent,us/op,0,0.079431
+decode,find_node,bloodtorrent,us/op,1,0.081196
+decode,find_node,bloodtorrent,us/op,2,0.083826
+decode,find_node,bloodtorrent,us/op,3,0.088517
+decode,find_node,bloodtorrent,us/op,4,0.081427
+decode,find_node,libtorrent,us/op,0,0.1604
+decode,find_node,libtorrent,us/op,1,0.16181
+decode,find_node,libtorrent,us/op,2,0.16075
+decode,find_node,libtorrent,us/op,3,0.15918
+decode,find_node,libtorrent,us/op,4,0.1552
+decode,find_node,rqbit,us/op,0,0.24057
+decode,find_node,rqbit,us/op,1,0.24236
+decode,find_node,rqbit,us/op,2,0.24629
+decode,find_node,rqbit,us/op,3,0.23661
+decode,find_node,rqbit,us/op,4,0.24323
+decode,find_node,lt-python,us/op,0,1.08
+decode,find_node,lt-python,us/op,1,1.2111
+decode,find_node,lt-python,us/op,2,1.1445
+decode,find_node,lt-python,us/op,3,1.0536
+decode,find_node,lt-python,us/op,4,1.0772
+decode,find_node,bencodepy,us/op,0,4.4538
+decode,find_node,bencodepy,us/op,1,4.3393
+decode,find_node,bencodepy,us/op,2,5.3963
+decode,find_node,bencodepy,us/op,3,4.3656
+decode,find_node,bencodepy,us/op,4,4.2875
+decode,find_node,blood-0.0.19,us/op,0,0.087426
+decode,find_node,blood-0.0.19,us/op,1,0.086938
+decode,find_node,blood-0.0.19,us/op,2,0.087857
+decode,find_node,blood-0.0.19,us/op,3,0.084629
+decode,find_node,blood-0.0.19,us/op,4,0.084375
+encode,find_node,bloodtorrent,us/op,0,0.10516
+encode,find_node,bloodtorrent,us/op,1,0.10623
+encode,find_node,bloodtorrent,us/op,2,0.1026
+encode,find_node,bloodtorrent,us/op,3,0.10319
+encode,find_node,bloodtorrent,us/op,4,0.10388
+encode,find_node,libtorrent,us/op,0,0.14186
+encode,find_node,libtorrent,us/op,1,0.13999
+encode,find_node,libtorrent,us/op,2,0.14405
+encode,find_node,libtorrent,us/op,3,0.13931
+encode,find_node,libtorrent,us/op,4,0.14666
+encode,find_node,rqbit,us/op,0,0.68738
+encode,find_node,rqbit,us/op,1,0.71646
+encode,find_node,rqbit,us/op,2,0.72783
+encode,find_node,rqbit,us/op,3,0.70196
+encode,find_node,rqbit,us/op,4,0.73052
+encode,find_node,lt-python,us/op,0,1.8788
+encode,find_node,lt-python,us/op,1,1.9829
+encode,find_node,lt-python,us/op,2,1.8466
+encode,find_node,lt-python,us/op,3,1.9145
+encode,find_node,lt-python,us/op,4,1.9835
+encode,find_node,bencodepy,us/op,0,6.0299
+encode,find_node,bencodepy,us/op,1,5.9373
+encode,find_node,bencodepy,us/op,2,5.959
+encode,find_node,bencodepy,us/op,3,6.0601
+encode,find_node,bencodepy,us/op,4,6.0755
+encode,find_node,blood-0.0.19,us/op,0,0.11379
+encode,find_node,blood-0.0.19,us/op,1,0.11473
+encode,find_node,blood-0.0.19,us/op,2,0.11422
+encode,find_node,blood-0.0.19,us/op,3,0.11408
+encode,find_node,blood-0.0.19,us/op,4,0.11463
+decode,files 10k,bloodtorrent,us/op,0,339.65
+decode,files 10k,bloodtorrent,us/op,1,318.91
+decode,files 10k,bloodtorrent,us/op,2,307.32
+decode,files 10k,bloodtorrent,us/op,3,308.02
+decode,files 10k,bloodtorrent,us/op,4,303.28
+decode,files 10k,libtorrent,us/op,0,510.08
+decode,files 10k,libtorrent,us/op,1,508.16
+decode,files 10k,libtorrent,us/op,2,490.01
+decode,files 10k,libtorrent,us/op,3,483.46
+decode,files 10k,libtorrent,us/op,4,491.7
+decode,files 10k,rqbit,us/op,0,1174.3
+decode,files 10k,rqbit,us/op,1,1195.6
+decode,files 10k,rqbit,us/op,2,1192.6
+decode,files 10k,rqbit,us/op,3,1116.1
+decode,files 10k,rqbit,us/op,4,1091.3
+decode,files 10k,lt-python,us/op,0,6526.6
+decode,files 10k,lt-python,us/op,1,6434.5
+decode,files 10k,lt-python,us/op,2,6619.5
+decode,files 10k,lt-python,us/op,3,6111.4
+decode,files 10k,lt-python,us/op,4,6110.4
+decode,files 10k,bencodepy,us/op,0,26967
+decode,files 10k,bencodepy,us/op,1,26748
+decode,files 10k,bencodepy,us/op,2,25650
+decode,files 10k,bencodepy,us/op,3,25956
+decode,files 10k,bencodepy,us/op,4,26597
+decode,files 10k,blood-0.0.19,us/op,0,337.99
+decode,files 10k,blood-0.0.19,us/op,1,343.21
+decode,files 10k,blood-0.0.19,us/op,2,323.65
+decode,files 10k,blood-0.0.19,us/op,3,326.62
+decode,files 10k,blood-0.0.19,us/op,4,323.79
+encode,files 10k,bloodtorrent,us/op,0,399.81
+encode,files 10k,bloodtorrent,us/op,1,428.45
+encode,files 10k,bloodtorrent,us/op,2,430.15
+encode,files 10k,bloodtorrent,us/op,3,462.25
+encode,files 10k,bloodtorrent,us/op,4,427.39
+encode,files 10k,libtorrent,us/op,0,514.59
+encode,files 10k,libtorrent,us/op,1,559.7
+encode,files 10k,libtorrent,us/op,2,573.99
+encode,files 10k,libtorrent,us/op,3,559
+encode,files 10k,libtorrent,us/op,4,554.84
+encode,files 10k,rqbit,us/op,0,2303.9
+encode,files 10k,rqbit,us/op,1,2849.9
+encode,files 10k,rqbit,us/op,2,2718.3
+encode,files 10k,rqbit,us/op,3,2392
+encode,files 10k,rqbit,us/op,4,2716.3
+encode,files 10k,lt-python,us/op,0,10336
+encode,files 10k,lt-python,us/op,1,11286
+encode,files 10k,lt-python,us/op,2,11177
+encode,files 10k,lt-python,us/op,3,11081
+encode,files 10k,lt-python,us/op,4,11465
+encode,files 10k,bencodepy,us/op,0,13174
+encode,files 10k,bencodepy,us/op,1,14193
+encode,files 10k,bencodepy,us/op,2,14262
+encode,files 10k,bencodepy,us/op,3,15362
+encode,files 10k,bencodepy,us/op,4,14681
+encode,files 10k,blood-0.0.19,us/op,0,484.97
+encode,files 10k,blood-0.0.19,us/op,1,494.34
+encode,files 10k,blood-0.0.19,us/op,2,497.76
+encode,files 10k,blood-0.0.19,us/op,3,493.22
+encode,files 10k,blood-0.0.19,us/op,4,497.74
+decode,pieces 8 MiB,bloodtorrent,us/op,0,0.061672
+decode,pieces 8 MiB,bloodtorrent,us/op,1,0.058918
+decode,pieces 8 MiB,bloodtorrent,us/op,2,0.062904
+decode,pieces 8 MiB,bloodtorrent,us/op,3,0.060984
+decode,pieces 8 MiB,bloodtorrent,us/op,4,0.060081
+decode,pieces 8 MiB,libtorrent,us/op,0,0.12585
+decode,pieces 8 MiB,libtorrent,us/op,1,0.12277
+decode,pieces 8 MiB,libtorrent,us/op,2,0.1216
+decode,pieces 8 MiB,libtorrent,us/op,3,0.12181
+decode,pieces 8 MiB,libtorrent,us/op,4,0.12489
+decode,pieces 8 MiB,rqbit,us/op,0,0.14245
+decode,pieces 8 MiB,rqbit,us/op,1,0.14228
+decode,pieces 8 MiB,rqbit,us/op,2,0.14434
+decode,pieces 8 MiB,rqbit,us/op,3,0.15565
+decode,pieces 8 MiB,rqbit,us/op,4,0.14141
+decode,pieces 8 MiB,lt-python,us/op,0,11268
+decode,pieces 8 MiB,lt-python,us/op,1,11174
+decode,pieces 8 MiB,lt-python,us/op,2,11143
+decode,pieces 8 MiB,lt-python,us/op,3,11453
+decode,pieces 8 MiB,lt-python,us/op,4,10938
+decode,pieces 8 MiB,bencodepy,us/op,0,124.04
+decode,pieces 8 MiB,bencodepy,us/op,1,140.13
+decode,pieces 8 MiB,bencodepy,us/op,2,154.04
+decode,pieces 8 MiB,bencodepy,us/op,3,125.96
+decode,pieces 8 MiB,bencodepy,us/op,4,126.82
+decode,pieces 8 MiB,blood-0.0.19,us/op,0,0.063112
+decode,pieces 8 MiB,blood-0.0.19,us/op,1,0.063623
+decode,pieces 8 MiB,blood-0.0.19,us/op,2,0.064509
+decode,pieces 8 MiB,blood-0.0.19,us/op,3,0.06287
+decode,pieces 8 MiB,blood-0.0.19,us/op,4,0.065394
+encode,pieces 8 MiB,bloodtorrent,us/op,0,119.34
+encode,pieces 8 MiB,bloodtorrent,us/op,1,118.51
+encode,pieces 8 MiB,bloodtorrent,us/op,2,116.45
+encode,pieces 8 MiB,bloodtorrent,us/op,3,110.46
+encode,pieces 8 MiB,bloodtorrent,us/op,4,108.46
+encode,pieces 8 MiB,libtorrent,us/op,0,12929
+encode,pieces 8 MiB,libtorrent,us/op,1,12752
+encode,pieces 8 MiB,libtorrent,us/op,2,12435
+encode,pieces 8 MiB,libtorrent,us/op,3,12030
+encode,pieces 8 MiB,libtorrent,us/op,4,11909
+encode,pieces 8 MiB,rqbit,us/op,0,6566.4
+encode,pieces 8 MiB,rqbit,us/op,1,5321.2
+encode,pieces 8 MiB,rqbit,us/op,2,5562.8
+encode,pieces 8 MiB,rqbit,us/op,3,4888.9
+encode,pieces 8 MiB,rqbit,us/op,4,5186.2
+encode,pieces 8 MiB,lt-python,us/op,0,18834
+encode,pieces 8 MiB,lt-python,us/op,1,19092
+encode,pieces 8 MiB,lt-python,us/op,2,19115
+encode,pieces 8 MiB,lt-python,us/op,3,17229
+encode,pieces 8 MiB,lt-python,us/op,4,17668
+encode,pieces 8 MiB,bencodepy,us/op,0,2800.8
+encode,pieces 8 MiB,bencodepy,us/op,1,2801.8
+encode,pieces 8 MiB,bencodepy,us/op,2,2798.4
+encode,pieces 8 MiB,bencodepy,us/op,3,2642.8
+encode,pieces 8 MiB,bencodepy,us/op,4,2672.2
+encode,pieces 8 MiB,blood-0.0.19,us/op,0,122.31
+encode,pieces 8 MiB,blood-0.0.19,us/op,1,133.24
+encode,pieces 8 MiB,blood-0.0.19,us/op,2,121.29
+encode,pieces 8 MiB,blood-0.0.19,us/op,3,109.69
+encode,pieces 8 MiB,blood-0.0.19,us/op,4,115.51
+decode,scrape 2k,bloodtorrent,us/op,0,88.706
+decode,scrape 2k,bloodtorrent,us/op,1,92.087
+decode,scrape 2k,bloodtorrent,us/op,2,89.894
+decode,scrape 2k,bloodtorrent,us/op,3,97.616
+decode,scrape 2k,bloodtorrent,us/op,4,91.47
+decode,scrape 2k,libtorrent,us/op,0,231.08
+decode,scrape 2k,libtorrent,us/op,1,234.78
+decode,scrape 2k,libtorrent,us/op,2,237.4
+decode,scrape 2k,libtorrent,us/op,3,234.54
+decode,scrape 2k,libtorrent,us/op,4,233.51
+decode,scrape 2k,rqbit,us/op,0,342.97
+decode,scrape 2k,rqbit,us/op,1,351.72
+decode,scrape 2k,rqbit,us/op,2,339.36
+decode,scrape 2k,rqbit,us/op,3,347.26
+decode,scrape 2k,rqbit,us/op,4,344.56
+decode,scrape 2k,lt-python,us/op,0,1314.7
+decode,scrape 2k,lt-python,us/op,1,1303.8
+decode,scrape 2k,lt-python,us/op,2,1344.3
+decode,scrape 2k,lt-python,us/op,3,1335.7
+decode,scrape 2k,lt-python,us/op,4,1306.2
+decode,scrape 2k,bencodepy,us/op,0,6047.3
+decode,scrape 2k,bencodepy,us/op,1,6010.3
+decode,scrape 2k,bencodepy,us/op,2,6031.5
+decode,scrape 2k,bencodepy,us/op,3,6110.9
+decode,scrape 2k,bencodepy,us/op,4,6111.4
+decode,scrape 2k,blood-0.0.19,us/op,0,93.63
+decode,scrape 2k,blood-0.0.19,us/op,1,92.789
+decode,scrape 2k,blood-0.0.19,us/op,2,98.996
+decode,scrape 2k,blood-0.0.19,us/op,3,94.034
+decode,scrape 2k,blood-0.0.19,us/op,4,99.175
+encode,scrape 2k,bloodtorrent,us/op,0,128.66
+encode,scrape 2k,bloodtorrent,us/op,1,125.37
+encode,scrape 2k,bloodtorrent,us/op,2,121
+encode,scrape 2k,bloodtorrent,us/op,3,158.89
+encode,scrape 2k,bloodtorrent,us/op,4,125.74
+encode,scrape 2k,libtorrent,us/op,0,264.1
+encode,scrape 2k,libtorrent,us/op,1,266.26
+encode,scrape 2k,libtorrent,us/op,2,268.58
+encode,scrape 2k,libtorrent,us/op,3,271.36
+encode,scrape 2k,libtorrent,us/op,4,267.35
+encode,scrape 2k,rqbit,us/op,0,902.8
+encode,scrape 2k,rqbit,us/op,1,906.91
+encode,scrape 2k,rqbit,us/op,2,898.74
+encode,scrape 2k,rqbit,us/op,3,899.58
+encode,scrape 2k,rqbit,us/op,4,995.54
+encode,scrape 2k,lt-python,us/op,0,2486.5
+encode,scrape 2k,lt-python,us/op,1,2536.7
+encode,scrape 2k,lt-python,us/op,2,2632.3
+encode,scrape 2k,lt-python,us/op,3,2485.7
+encode,scrape 2k,lt-python,us/op,4,2503.1
+encode,scrape 2k,bencodepy,us/op,0,3444.5
+encode,scrape 2k,bencodepy,us/op,1,3556.3
+encode,scrape 2k,bencodepy,us/op,2,3451.7
+encode,scrape 2k,bencodepy,us/op,3,3471.6
+encode,scrape 2k,bencodepy,us/op,4,3466.8
+encode,scrape 2k,blood-0.0.19,us/op,0,163.92
+encode,scrape 2k,blood-0.0.19,us/op,1,148.11
+encode,scrape 2k,blood-0.0.19,us/op,2,143.41
+encode,scrape 2k,blood-0.0.19,us/op,3,144.73
+encode,scrape 2k,blood-0.0.19,us/op,4,142.77
+decode,integers 100k,bloodtorrent,us/op,0,646.63
+decode,integers 100k,bloodtorrent,us/op,1,587.32
+decode,integers 100k,bloodtorrent,us/op,2,608.17
+decode,integers 100k,bloodtorrent,us/op,3,605.46
+decode,integers 100k,bloodtorrent,us/op,4,602.66
+decode,integers 100k,libtorrent,us/op,0,404.27
+decode,integers 100k,libtorrent,us/op,1,422.77
+decode,integers 100k,libtorrent,us/op,2,387.79
+decode,integers 100k,libtorrent,us/op,3,377.95
+decode,integers 100k,libtorrent,us/op,4,411.98
+decode,integers 100k,rqbit,us/op,0,1304.3
+decode,integers 100k,rqbit,us/op,1,1307.1
+decode,integers 100k,rqbit,us/op,2,1192.9
+decode,integers 100k,rqbit,us/op,3,1197.6
+decode,integers 100k,rqbit,us/op,4,1183.6
+decode,integers 100k,lt-python,us/op,0,15766
+decode,integers 100k,lt-python,us/op,1,12971
+decode,integers 100k,lt-python,us/op,2,12381
+decode,integers 100k,lt-python,us/op,3,11485
+decode,integers 100k,lt-python,us/op,4,11463
+decode,integers 100k,bencodepy,us/op,0,31023
+decode,integers 100k,bencodepy,us/op,1,30701
+decode,integers 100k,bencodepy,us/op,2,28915
+decode,integers 100k,bencodepy,us/op,3,28434
+decode,integers 100k,bencodepy,us/op,4,28913
+decode,integers 100k,blood-0.0.19,us/op,0,634.51
+decode,integers 100k,blood-0.0.19,us/op,1,562.43
+decode,integers 100k,blood-0.0.19,us/op,2,575.75
+decode,integers 100k,blood-0.0.19,us/op,3,614.7
+decode,integers 100k,blood-0.0.19,us/op,4,678.73
+encode,integers 100k,bloodtorrent,us/op,0,1340.4
+encode,integers 100k,bloodtorrent,us/op,1,647.95
+encode,integers 100k,bloodtorrent,us/op,2,634.82
+encode,integers 100k,bloodtorrent,us/op,3,644.61
+encode,integers 100k,bloodtorrent,us/op,4,639.97
+encode,integers 100k,libtorrent,us/op,0,837.47
+encode,integers 100k,libtorrent,us/op,1,834.83
+encode,integers 100k,libtorrent,us/op,2,906.08
+encode,integers 100k,libtorrent,us/op,3,965.27
+encode,integers 100k,libtorrent,us/op,4,909.62
+encode,integers 100k,rqbit,us/op,0,1743.8
+encode,integers 100k,rqbit,us/op,1,2054.6
+encode,integers 100k,rqbit,us/op,2,1905.3
+encode,integers 100k,rqbit,us/op,3,1876.2
+encode,integers 100k,rqbit,us/op,4,1913
+encode,integers 100k,lt-python,us/op,0,15869
+encode,integers 100k,lt-python,us/op,1,15899
+encode,integers 100k,lt-python,us/op,2,17324
+encode,integers 100k,lt-python,us/op,3,16805
+encode,integers 100k,lt-python,us/op,4,17662
+encode,integers 100k,bencodepy,us/op,0,18957
+encode,integers 100k,bencodepy,us/op,1,20264
+encode,integers 100k,bencodepy,us/op,2,19910
+encode,integers 100k,bencodepy,us/op,3,21074
+encode,integers 100k,bencodepy,us/op,4,21334
+encode,integers 100k,blood-0.0.19,us/op,0,675.75
+encode,integers 100k,blood-0.0.19,us/op,1,727.76
+encode,integers 100k,blood-0.0.19,us/op,2,726.44
+encode,integers 100k,blood-0.0.19,us/op,3,742.2
+encode,integers 100k,blood-0.0.19,us/op,4,745.7
+decode,strings 50k,bloodtorrent,us/op,0,203.16
+decode,strings 50k,bloodtorrent,us/op,1,201.48
+decode,strings 50k,bloodtorrent,us/op,2,204.88
+decode,strings 50k,bloodtorrent,us/op,3,204.88
+decode,strings 50k,bloodtorrent,us/op,4,200.46
+decode,strings 50k,libtorrent,us/op,0,315.39
+decode,strings 50k,libtorrent,us/op,1,314.88
+decode,strings 50k,libtorrent,us/op,2,354.64
+decode,strings 50k,libtorrent,us/op,3,322.65
+decode,strings 50k,libtorrent,us/op,4,312.42
+decode,strings 50k,rqbit,us/op,0,701.13
+decode,strings 50k,rqbit,us/op,1,699.79
+decode,strings 50k,rqbit,us/op,2,708.48
+decode,strings 50k,rqbit,us/op,3,825.33
+decode,strings 50k,rqbit,us/op,4,698.78
+decode,strings 50k,lt-python,us/op,0,7582.3
+decode,strings 50k,lt-python,us/op,1,6614.8
+decode,strings 50k,lt-python,us/op,2,6644.8
+decode,strings 50k,lt-python,us/op,3,6591.2
+decode,strings 50k,lt-python,us/op,4,6673.7
+decode,strings 50k,bencodepy,us/op,0,16690
+decode,strings 50k,bencodepy,us/op,1,17041
+decode,strings 50k,bencodepy,us/op,2,17088
+decode,strings 50k,bencodepy,us/op,3,17421
+decode,strings 50k,bencodepy,us/op,4,18268
+decode,strings 50k,blood-0.0.19,us/op,0,197.11
+decode,strings 50k,blood-0.0.19,us/op,1,213.68
+decode,strings 50k,blood-0.0.19,us/op,2,206.28
+decode,strings 50k,blood-0.0.19,us/op,3,202.85
+decode,strings 50k,blood-0.0.19,us/op,4,201.24
+encode,strings 50k,bloodtorrent,us/op,0,258.42
+encode,strings 50k,bloodtorrent,us/op,1,240.67
+encode,strings 50k,bloodtorrent,us/op,2,237.22
+encode,strings 50k,bloodtorrent,us/op,3,240.13
+encode,strings 50k,bloodtorrent,us/op,4,240.53
+encode,strings 50k,libtorrent,us/op,0,642.42
+encode,strings 50k,libtorrent,us/op,1,639.66
+encode,strings 50k,libtorrent,us/op,2,607.1
+encode,strings 50k,libtorrent,us/op,3,596.17
+encode,strings 50k,libtorrent,us/op,4,586.72
+encode,strings 50k,rqbit,us/op,0,817.64
+encode,strings 50k,rqbit,us/op,1,796.97
+encode,strings 50k,rqbit,us/op,2,750.88
+encode,strings 50k,rqbit,us/op,3,742.88
+encode,strings 50k,rqbit,us/op,4,750.53
+encode,strings 50k,lt-python,us/op,0,10287
+encode,strings 50k,lt-python,us/op,1,7983.5
+encode,strings 50k,lt-python,us/op,2,7887.3
+encode,strings 50k,lt-python,us/op,3,8019.6
+encode,strings 50k,lt-python,us/op,4,7859.6
+encode,strings 50k,bencodepy,us/op,0,10707
+encode,strings 50k,bencodepy,us/op,1,9620.6
+encode,strings 50k,bencodepy,us/op,2,9774
+encode,strings 50k,bencodepy,us/op,3,9370.1
+encode,strings 50k,bencodepy,us/op,4,9582.2
+encode,strings 50k,blood-0.0.19,us/op,0,341.69
+encode,strings 50k,blood-0.0.19,us/op,1,316.42
+encode,strings 50k,blood-0.0.19,us/op,2,310.76
+encode,strings 50k,blood-0.0.19,us/op,3,340.89
+encode,strings 50k,blood-0.0.19,us/op,4,318.63
+hash,16 KiB,bloodtorrent,MiB/s,0,2515.2
+hash,16 KiB,bloodtorrent,MiB/s,1,2533.9
+hash,16 KiB,bloodtorrent,MiB/s,2,2500.5
+hash,16 KiB,bloodtorrent,MiB/s,3,2478.8
+hash,16 KiB,bloodtorrent,MiB/s,4,2506
+hash,16 KiB,libtorrent,MiB/s,0,2522.6
+hash,16 KiB,libtorrent,MiB/s,1,2518.7
+hash,16 KiB,libtorrent,MiB/s,2,2524.3
+hash,16 KiB,libtorrent,MiB/s,3,2515.8
+hash,16 KiB,libtorrent,MiB/s,4,2528.6
+hash,16 KiB,rqbit,MiB/s,0,2426.7
+hash,16 KiB,rqbit,MiB/s,1,2446.1
+hash,16 KiB,rqbit,MiB/s,2,2468.4
+hash,16 KiB,rqbit,MiB/s,3,2454.8
+hash,16 KiB,rqbit,MiB/s,4,2459.8
+hash,16 KiB,blood-0.0.19,MiB/s,0,2495.4
+hash,16 KiB,blood-0.0.19,MiB/s,1,2533.4
+hash,16 KiB,blood-0.0.19,MiB/s,2,2547.5
+hash,16 KiB,blood-0.0.19,MiB/s,3,2472.2
+hash,16 KiB,blood-0.0.19,MiB/s,4,2515.2
+hash,256 KiB,bloodtorrent,MiB/s,0,2529.9
+hash,256 KiB,bloodtorrent,MiB/s,1,2376.5
+hash,256 KiB,bloodtorrent,MiB/s,2,2366
+hash,256 KiB,bloodtorrent,MiB/s,3,2280.9
+hash,256 KiB,bloodtorrent,MiB/s,4,2392.3
+hash,256 KiB,libtorrent,MiB/s,0,2557.3
+hash,256 KiB,libtorrent,MiB/s,1,2393.5
+hash,256 KiB,libtorrent,MiB/s,2,2373.4
+hash,256 KiB,libtorrent,MiB/s,3,2387.3
+hash,256 KiB,libtorrent,MiB/s,4,2346.7
+hash,256 KiB,rqbit,MiB/s,0,2527.4
+hash,256 KiB,rqbit,MiB/s,1,2374.2
+hash,256 KiB,rqbit,MiB/s,2,2385.8
+hash,256 KiB,rqbit,MiB/s,3,2349.6
+hash,256 KiB,rqbit,MiB/s,4,2379.7
+hash,256 KiB,blood-0.0.19,MiB/s,0,2410.2
+hash,256 KiB,blood-0.0.19,MiB/s,1,2396.4
+hash,256 KiB,blood-0.0.19,MiB/s,2,2391.8
+hash,256 KiB,blood-0.0.19,MiB/s,3,2333
+hash,256 KiB,blood-0.0.19,MiB/s,4,2367.7
+hash,1024 KiB,bloodtorrent,MiB/s,0,2370.9
+hash,1024 KiB,bloodtorrent,MiB/s,1,2375.2
+hash,1024 KiB,bloodtorrent,MiB/s,2,2385.7
+hash,1024 KiB,bloodtorrent,MiB/s,3,2355.4
+hash,1024 KiB,bloodtorrent,MiB/s,4,2417.4
+hash,1024 KiB,libtorrent,MiB/s,0,2327.9
+hash,1024 KiB,libtorrent,MiB/s,1,2395.9
+hash,1024 KiB,libtorrent,MiB/s,2,2364.5
+hash,1024 KiB,libtorrent,MiB/s,3,2368.9
+hash,1024 KiB,libtorrent,MiB/s,4,2410
+hash,1024 KiB,rqbit,MiB/s,0,2392.3
+hash,1024 KiB,rqbit,MiB/s,1,2394.5
+hash,1024 KiB,rqbit,MiB/s,2,2379.3
+hash,1024 KiB,rqbit,MiB/s,3,2407.7
+hash,1024 KiB,rqbit,MiB/s,4,2419.6
+hash,1024 KiB,blood-0.0.19,MiB/s,0,2398.3
+hash,1024 KiB,blood-0.0.19,MiB/s,1,2366.3
+hash,1024 KiB,blood-0.0.19,MiB/s,2,2359.2
+hash,1024 KiB,blood-0.0.19,MiB/s,3,2411.3
+hash,1024 KiB,blood-0.0.19,MiB/s,4,2401.4
+parse,"1 file(s), 64 pieces",bloodtorrent,us/op,0,0.76792
+parse,"1 file(s), 64 pieces",bloodtorrent,us/op,1,0.79533
+parse,"1 file(s), 64 pieces",bloodtorrent,us/op,2,0.76234
+parse,"1 file(s), 64 pieces",bloodtorrent,us/op,3,0.76525
+parse,"1 file(s), 64 pieces",bloodtorrent,us/op,4,0.76754
+parse,"1 file(s), 64 pieces",libtorrent,us/op,0,2.0391
+parse,"1 file(s), 64 pieces",libtorrent,us/op,1,2.0569
+parse,"1 file(s), 64 pieces",libtorrent,us/op,2,2.0371
+parse,"1 file(s), 64 pieces",libtorrent,us/op,3,2.0774
+parse,"1 file(s), 64 pieces",libtorrent,us/op,4,2.0576
+parse,"1 file(s), 64 pieces",rqbit,us/op,0,1.0858
+parse,"1 file(s), 64 pieces",rqbit,us/op,1,1.0929
+parse,"1 file(s), 64 pieces",rqbit,us/op,2,1.063
+parse,"1 file(s), 64 pieces",rqbit,us/op,3,1.1102
+parse,"1 file(s), 64 pieces",rqbit,us/op,4,1.0746
+parse,"1 file(s), 64 pieces",lt-python,us/op,0,4.1475
+parse,"1 file(s), 64 pieces",lt-python,us/op,1,4.063
+parse,"1 file(s), 64 pieces",lt-python,us/op,2,4.0057
+parse,"1 file(s), 64 pieces",lt-python,us/op,3,3.9944
+parse,"1 file(s), 64 pieces",lt-python,us/op,4,4.0386
+parse,"1 file(s), 64 pieces",blood-0.0.19,us/op,0,0.80458
+parse,"1 file(s), 64 pieces",blood-0.0.19,us/op,1,0.78358
+parse,"1 file(s), 64 pieces",blood-0.0.19,us/op,2,0.76698
+parse,"1 file(s), 64 pieces",blood-0.0.19,us/op,3,0.76957
+parse,"1 file(s), 64 pieces",blood-0.0.19,us/op,4,0.77511
+parse,"1 file(s), 16384 pieces",bloodtorrent,us/op,0,142.95
+parse,"1 file(s), 16384 pieces",bloodtorrent,us/op,1,140.26
+parse,"1 file(s), 16384 pieces",bloodtorrent,us/op,2,141.89
+parse,"1 file(s), 16384 pieces",bloodtorrent,us/op,3,143.34
+parse,"1 file(s), 16384 pieces",bloodtorrent,us/op,4,151.64
+parse,"1 file(s), 16384 pieces",libtorrent,us/op,0,274.32
+parse,"1 file(s), 16384 pieces",libtorrent,us/op,1,276
+parse,"1 file(s), 16384 pieces",libtorrent,us/op,2,275.34
+parse,"1 file(s), 16384 pieces",libtorrent,us/op,3,275.28
+parse,"1 file(s), 16384 pieces",libtorrent,us/op,4,278.09
+parse,"1 file(s), 16384 pieces",rqbit,us/op,0,130.46
+parse,"1 file(s), 16384 pieces",rqbit,us/op,1,130.21
+parse,"1 file(s), 16384 pieces",rqbit,us/op,2,131.62
+parse,"1 file(s), 16384 pieces",rqbit,us/op,3,133.2
+parse,"1 file(s), 16384 pieces",rqbit,us/op,4,132.93
+parse,"1 file(s), 16384 pieces",lt-python,us/op,0,577.39
+parse,"1 file(s), 16384 pieces",lt-python,us/op,1,596.25
+parse,"1 file(s), 16384 pieces",lt-python,us/op,2,614.22
+parse,"1 file(s), 16384 pieces",lt-python,us/op,3,599.59
+parse,"1 file(s), 16384 pieces",lt-python,us/op,4,576.08
+parse,"1 file(s), 16384 pieces",blood-0.0.19,us/op,0,140.98
+parse,"1 file(s), 16384 pieces",blood-0.0.19,us/op,1,140.56
+parse,"1 file(s), 16384 pieces",blood-0.0.19,us/op,2,140.11
+parse,"1 file(s), 16384 pieces",blood-0.0.19,us/op,3,141.59
+parse,"1 file(s), 16384 pieces",blood-0.0.19,us/op,4,141.77
+parse,"1000 file(s), 1000 pieces",bloodtorrent,us/op,0,126.28
+parse,"1000 file(s), 1000 pieces",bloodtorrent,us/op,1,132.29
+parse,"1000 file(s), 1000 pieces",bloodtorrent,us/op,2,145.02
+parse,"1000 file(s), 1000 pieces",bloodtorrent,us/op,3,132.8
+parse,"1000 file(s), 1000 pieces",bloodtorrent,us/op,4,134.91
+parse,"1000 file(s), 1000 pieces",libtorrent,us/op,0,374.49
+parse,"1000 file(s), 1000 pieces",libtorrent,us/op,1,348
+parse,"1000 file(s), 1000 pieces",libtorrent,us/op,2,350.11
+parse,"1000 file(s), 1000 pieces",libtorrent,us/op,3,352.49
+parse,"1000 file(s), 1000 pieces",libtorrent,us/op,4,344.68
+parse,"1000 file(s), 1000 pieces",rqbit,us/op,0,175.33
+parse,"1000 file(s), 1000 pieces",rqbit,us/op,1,158.69
+parse,"1000 file(s), 1000 pieces",rqbit,us/op,2,174.73
+parse,"1000 file(s), 1000 pieces",rqbit,us/op,3,196.33
+parse,"1000 file(s), 1000 pieces",rqbit,us/op,4,155.39
+parse,"1000 file(s), 1000 pieces",lt-python,us/op,0,361.31
+parse,"1000 file(s), 1000 pieces",lt-python,us/op,1,354.43
+parse,"1000 file(s), 1000 pieces",lt-python,us/op,2,352.66
+parse,"1000 file(s), 1000 pieces",lt-python,us/op,3,353.81
+parse,"1000 file(s), 1000 pieces",lt-python,us/op,4,348.18
+parse,"1000 file(s), 1000 pieces",blood-0.0.19,us/op,0,123.15
+parse,"1000 file(s), 1000 pieces",blood-0.0.19,us/op,1,139.08
+parse,"1000 file(s), 1000 pieces",blood-0.0.19,us/op,2,126.29
+parse,"1000 file(s), 1000 pieces",blood-0.0.19,us/op,3,125.35
+parse,"1000 file(s), 1000 pieces",blood-0.0.19,us/op,4,127.19

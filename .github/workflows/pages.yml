@@ -1,0 +1,46 @@
+name: Benchmark website
+
+on:
+  push:
+    branches: [master]
+    paths: [site/**, benchmarks/results/**, .github/workflows/pages.yml]
+  pull_request:
+    paths: [site/**, benchmarks/results/**, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 site/build.py target/site
+        env:
+          # The website is public even while the repository is not.
+          REPO_URL: ${{ !github.event.repository.private && format('https://github.com/{0}', github.repository) || '' }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/site
+
+  deploy:
+    # Skipped until GitHub Pages is turned on, with GitHub Actions as its source.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && github.event.repository.has_pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

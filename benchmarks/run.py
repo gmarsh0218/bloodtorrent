@@ -1,6 +1,7 @@
 """Generate shared fixtures, validate each batch and report median timings."""
 
 import argparse
+import csv
 import hashlib
 import statistics
 import subprocess
@@ -79,7 +80,15 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="check each worker once without reporting timings")
     parser.add_argument("--suite", choices=("all", "distros", "core"), default="all",
                         help="core runs BencodePy, Bento and the synthetic metadata and hash tests")
+    parser.add_argument("--build", action="append", default=[], metavar="NAME=PATH", help="add another btbench binary to compare")
+    parser.add_argument("--csv", type=Path, help="write every batch to this file")
     args = parser.parse_args()
+    rows = []
+    for build in args.build:
+        name, _, path = build.partition("=")
+        WORKERS[name] = [Path(path).resolve()]
+        for names in MODES.values():
+            names.append(name)
     print(f"{'Workload':32} {'Unit':>7}", *(f"{name:>14}" for name in WORKERS))
     for label, mode, data, expected in fixtures(args.suite):
         path = BUILD / f"{mode}-{len(data)}.bin"
@@ -98,13 +107,15 @@ def main():
                 elapsed = batch(WORKERS[k], mode, path, counts[k], expected)
                 samples[k].append(elapsed / counts[k])
         unit = "MiB/s" if mode == "hash" else "us/op"
-        values = []
+        values = {}
         for k in names:
-            ns = statistics.median(samples[k])
-            value = len(data) * 1e9 / (2**20 * ns) if mode == "hash" else ns / 1000
-            values.append(f"{value:14.2f}")
-        values.extend(["             -"] * (len(WORKERS) - len(names)))
-        print(f"{mode + ' ' + label:32} {unit:>7}", *values, flush=True)
+            batches = [len(data) * 1e9 / (2**20 * ns) if mode == "hash" else ns / 1000 for ns in samples[k]]
+            values[k] = f"{statistics.median(batches):14.2f}"
+            rows += [[mode, label, k, unit, i, f"{value:.5g}"] for i, value in enumerate(batches)]
+        print(f"{mode + ' ' + label:32} {unit:>7}", *(values.get(k, f"{'-':>14}") for k in WORKERS), flush=True)
+    if args.csv:
+        with args.csv.open("w", newline="") as out:
+            csv.writer(out).writerows([["suite", "input", "client", "unit", "round", "value"], *rows])
 
 
 if __name__ == "__main__":
