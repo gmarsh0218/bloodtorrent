@@ -116,7 +116,7 @@ pub fn disk_worker(layout: bt.storage.Layout, jobs: std.sync.Channel<Job>, done:
         let _ = done.send(run_job(layout, mut cache, move job, { fd, offset, len => write_back(fd, offset, len) }))
         waker.wake()
     }
-    try { bt.storage.sync_written(mut cache)? } catch { e => { let _ = done.send(Done.DiskFailed { detail: io_text(e) }) } }
+    try { bt.storage.sync_written(layout, mut cache)? } catch { e => { let _ = done.send(Done.DiskFailed { detail: io_text(e) }) } }
     cache.close()
 }
 

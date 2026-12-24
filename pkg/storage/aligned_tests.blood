@@ -75,7 +75,7 @@ priv fn round_trip_through(l: Layout, mut cache: FileCache, all: [u8]) needs { s
         read_block(l, mut cache, p, 7, data.len() - 7, mut scratch)?
         assert scratch.view_of() == data.view_of()[7..]
     }
-    sync_written(mut cache)?
+    sync_written(l, mut cache)?
 }
 
 /// No gap ever reached the disk.
