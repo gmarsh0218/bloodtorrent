@@ -52,6 +52,8 @@ The sender shares one event loop across peers. Its CPU capacity, the
 filesystem cache and loopback latency all affect these results. They do
 not predict public swarm performance or isolate the network stack.
 
+See [LARGE.md](LARGE.md) for large and many-file downloads, seeding and restarts.
+
 ## Results
 
 AMD Ryzen 7 9800X3D, Ubuntu 24.04 under WSL2, Blood 0.0.19, libtorrent
