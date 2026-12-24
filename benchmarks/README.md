@@ -20,6 +20,17 @@ dependencies and seven SHA-256 checked metadata files from pinned GitHub
 commits. The files stay under `target/bench/`. No tracker or peer connections
 are made and no torrent payloads are downloaded.
 
+## Website
+
+`benchmarks/record.sh` measures the installed Blood version with this suite and
+the [network suites](network/README.md), and saves every batch and download in
+`benchmarks/results/<version>/`. Run it on an idle machine and commit the folder.
+A push to master then publishes it. The page lists every version with a folder.
+
+```sh
+python3 site/build.py && python3 -m http.server -d target/site   # preview
+```
+
 ## Published benchmarks recreated
 
 - [BencodePy](https://github.com/eweast/BencodePy/tree/a9c145bd087c61dd8fb28a9dfad46d085c8b8290/tests/benchmarks)

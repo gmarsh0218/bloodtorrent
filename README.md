@@ -39,6 +39,8 @@ bash tools/bench.sh   # speed and CPU use over loopback
 
 ## Benchmarks
 
+**[See the results by Blood version](https://gmarsh0218.github.io/bloodtorrent/)**, next to clients in Rust, C++ and Python.
+
 [Run the benchmarks and see results](benchmarks/README.md) for bencode, v1 metadata
 parsing and piece hashing against libtorrent-rasterbar (C++ and Python), rqbit
 (Rust) and BencodePy (Python).
@@ -49,3 +51,7 @@ throughput, peak memory and concurrent peer handling across four clients.
 
 [Optimizing Bloodtorrent against rqbit](benchmarks/network/OPTIMIZATION.md)
 covers the measured bottlenecks, what was changed and the results.
+
+## License
+
+[MIT](LICENSE). The website's fonts in `site/fonts/` are under the SIL Open Font License.

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bloodtorrent benchmarks</title>
+<meta name="description" content="A BitTorrent client written in Blood, measured against Rust, C++ and Python, for each version of the language.">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="icon" href="favicon.svg">
+<link rel="preload" href="fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency=".025 .0325" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"/></filter>
+  <filter id="stamp" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency=".055 .085" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter>
+</svg>
+
+<main>
+  <header>
+    <div class="lockup">
+      <svg class="drop" viewBox="354 297.48 316 450.54" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M494.75 307.36A20 20 0 0 1 529.25 307.36L648.24 510A158 158 0 1 1 375.76 510ZM486 470V588H430L512 676L594 588H538V470Z"/></svg>
+      <h1>bloodtorrent <span class="sr">benchmarks</span></h1>
+    </div>
+    <p class="lead">a BitTorrent client written in <a href="https://blood-lang.org">Blood</a>.<br>
+      timed against clients and libraries in <a class="stamp" href="#memory" data-rival="rqbit">Rust</a> <a class="stamp" href="#memory" data-rival="libtorrent">C++</a> and <a class="stamp" href="#memory" data-rival="lt-python">Python</a>.</p>
+    <p class="warning"><strong>an experiment.</strong> Blood is pre-alpha. do not trust it with hostile input.</p>
+    <div class="picker">
+      <div class="tabs" role="tablist" aria-label="Blood version" id="versions"></div>
+      <dl class="setup" id="setup"></dl>
+      <p class="links" id="links"></p>
+    </div>
+  </header>
+
+  <section id="memory" data-suites="parse decode encode hash"></section>
+  <section id="downloads" data-suites="loopback_disk loopback_verified loopback_memory"></section>
+  <section id="networks" data-suites="wan_disk wan_verified wan_memory"></section>
+  <section id="versions-compared"></section>
+
+  <section id="method">
+    <div class="rail"><h2>how it is measured</h2></div>
+    <div class="body prose">
+      <p>every version of Blood gets a fresh run of all the clients on the same machine, taking turns. the numbers are medians: five batches of about 50 ms in memory, ten downloads per row over the network.</p>
+      <p>a row says <em>even</em> when a 95% bootstrap interval includes a tie.</p>
+      <dl>
+        <dt>Rust</dt><dd>rqbit 9.1.0</dd>
+        <dt>C++</dt><dd>libtorrent 2.0.10</dd>
+        <dt>Python</dt><dd>libtorrent’s Python bindings, which run the C++ engine</dd>
+        <dt>pure Python</dt><dd>BencodePy 0.9.5, which only reads and writes bencode</dd>
+      </dl>
+      <p>the libraries do not all do the same work. decoding in Blood, C++ and Rust points into the input, while Python builds new objects, so the largest gaps there are about copying.</p>
+      <p>the network is emulated on one computer. it does not predict the speed of a public swarm.</p>
+    </div>
+  </section>
+</main>
+<footer id="footer"></footer>
+<noscript><p class="noscript">the charts need JavaScript. the measurements are also in results/, as CSV files.</p></noscript>
+<script id="data" type="application/json">{{DATA}}</script>
+<script src="app.js"></script>
+</body>
+</html>
