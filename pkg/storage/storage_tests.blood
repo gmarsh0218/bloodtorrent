@@ -208,7 +208,7 @@ test "write_piece refuses unverified data, check_piece handles missing/short fil
         assert write_piece_with(l, mut cache, 1, payload[4..8], { _, at, n => ranges.push((at, n)) })?
         assert ranges == [(4u64, 1u64), (0u64, 3u64)]
         assert write_piece(l, mut cache, 2, payload[8..10])?
-        sync_written(mut cache)?
+        sync_written(l, mut cache)?
 
         assert check_piece(l, mut cache, 0, mut scratch)?
         assert check_piece(l, mut cache, 1, mut scratch)?
@@ -268,7 +268,7 @@ test "real TempDir allows symlinked root but refuses intermediate and final syml
         prepare(l_ok, mut c_ok)?
         assert write_piece(l_ok, mut c_ok, 0, payload[0..4])?
         assert write_piece(l_ok, mut c_ok, 1, payload[4..8])?
-        sync_written(mut c_ok)?
+        sync_written(l_ok, mut c_ok)?
         let scratch = std.bytes.Bytes.new()
         assert check_piece(l_ok, mut c_ok, 0, mut scratch)?
         assert check_piece(l_ok, mut c_ok, 1, mut scratch)?
@@ -331,7 +331,7 @@ test "Layout is Shareable and usable concurrently by forked workers" {
                 defer FileCache.close(move c)
                 assert write_piece(l, mut c, 0, payload[0..8])?
                 assert write_piece(l, mut c, 1, payload[8..16])?
-                sync_written(mut c)?
+                sync_written(l, mut c)?
                 true
             }
             let w1 = fork {
@@ -339,7 +339,7 @@ test "Layout is Shareable and usable concurrently by forked workers" {
                 defer FileCache.close(move c)
                 assert write_piece(l, mut c, 2, payload[16..24])?
                 assert write_piece(l, mut c, 3, payload[24..32])?
-                sync_written(mut c)?
+                sync_written(l, mut c)?
                 true
             }
             let r0 = w0.join()
@@ -459,7 +459,7 @@ priv layer ShortSimFs: std.sys.Fs needs { std.sim.Disk, ShortIoCtrl } {
     fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { provide { std.sys.SimFs } { std.sys.Fs.mmap_shm_ro_fd(fd)? } }
 }
 
-test "short reads/writes loop to completion and dirty evictions sync before closing" {
+test "short reads/writes loop to completion and evicted files are synced once, at the end" {
     provide { std.sim.SimDisk, ShortIoCtrlLive } {
         ShortIoCtrl.reset(3)
         provide { ShortSimFs } {
@@ -478,21 +478,21 @@ test "short reads/writes loop to completion and dirty evictions sync before clos
             // Prepare didn't write data, so sync_calls should still be 0.
             assert ShortIoCtrl.snapshot().sync_calls == 0
 
-            // Write 3 pieces across 3 files with max_open = 1:
-            // f0 evicted when opening f1 -> 1 sync; f1 evicted when opening f2 -> 2 syncs.
+            // Only one file stays open, so each write closes the one before, f0 twice.
             assert write_piece(l, mut cache, 0, payload[0..7])?
             assert write_piece(l, mut cache, 1, payload[7..14])?
+            assert write_piece(l, mut cache, 0, payload[0..7])?
             assert write_piece(l, mut cache, 2, payload[14..21])?
             let mid = ShortIoCtrl.snapshot()
-            assert mid.sync_calls == 2
-            assert mid.write_calls >= 9
+            assert mid.sync_calls == 0
+            assert mid.write_calls >= 12
 
-            // Final sync_written flushes f2 (sync_calls -> 3), then a second call does nothing.
-            sync_written(mut cache)?
+            // Every file once, then nothing is left.
+            sync_written(l, mut cache)?
             let after_sync = ShortIoCtrl.snapshot()
             assert after_sync.sync_calls == 3
             assert after_sync.non_stable_syncs == 0
-            sync_written(mut cache)?
+            sync_written(l, mut cache)?
             assert ShortIoCtrl.snapshot().sync_calls == 3
 
             // Read across all 3 files with short reads (max 3 bytes per read_at).
@@ -543,7 +543,7 @@ test "SimFs faults: EIO, ENOSPC, and short_write_at fail cleanly without fd leak
             defer FileCache.close(move c)
             prepare(l, mut c)?
             assert write_piece(l, mut c, 0, payload)?
-            sync_written(mut c)?
+            sync_written(l, mut c)?
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
             let out = std.bytes.Bytes.new()
             let r_err = try read_block(l, mut c, 0, 0, 8, mut out)
@@ -637,7 +637,7 @@ test "property: write all pieces then read back matches original bytes with max_
                 let end = start + l.piece_size(idx)
                 assert write_piece(l, mut cache, idx, payload[start..end])?
             }
-            sync_written(mut cache)?
+            sync_written(l, mut cache)?
 
             // Verify every piece via check_piece and read_block.
             let scratch = std.bytes.Bytes.new()
@@ -654,7 +654,7 @@ test "property: write all pieces then read back matches original bytes with max_
     }
 }
 
-test "max_open 0, cache read-to-write upgrade, empty file list, and sync EIO on LRU eviction" {
+test "max_open 0, cache read-to-write upgrade, empty file list, and sync EIO after LRU eviction" {
     provide { std.sys.MemFs } {
         // Empty file list creates root and succeeds.
         let l_empty = Layout.new("/empty_root", [], 4, [])
@@ -672,7 +672,7 @@ test "max_open 0, cache read-to-write upgrade, empty file list, and sync EIO on 
         prepare(l0, mut c0)?
         assert write_piece(l0, mut c0, 0, payload[0..5])?
         assert write_piece(l0, mut c0, 1, payload[5..10])?
-        sync_written(mut c0)?
+        sync_written(l0, mut c0)?
         let scratch = std.bytes.Bytes.new()
         assert check_piece(l0, mut c0, 0, mut scratch)?
         assert check_piece(l0, mut c0, 1, mut scratch)?
@@ -693,11 +693,11 @@ test "max_open 0, cache read-to-write upgrade, empty file list, and sync EIO on 
         defer FileCache.close(move c1)
         assert !(check_piece(l_upg, mut c1, 0, mut scratch)?)
         assert write_piece(l_upg, mut c1, 0, payload[0..5])?
-        sync_written(mut c1)?
+        sync_written(l_upg, mut c1)?
         assert check_piece(l_upg, mut c1, 0, mut scratch)?
     }
 
-    // Dirty LRU eviction sync EIO propagates cleanly without leaking descriptors.
+    // A file that was closed to make room still reports a failed sync, and is tried again.
     provide { std.sim.SimDisk } {
         let payload = make_pattern(10, 51)
         let l = Layout.new("/evict_eio", [spec(["a.bin"], 5), spec(["b.bin"], 5)], 5, make_pieces(payload, 5))
@@ -706,10 +706,14 @@ test "max_open 0, cache read-to-write upgrade, empty file list, and sync EIO on 
             defer FileCache.close(move c)
             prepare(l, mut c)?
             assert write_piece(l, mut c, 0, payload[0..5])?
-            // prepare ran 2 truncates (ops=2), write_piece ran 1 write (ops=3), next sync is ops=4.
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 4, space: 0 })
-            let ev_err = try write_piece(l, mut c, 1, payload[5..10])
-            assert ev_err is .Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.EIO
+            assert write_piece(l, mut c, 1, payload[5..10])?
+            // Two truncates, two writes and the sync of b.bin come before the sync of a.bin.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 6, space: 0 })
+            let failed = try sync_written(l, mut c)
+            assert failed is .Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.EIO
+            assert c.unsynced.len() == 1
+            sync_written(l, mut c)?
+            assert c.unsynced.is_empty()
         }
     }
 }
