@@ -1,0 +1,690 @@
+/// BloodTorrent, the launch film. A cursor becomes the first piece of a torrent, the swarm brings the
+/// rest, and the same squares then count the benchmarks.
+/// Stage coordinates: 960 x 540 points. 120 BPM, so a beat is 30 frames.
+namespace bloodshot.bloodtorrent_launch
+
+// ── Colours and faces, from site/style.css ──────────────────────────────────────────────────────
+priv const GROUND: ui.Color = ui.Color.srgb(10u8, 10u8, 10u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(220u8, 31u8, 58u8, 1.0)
+priv const RED_TEXT: ui.Color = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+priv const WHITE: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+priv const SOFT: ui.Color = ui.Color.srgb(162u8, 162u8, 162u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(137u8, 137u8, 137u8, 1.0)
+priv const STEEL: ui.Color = ui.Color.srgb(140u8, 140u8, 140u8, 1.0)
+priv const EMPTY: ui.Color = ui.Color.srgb(33u8, 33u8, 33u8, 1.0)
+priv const ANTON: u8 = 16u8
+priv const MONO: u8 = 17u8
+priv const BOLD: u8 = 18u8
+priv const DROP: u32 = 1u32
+priv const DITHER: u32 = 2u32
+priv const ASSETS: str = "assets/bloodtorrent"
+
+// ── The clock, in seconds ───────────────────────────────────────────────────────────────────────
+priv const PASTE: f64 = 1.0
+priv const ENTER: f64 = 1.5
+priv const FIRST: f64 = 2.0
+priv const HIT: f64 = 8.0
+priv const RACE: f64 = 12.0
+priv const REAL: f64 = 13.0
+priv const SLOW: f64 = 14.0
+priv const MEMORY: f64 = 18.0
+priv const WALL: f64 = 22.0
+priv const TERMINAL: f64 = 25.0
+priv const END: f64 = 29.0
+priv const LENGTH: f64 = 34.0
+
+// ── Measured with Blood 0.0.21: benchmarks/results/0.0.21/loopback.csv, 4 peers, medians of ten ─
+priv const OURS_S: f64 = 0.1468
+priv const RQBIT_S: f64 = 0.4055
+priv const OURS_MIB: f32 = 12.68
+priv const RQBIT_MIB: f32 = 17.95
+priv const LIBTORRENT_MIB: f32 = 143.6
+/// The replay runs this many times slower than life.
+priv const SLOWER: f64 = 6.0
+
+/// The drop: 16 columns of pieces in the logo's own outline.
+priv const CELL: f32 = 15.4
+priv const DROP_X: f32 = 712.0
+priv const DROP_TOP: f32 = 94.0
+priv const DROP_H: f32 = 351.6
+priv const LOCKUP_X: f32 = 80.0
+priv const LOCKUP_Y: f32 = 172.0
+priv const CAP: f32 = 110.0
+
+priv fn at(s: f64) -> u64 { bloodshot.sec(s) }
+
+/// Deterministic noise in 0..1.
+priv fn noise(i: u64, salt: u64) -> f32 {
+    let x = std.f32.sin((i * 127 + salt * 311 + 17).to_f32() * 0.7213) * 4375.853
+    x - std.f32.floor(x)
+}
+
+@derive(Copy)
+struct Piece { x: f32, y: f32, sx: f32, sy: f32, cx: f32, cy: f32, land: u64, dep: u64, peer: u64 }
+
+@derive(Copy)
+struct Peer { x: f32, y: f32, born: u64 }
+
+struct Word { text: str, x: f32, y: f32, pt: f32, on: u64 }
+@derive(Copy)
+struct Block { x: f32, y: f32, w: f32, h: f32, ink: ui.Color }
+struct Run { row: f32, col: f32, ink: ui.Color, face: u8, text: str }
+struct Snap { blocks: Vec<Block>, runs: Vec<Run> }
+
+pub struct Launch {
+    pieces: Vec<Piece>
+    peers: Vec<Peer>
+    title: Vec<f32>
+    title_pt: f32
+    title_y: f32
+    words: Vec<Word>
+    snaps: Vec<Snap>
+    stamp_race: f32
+    stamp_memory: f32
+    mono: f32
+}
+
+// ── Building the rig ────────────────────────────────────────────────────────────────────────────
+
+/// Is the point inside the logo, and not in its arrow? In the units of assets/icon.svg.
+priv fn in_drop(x: f32, y: f32) -> bool {
+    let dx = (x - 512.0).abs()
+    let round = dx * dx + (y - 590.0) * (y - 590.0) <= 158.0 * 158.0
+    let tip = y >= 299.0 && y <= 510.0 && dx <= 17.25 + (y - 307.36) * 0.587
+    let stem = dx < 26.0 && y > 470.0 && y < 588.0
+    let head = y >= 588.0 && y <= 676.0 && dx <= 82.0 * (676.0 - y) / 88.0
+    (round || tip) && !stem && !head
+}
+
+priv fn build_peers() -> Vec<Peer> {
+    let peers: Vec<Peer> = []
+    for i in 0..14 {
+        let a = (-118.0 + 236.0 * i.to_f32() / 13.0) * std.f32.PI / 180.0
+        let wob = 1.0 + 0.09 * (noise(i, 5) - 0.5)
+        peers.push(Peer {
+            x: DROP_X + std.f32.cos(a) * 208.0 * wob
+            y: 270.0 + std.f32.sin(a) * 232.0 * wob
+            born: at(2.0 + 0.0625 * ((i * 5) % 14).to_f64())
+        })
+    }
+    peers
+}
+
+priv fn build_pieces(peers: [Peer], cursor_x: f32) -> Vec<Piece> {
+    let spots: Vec<(f32, f32, f32)> = []
+    for row in 0..23 {
+        for col in 0..16 {
+            let ux = 354.0 + 19.75 * (col.to_f32() + 0.5)
+            let uy = 297.25 + 19.75 * (row.to_f32() + 0.5)
+            if in_drop(ux, uy) {
+                let x = DROP_X + (col.to_f32() - 7.5) * CELL
+                let y = DROP_TOP + (row.to_f32() + 0.5) * (DROP_H / 22.835)
+                // Filled from the bottom, as a liquid would, but raggedly. The tip comes last.
+                let order = noise(row * 16 + col, 1) * 9.0 - row.to_f32()
+                spots.push((order, x, y))
+            }
+        }
+    }
+    let n = spots.len()
+    for i in 0..n {
+        let best = i
+        for j in i + 1..n { if spots[j].0 < spots[best].0 { best = j } }
+        let keep = spots[i]
+        spots[i] = spots[best]
+        spots[best] = keep
+    }
+    // The last piece is the highest one.
+    let top: u64 = 0
+    for j in 0..n { if spots[j].2 < spots[top].2 { top = j } }
+    let keep = spots[n - 1]
+    spots[n - 1] = spots[top]
+    spots[top] = keep
+
+    let pieces: Vec<Piece> = []
+    for i in 0..n {
+        let (_, x, y) = spots[i]
+        let u = i.to_f64() / (n - 1).to_f64()
+        // More peers, more pieces: arrivals speed up, on a grid of 32nd notes.
+        let t = 2.5 + 4.9 * std.f64.sqrt(u)
+        let land = if i == 0 { at(FIRST) } else if i == n - 1 { at(HIT) } else { at(std.f64.floor(t * 16.0) / 16.0) }
+        let who = (noise(i, 2) * 13.99).to_u64()
+        let p = peers[who]
+        let from_x = if i == 0 { cursor_x } else { p.x }
+        let from_y = if i == 0 { 272.0 } else { p.y }
+        let bend = (noise(i, 3) - 0.5) * 150.0
+        let flight: f64 = if i == 0 { FIRST - ENTER } else { 0.44 }
+        pieces.push(Piece {
+            x, y, sx: from_x, sy: from_y
+            cx: (from_x + x) * 0.5 + (if i == 0 { 60.0 } else { bend })
+            cy: (from_y + y) * 0.5 + (if i == 0 { 190.0 } else { -bend })
+            land, dep: land - at(flight), peer: if i == 0 { 99 } else { who }
+        })
+    }
+    pieces
+}
+
+priv fn build_words() -> Vec<Word> needs { bloodshot.TextHost } {
+    let rows: [[str; 3]; 4] = [["MAGNETS", "DHT", "PEX"], ["V1", "V2", "HYBRID"], ["ENCRYPTED", "uTP", ""], ["WEB SEEDS", "RESUME", ""]]
+    let words: Vec<Word> = []
+    let width: f32 = 752.0
+    let y: f32 = 34.0
+    let k: u64 = 0
+    for r in 0..4 {
+        let line = "${rows[r][0]} ${rows[r][1]}"
+        if rows[r][2].len > 0 { line = "$line ${rows[r][2]}" }
+        let pt = std.f32.floor(width / bloodshot.exact_advance(line, 100.0, ANTON) * 100.0)
+        let tb = bloodshot.TypeBox.measure(pt, ANTON)
+        let gap = bloodshot.exact_advance(" ", pt, ANTON)
+        let x: f32 = 104.0
+        for c in 0..3 {
+            if rows[r][c].len > 0 {
+                words.push(Word { text: rows[r][c].clone(), x, y: y - (tb.base_rel - tb.cap), pt, on: at(WALL + 0.25 * k.to_f64()) })
+                x = x + bloodshot.exact_advance(rows[r][c], pt, ANTON) + gap
+                k += 1
+            }
+        }
+        y = y + tb.cap + 14.0
+    }
+    words
+}
+
+priv fn number(s: str) -> f32 {
+    try { std.num.parse_u64(s)?.to_f32() } catch { std.Malformed { .. } | std.Overflow { .. } => 0.0 }
+}
+
+priv fn rgb(s: str) -> ui.Color {
+    let c = number(s).to_u64()
+    ui.Color.srgb(((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8(), 1.0)
+}
+
+/// The recorded bt-tui session: F starts a screen, R is a coloured block and T a run of text.
+priv fn load_session(path: str) -> Vec<Snap> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail bloodshot.Error { kind: bloodshot.ErrorKind.Io, detail: "cannot read $path" }
+    }
+    let snaps: Vec<Snap> = []
+    let blocks: Vec<Block> = []
+    let runs: Vec<Run> = []
+    let open = false
+    for line in text.lines() {
+        if line == "F" {
+            if open { snaps.push(Snap { blocks: move blocks, runs: move runs }) }
+            blocks = []
+            runs = []
+            open = true
+            continue
+        }
+        // At most five numbers, then the text.
+        let f: [f32; 5] = [0.0; 5]
+        let ink = GROUND
+        let from: u64 = 2
+        let k: u64 = 0
+        let fields: u64 = if line.byte(0) == 'R' { 5 } else { 4 }
+        let colour: u64 = if line.byte(0) == 'R' { 4 } else { 2 }
+        let i: u64 = 2
+        while i <= line.len && k < fields {
+            if i == line.len || line.byte(i) == ' ' {
+                if k == colour { ink = rgb(line[from..i]) } else { f[k] = number(line[from..i]) }
+                k += 1
+                from = i + 1
+            }
+            i += 1
+        }
+        if line.byte(0) == 'R' {
+            blocks.push(Block { x: f[0] / 1000.0, y: f[1] / 1000.0, w: f[2] / 1000.0, h: f[3] / 1000.0, ink })
+        } else {
+            runs.push(Run { row: f[0], col: f[1], ink, face: if f[3] > 0.5 { BOLD } else { MONO }, text: line[from..line.len].clone() })
+        }
+    }
+    snaps.push(Snap { blocks: move blocks, runs: move runs })
+    snaps
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────────────────────────
+
+
+priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let _ = bloodshot.draw_panel_spec(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { fill: ink })
+}
+
+priv fn say(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, x: f32, y: f32, pt: f32, face: u8, ink: ui.Color) {
+    if ink.a <= 0.002 || text.len == 0 { return }
+    bloodshot.draw_text_spec(mut v, mut stage, key, text, bloodshot.TextSpec { x, y, size_pt: pt, face, ink })
+}
+
+priv fn rise(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, x: f32, y: f32, pt: f32, face: u8, ink: ui.Color, t: u64, on: f64) {
+    let u = bloodshot.snap_window(t, at(on), bloodshot.ms(420))
+    if u <= 0.0 { return }
+    bloodshot.draw_masked_rise_spec(mut v, mut stage, key, text, bloodshot.MaskedRiseSpec { x, y, size_pt: pt, face, ink, progress: u, lift_pt: pt * 1.2 })
+}
+
+priv fn fade(c: ui.Color, a: f32) -> ui.Color { ui.Color { a: c.a * ui.clamp01(a), ..c } }
+
+/// A red label with black type, slapped on a little crooked, as on the website.
+priv fn stamp(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, w: f32, x: f32, y: f32, pt: f32, t: u64, on: f64) {
+    let u = bloodshot.ramp(t, at(on), bloodshot.ms(110))
+    if t < at(on) { return }
+    let s = 1.0 + 0.5 * (1.0 - u) * (1.0 - u)
+    let h = pt * 1.32
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: x + w * 0.5, anchor_y: y + h * 0.5, sx: s, sy: s, rotate_deg: -2.2, opacity: ui.clamp01(u * 3.0 + 0.2) })
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius: 3.0, fill: RED })
+    say(mut v, mut stage, key, text, x + pt * 0.3, y + pt * 0.045, pt, BOLD, GROUND)
+    stage.layer_end(v)
+}
+
+priv const TYPED: str = "bt -o downloads "
+priv const LINK: str = "'magnet:?xt=urn:btih:8a7dd2ed3913e1f3b9c197806bb9a8ed510f2411'"
+
+priv fn typing(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let s = bloodshot.secs(t).to_f64()
+    let pt: f32 = 16.0
+    let adv = r.mono * pt
+    let gone = 1.0 - bloodshot.ramp(t, at(ENTER + 0.1), bloodshot.ms(260))
+    let n = (ui.clamp01(((s - 0.15) / 0.7).to_f32()) * TYPED.len.to_f32()).to_u64()
+    say(mut v, mut stage, "prompt", "$", 80.0, 262.0, pt, MONO, fade(DIM, gone))
+    if n > 0 { say(mut v, mut stage, "typed", TYPED[0..n], 80.0 + adv * 2.0, 262.0, pt, MONO, fade(WHITE, gone)) }
+    let end = 80.0 + adv * (2 + n).to_f32()
+    if t >= at(PASTE) {
+        say(mut v, mut stage, "link", LINK, end, 262.0, pt, MONO, fade(RED_TEXT, gone))
+        end = end + adv * LINK.len.to_f32()
+    }
+    // On Enter the cursor leaves the line, and is a piece.
+    if t < at(ENTER) { box(mut v, "cursor", end, 264.0, adv, 17.0, RED) }
+}
+
+priv fn swarm(r: Launch, t: u64, held: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let n = r.pieces.len()
+    let size = CELL - 1.8
+    // Slots first, spreading from where the first piece landed.
+    let done: u64 = 0
+    for i in 0..n {
+        let p = r.pieces[i]
+        if held >= p.land { done += 1 }
+        let first = r.pieces[0]
+        let d = std.f32.sqrt((p.x - first.x) * (p.x - first.x) + (p.y - first.y) * (p.y - first.y))
+        let a = bloodshot.ramp(t, at(FIRST) + bloodshot.ms((d * 1.4).to_u64()), bloodshot.ms(120))
+        if a > 0.0 && t < p.land { box(mut v, "s$i", p.x - size * 0.5, p.y - size * 0.5, size, size, fade(EMPTY, a)) }
+    }
+    for i in 0..r.peers.len() {
+        let p = r.peers[i]
+        let u = bloodshot.snap_window(t, p.born, bloodshot.ms(300))
+        if u <= 0.0 { continue }
+        let sent: f32 = 0.0
+        for q in r.pieces {
+            if q.peer == i && t >= q.dep && t < q.dep + bloodshot.ms(160) { sent = std.f32.max(sent, bloodshot.flash(t, q.dep, bloodshot.ms(160))) }
+        }
+        let w = 11.0 * u
+        let _ = bloodshot.draw_panel_spec(mut v, "peer$i", ui.Rect.new(p.x - w * 0.5, p.y - w * 0.5, w, w), bloodshot.PanelSpec {
+            fill: bloodshot.mix_color(GROUND, WHITE, sent), border: SOFT, border_w: 1.5
+        })
+    }
+    for i in 0..n {
+        let p = r.pieces[i]
+        if t < p.dep { continue }
+        // It speeds up all the way into its slot, and stops dead.
+        let w = bloodshot.ramp(t, p.dep, p.land - p.dep)
+        let u = w * w
+        let k = 1.0 - u
+        let x = k * k * p.sx + 2.0 * u * k * p.cx + u * u * p.x
+        let y = k * k * p.sy + 2.0 * u * k * p.cy + u * u * p.y
+        let hot = bloodshot.flash(t, p.land, bloodshot.ms(260))
+        box(mut v, "p$i", x - size * 0.5, y - size * 0.5, size, size, bloodshot.mix_color(RED, WHITE, hot * 0.75))
+    }
+    rise(mut v, mut stage, "h1", "ONE FILE.", 64.0, 92.0, 78.0, ANTON, WHITE, t, 2.5)
+    rise(mut v, mut stage, "h2", "CUT TO PIECES.", 64.0, 180.0, 78.0, ANTON, WHITE, t, 4.0)
+    rise(mut v, mut stage, "h3", "FROM EVERYONE.", 64.0, 268.0, 78.0, ANTON, RED, t, 5.5)
+    let a = bloodshot.ramp(t, at(2.5), bloodshot.ms(200))
+    say(mut v, mut stage, "count", "$done", 64.0 + r.mono * 16.0 * (if done < 10 { 2.0 } else if done < 100 { 1.0 } else { 0.0 }), 396.0, 16.0, MONO, fade(WHITE, a))
+    say(mut v, mut stage, "of", "of $n pieces, each one checked by its hash", 64.0 + r.mono * 16.0 * 4.0, 396.0, 16.0, MONO, fade(SOFT, a))
+}
+
+/// The logo at rest, or on its way there: `u` goes from the swarm's drop to the lockup.
+priv fn lockup(r: Launch, t: u64, letters_on: f64, u: f32, bump: f32, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let h = (DROP_H + (CAP - DROP_H) * u) * bump
+    let w = h * 316.0 / 451.0
+    let cx = DROP_X + (LOCKUP_X + CAP * 0.35 - DROP_X) * u
+    let cy = DROP_TOP + DROP_H * 0.5 + (LOCKUP_Y + CAP * 0.5 - DROP_TOP - DROP_H * 0.5) * u
+    stage.image(DROP, ui.Rect.new(cx - w * 0.5, cy - h * 0.5, w, h), 1.0)
+    let name = "BLOODTORRENT"
+    for i in 0..name.len {
+        let p = bloodshot.snap_window(t, at(letters_on + 0.03 * i.to_f64()), bloodshot.ms(380))
+        if p > 0.0 {
+            bloodshot.draw_masked_rise_spec(mut v, mut stage, "l$i", name[i..i + 1], bloodshot.MaskedRiseSpec {
+                x: LOCKUP_X + CAP * 0.9 + r.title[i], y: r.title_y, size_pt: r.title_pt, face: ANTON, ink: RED, progress: p, lift_pt: r.title_pt * 1.25
+            })
+        }
+    }
+}
+
+priv fn reveal(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let up = 1.0 - bloodshot.curve_window(t, at(HIT), bloodshot.ms(1500), bloodshot.Ease.CircOut)
+    stage.image(DITHER, ui.Rect.new(0.0, 540.0 * up, 960.0, 540.0), 0.85)
+    let out = bloodshot.curve_window(t, at(HIT + 0.35), bloodshot.ms(300), bloodshot.Ease.exit())
+    if out < 1.0 {
+        stage.bleed_begin(v)
+        say(mut v, mut stage, "h1", "ONE FILE.", 64.0 - 560.0 * out, 92.0, 78.0, ANTON, WHITE)
+        say(mut v, mut stage, "h2", "CUT TO PIECES.", 64.0 - 560.0 * out, 180.0, 78.0, ANTON, WHITE)
+        say(mut v, mut stage, "h3", "FROM EVERYONE.", 64.0 - 560.0 * out, 268.0, 78.0, ANTON, RED)
+        stage.bleed_end(v)
+    }
+    let kick = 1.0 + 0.09 * bloodshot.flash(t, at(HIT), bloodshot.ms(420))
+    lockup(r, t, HIT + 0.95, bloodshot.whip_window(t, at(HIT + 0.5), bloodshot.ms(600)), kick, mut v, mut stage)
+    rise(mut v, mut stage, "tag", "a BitTorrent client written in Blood.", 80.0, 318.0, 24.0, MONO, WHITE, t, HIT + 1.75)
+}
+
+/// 128 squares, one for each MiB, in two rows.
+priv fn lane(mut v: ui.View<bloodshot.PreviewMsg>, key: str, y: f32, u: f64, ink: ui.Color) {
+    let full = std.f64.max(0.0, std.f64.min(u, 1.0)) * 128.0
+    for i in 0..128 {
+        let x = 64.0 + 13.0 * (i / 2).to_f32()
+        box(mut v, "$key$i", x, y + 13.0 * (i % 2).to_f32(), 11.4, 11.4, if i.to_f64() + 0.5 <= full { ink } else { EMPTY })
+    }
+}
+
+priv fn clock_text(s: f64) -> str {
+    let c = (s * 100.0 + 0.5).to_u64()
+    "${c / 100}.${(c / 10) % 10}${c % 10} s"
+}
+
+priv fn race(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "rt", "128 MiB FROM 4 PEERS.", 64.0, 34.0, 60.0, ANTON, WHITE, t, RACE)
+    let slow = t >= at(SLOW)
+    let s = bloodshot.secs(t).to_f64()
+    let run = if slow { (s - SLOW) / SLOWER } else { s - REAL }
+    let a = bloodshot.ramp(t, at(RACE + 0.25), bloodshot.ms(150))
+    say(mut v, mut stage, "speed", if slow { "again, 6× slower." } else { "in real time." }, 64.0, 118.0, 20.0, MONO, fade(if slow { WHITE } else { RED_TEXT }, a))
+    let names: [str; 2] = ["bloodtorrent", "rqbit"]
+    let ends: [f64; 2] = [OURS_S, RQBIT_S]
+    let inks: [ui.Color; 2] = [RED, STEEL]
+    for k in 0..2 {
+        let y = 182.0 + 108.0 * k.to_f32()
+        say(mut v, mut stage, "n$k", names[k], 64.0, y + 14.0, 20.0, MONO, fade(if k == 0 { RED_TEXT } else { SOFT }, a))
+        let now = std.f64.max(0.0, std.f64.min(run, ends[k]))
+        let label = clock_text(now)
+        let over = run >= ends[k]
+        say(mut v, mut stage, "c$k", label, 896.0 - r.mono * 26.0 * label.len.to_f32(), y + 6.0, 26.0, BOLD, fade(if over { WHITE } else { DIM }, a))
+        lane(mut v, "lane$k", y + 44.0, run / ends[k], inks[k])
+    }
+    stamp(mut v, mut stage, "win", "2.76× FASTER", r.stamp_race, 64.0, 412.0, 36.0, t, 16.5)
+    let b = bloodshot.ramp(t, at(16.7), bloodshot.ms(180))
+    let bx = 64.0 + r.stamp_race + 26.0
+    say(mut v, mut stage, "job", "at downloading and verifying.", bx, 415.0, 20.0, MONO, fade(WHITE, b))
+    say(mut v, mut stage, "how", "over loopback, medians of ten.", bx, 442.0, 14.0, MONO, fade(SOFT, b))
+    say(mut v, mut stage, "rfoot", "Blood 0.0.21, rqbit 9.1.0, AMD Ryzen 7 9800X3D. one square is 1 MiB.", 64.0, 498.0, 13.0, MONO, fade(DIM, a))
+}
+
+priv fn memory(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "mt", "PEAK MEMORY.", 64.0, 34.0, 60.0, ANTON, WHITE, t, MEMORY)
+    let a = bloodshot.ramp(t, at(MEMORY + 0.25), bloodshot.ms(150))
+    say(mut v, mut stage, "ms", "the same downloads. one square is 1 MiB.", 64.0, 118.0, 20.0, MONO, fade(SOFT, a))
+    let names: [str; 3] = ["bloodtorrent", "rqbit", "libtorrent"]
+    let mibs: [f32; 3] = [OURS_MIB, RQBIT_MIB, LIBTORRENT_MIB]
+    let shown: [str; 3] = ["12.7 MiB", "18.0 MiB", "144 MiB"]
+    let start = MEMORY + 0.75
+    for k in 0..3 {
+        let x = 64.0 + 290.0 * k.to_f32()
+        let count = std.f32.ceil(mibs[k]).to_u64()
+        for i in 0..count {
+            // Everyone pours at the same rate. Some just need more.
+            let land = at(start + 0.0107 * i.to_f64() + 0.12)
+            let u = bloodshot.ramp(t, land - bloodshot.ms(150), bloodshot.ms(150))
+            if u <= 0.0 { continue }
+            let part = std.f32.min(1.0, mibs[k] - i.to_f32())
+            let px = x + 21.0 * (i % 12).to_f32()
+            let py = 440.0 - 21.0 * (i / 12 + 1).to_f32() - 60.0 * (1.0 - u * u)
+            box(mut v, "m${k}_$i", px, py, 18.6 * part, 18.6, fade(if k == 0 { RED } else { STEEL }, u * 2.0))
+        }
+        say(mut v, mut stage, "mn$k", names[k], x, 449.0, 18.0, MONO, fade(if k == 0 { RED_TEXT } else { SOFT }, a))
+        let full = at(start + 0.0107 * mibs[k].to_f64() + 0.12)
+        say(mut v, mut stage, "mv$k", shown[k], x, 473.0, 24.0, BOLD, fade(WHITE, bloodshot.ramp(t, full, bloodshot.ms(80))))
+    }
+    stamp(mut v, mut stage, "less", "11.3× LESS", r.stamp_memory, 64.0, 274.0, 36.0, t, 20.5)
+    say(mut v, mut stage, "than", "than libtorrent.", 64.0, 336.0, 20.0, MONO, fade(WHITE, bloodshot.ramp(t, at(20.7), bloodshot.ms(180))))
+}
+
+priv fn wall(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    for i in 0..r.words.len() {
+        let w = r.words[i]
+        let lit = bloodshot.ramp(t, w.on, bloodshot.ms(40))
+        let next = if i + 1 < r.words.len() { r.words[i + 1].on } else { at(TERMINAL) }
+        let cool = bloodshot.ramp(t, next, bloodshot.ms(120))
+        let ink = bloodshot.mix_color(EMPTY, bloodshot.mix_color(RED, WHITE, cool), lit)
+        say(mut v, mut stage, "w$i", w.text, w.x, w.y, w.pt, ANTON, ink)
+    }
+}
+
+priv fn terminal(r: Launch, t: u64, held: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "tt", "LIVES IN YOUR TERMINAL.", 64.0, 20.0, 46.0, ANTON, WHITE, t, TERMINAL)
+    let note = "real session, local swarm, 6× speed"
+    let units = bloodshot.utf8_codepoint_count(note).to_f32()
+    say(mut v, mut stage, "tn", note, 896.0 - units * r.mono * 13.0, 47.0, 13.0, MONO, fade(SOFT, bloodshot.ramp(t, at(TERMINAL + 0.3), bloodshot.ms(200))))
+    let cw: f32 = 832.0 / 112.0
+    let ch: f32 = 15.6
+    let up = 1.0 - bloodshot.snap_window(t, at(TERMINAL), bloodshot.ms(500))
+    let x0: f32 = 64.0
+    let y0: f32 = 92.0 + 70.0 * up
+    let k = std.num.min((bloodshot.ramp(held, at(TERMINAL), at(END - TERMINAL)) * r.snaps.len().to_f32()).to_u64(), r.snaps.len() - 1)
+    let snap = r.snaps[k]
+    let _ = bloodshot.draw_panel_spec(mut v, "tui", ui.Rect.new(x0 - 6.0, y0 - 6.0, 844.0, ch * 27.0 + 12.0), bloodshot.PanelSpec {
+        fill: ui.Color.srgb(8u8, 11u8, 15u8, 1.0), border: ui.Color.srgb(58u8, 58u8, 58u8, 1.0), border_w: 1.0
+    })
+    for i in 0..snap.blocks.len() {
+        let b = snap.blocks[i]
+        box(mut v, "b$i", x0 + b.x * cw, y0 + b.y * ch, b.w * cw, b.h * ch, b.ink)
+    }
+    let pt = cw / r.mono
+    for i in 0..snap.runs.len() {
+        let q = snap.runs[i]
+        say(mut v, mut stage, "t$i", q.text, x0 + q.col * cw, y0 + q.row * ch + (ch - pt * 1.2308) * 0.5, pt, q.face, q.ink)
+    }
+}
+
+priv fn ending(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    stage.image(DITHER, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 0.85)
+    lockup(r, t, END - 1.0, 1.0, 1.0 + 0.12 * bloodshot.flash(t, at(END), bloodshot.ms(420)), mut v, mut stage)
+    let url = "github.com/gmarsh0218/bloodtorrent"
+    rise(mut v, mut stage, "url", url, 80.0, 318.0, 24.0, MONO, WHITE, t, END + 0.5)
+    rise(mut v, mut stage, "ex", "an experiment.", 80.0, 366.0, 16.0, MONO, RED_TEXT, t, END + 1.25)
+    rise(mut v, mut stage, "ex2", "Blood is pre-alpha. do not trust it with hostile input.", 80.0 + r.mono * 16.0 * 15.0, 366.0, 16.0, MONO, SOFT, t, END + 1.25)
+    // The cursor is back, ready for the next one.
+    let s = bloodshot.secs(t).to_f64() - END - 1.0
+    if s >= 0.0 && (s - std.f64.floor(s)) < 0.5 {
+        // In a layer, since images are drawn over plain boxes.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+        box(mut v, "cursor", 80.0 + r.mono * 24.0 * (url.len.to_f32() + 0.4), 321.0, r.mono * 24.0, 25.0, RED)
+        stage.layer_end(v)
+    }
+}
+
+impl bloodshot.Painter for Launch {
+    fn draw(r: Launch, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        // Text that changes is held for a whole frame, or the shutter would blend two readings.
+        let held = bloodshot.frame_to_ns(sample.frame, 60u32)
+        let root = v.style(ui.Style { bg: .Some(GROUND) })
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if t < at(HIT) {
+                if t < at(ENTER + 0.4) { typing(r, held, mut v, mut stage) }
+                if t >= at(ENTER) { swarm(r, t, held, mut v, mut stage) }
+            } else if t < at(RACE) {
+                reveal(r, t, mut v, mut stage)
+            } else if t < at(MEMORY) {
+                race(r, held, mut v, mut stage)
+            } else if t < at(WALL) {
+                memory(r, t, mut v, mut stage)
+            } else if t < at(TERMINAL) {
+                wall(r, t, mut v, mut stage)
+            } else if t < at(END) {
+                terminal(r, t, held, mut v, mut stage)
+            } else {
+                ending(r, t, mut v, mut stage)
+            }
+        }
+    }
+}
+
+// ── Sound ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Bars are two seconds long. Bar 5 is the hit, 7 the race, 10 memory, 12 the words, 15 (and a half) the end.
+priv fn soundtrack(pieces: [Piece]) -> audio.Buffer {
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), at(LENGTH))
+    let kit = audio.Rack.braun_kit()
+    let foley = audio.Rack.hardware_foley()
+    let sub = audio.Rack.warm_analog_sub()
+    let glass = audio.Rack.glass_fm_pluck()
+    sc.sidechain_pump_db(-5.0)
+
+    // Keys, a paste and Enter.
+    for i in 0..15 {
+        sc.cue_ns(foley, .FoleyTick, at(0.17 + 0.0467 * i.to_f64() + 0.012 * noise(i, 8).to_f64()), -15.0 - 5.0 * noise(i, 9), 3.0 * noise(i, 10), -0.25)
+    }
+    sc.cue_ns(foley, .FoleyLock, at(PASTE), -9.0, 0.0, 0.0)
+    sc.cue_ns(foley, .FoleyThock, at(ENTER), -4.0, -2.0, -0.3)
+    sc.cue_ns(foley, .FoleySwoosh, at(ENTER + 0.05), -12.0, 0.0, 0.0)
+
+    // Pieces: at most one note for each 32nd, climbing as the drop fills.
+    let scale: [f32; 5] = [0.0, 3.0, 5.0, 7.0, 10.0]
+    let last: u64 = 0
+    let n = pieces.len
+    for i in 0..n - 1 {
+        let p = pieces[i]
+        if p.land == last { continue }
+        last = p.land
+        let step = i * 14 / n
+        let hop = (noise(i, 12) * 2.99).to_u64()
+        let deg = step + hop
+        sc.modal_hit(audio.ModalSpec {
+            at_ns: p.land, midi: 62.0 + 12.0 * (deg / 5).to_f32() + scale[deg % 5]
+            vel: 0.34 + 0.26 * i.to_f32() / n.to_f32(), pan: (noise(i, 13) - 0.35) * 0.9
+            material: audio.ModalMaterial.Wood, bright: 0.45 + 0.4 * i.to_f32() / n.to_f32()
+        })
+    }
+    sc.drums(kit, .Kick, 2u32, 2u32, "x.......x.......", "5.......5.......")
+    sc.drums(kit, .Kick, 3u32, 3u32, "x...x...x...x...", "6...5...6...5...")
+    sc.drums(kit, .Kick, 4u32, 4u32, "x...x...x.......", "7...6...7.......")
+    sc.drums(kit, .ClosedHat, 3u32, 3u32, "..x...x...x...x.", "..3...3...3...4.")
+    sc.drums(kit, .ClosedHat, 4u32, 4u32, "x.x.x.x.xxx.....", "4.3.4.3.445.....")
+    sc.bass(sub, 2u32, 3u32, "1~~~~~~~~~~~~~~~", "5...............", 1, 0.0)
+    sc.bass(sub, 4u32, 4u32, "3~~~~~~~4~~.....", "6.......6.......", 1, 0.0)
+    sc.riser_ns(audio.Rack.tension_riser(), at(5.5), at(7.45), -11.0)
+
+    // The last piece, after a breath of silence.
+    sc.boom(audio.BoomSpec { at_ns: at(HIT), midi: 26.0, vel: 1.0, decay_ms: 1300.0 })
+    sc.cue_ns(foley, .FoleyLock, at(HIT), -3.0, -5.0, 0.0)
+    sc.glass_chord_ns(glass, at(HIT), audio.Chord.open_studio(audio.Key.d_minor(), 1, 4), 0.62, 1.0, 1.0, 4.0, 14.0)
+    sc.cue_ns(foley, .FoleySwoosh, at(HIT + 0.62), -9.0, -3.0, -0.2)
+    sc.reese(sub, 5u32, 6u32, "1~~~~~~~~~~~~~~~", "2...............", 1, 0.0, audio.ReeseTone {})
+    sc.drums(kit, .Kick, 6u32, 6u32, "x.....x...x.....", "7.....5...6.....")
+    sc.drums(kit, .Clap, 6u32, 6u32, "............x.xx", "............5.45")
+    sc.pluck(glass, 5u32, 6u32, "....5.8.7...5.3.", "....5.4.4...4.3.", 4)
+
+    // The groove, from the race to the end.
+    sc.drums(kit, .Kick, 7u32, 7u32, "x...............", "8...............")
+    sc.drums(kit, .Kick, 8u32, 9u32, "x...x...x...x...", "9...8...9...8...")
+    // Memory opens on half the drums, and fills up with the squares.
+    sc.drums(kit, .Kick, 10u32, 10u32, "x.......x.....x.", "9.......8.....6.")
+    sc.drums(kit, .Kick, 11u32, 14u32, "x...x...x...x...", "9...8...9...8...")
+    sc.drums(kit, .Clap, 8u32, 9u32, "....x.......x...", "....7.......7...")
+    sc.drums(kit, .Clap, 11u32, 11u32, "....x.......x.xx", "....7.......7.56")
+    // A clap under every word on the wall.
+    sc.drums(kit, .Clap, 12u32, 12u32, "x.x.x.x.x.x.x.x.", "4.4.5.5.6.6.7.7.")
+    sc.drums(kit, .Clap, 13u32, 13u32, "x.x.x.......x...", "7.8.9.......7...")
+    sc.drums(kit, .Clap, 14u32, 14u32, "....x.......x...", "....7.......7...")
+    sc.drums(kit, .ClosedHat, 8u32, 9u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
+    sc.drums(kit, .ClosedHat, 10u32, 10u32, "..x...x...x...x.", "..4...4...4...4.")
+    sc.drums(kit, .ClosedHat, 11u32, 14u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
+    let low: [(u32, str); 7] = [(8u32, "1..1..1.1..3..1."), (9u32, "6..6..6.4..4..5."), (10u32, "1~~~....1~~....."), (11u32, "1..1..1.1..3..5."),
+        (12u32, "6..6..6.6..6..6."), (13u32, "4..4..4.1..1..1."), (14u32, "1..1..1.6..4..5.")]
+    for (bar, line) in low { sc.bass(sub, bar, bar, line, "8..6..7.8..6..7.", 1, 0.0) }
+    sc.pluck(glass, 8u32, 9u32, "1.5.8.5.3.7.5.8.", "4.3.5.3.4.3.4.3.", 4)
+    sc.pluck(glass, 11u32, 11u32, "1.5.8.5.3.7.5.8.", "4.3.5.3.4.3.4.3.", 4)
+    sc.pluck(glass, 13u32, 14u32, "8.5.a.8.7.5.8.3.", "5.3.5.3.4.3.5.3.", 4)
+    sc.drums(kit, .Kick, 15u32, 15u32, "x...x...........", "8...7...........")
+    sc.drums(kit, .Clap, 15u32, 15u32, "....x.xx........", "....6.56........")
+    sc.drums(kit, .ClosedHat, 15u32, 15u32, "x.xxx.xx........", "4.254.45........")
+    sc.bass(sub, 15u32, 15u32, "1..1..1.........", "7..5..6.........", 1, 0.0)
+    sc.pluck(glass, 15u32, 15u32, "1.5.8.5.........", "4.3.5.4.........", 4)
+    // Ready, set: three ticks, then two finishes in life and in the replay.
+    for i in 0..3 { sc.cue_ns(foley, .FoleyTick, at(REAL - 0.75 + 0.25 * i.to_f64()), -6.0, 4.0, 0.0) }
+    sc.cue_ns(foley, .FoleyThock, at(REAL + OURS_S), -3.0, 4.0, -0.2)
+    sc.cue_ns(foley, .FoleyThock, at(REAL + RQBIT_S), -9.0, -4.0, 0.2)
+    sc.cue_ns(foley, .FoleyThock, at(SLOW + OURS_S * SLOWER), -3.0, 4.0, -0.2)
+    sc.cue_ns(foley, .FoleyThock, at(SLOW + RQBIT_S * SLOWER), -9.0, -4.0, 0.2)
+    sc.cue_ns(foley, .FoleyLock, at(16.5), -2.0, -2.0, 0.0)
+    // Squares pouring, thinning out once only libtorrent is left.
+    for i in 0..48 {
+        sc.cue_ns(foley, .FoleyTick, at(MEMORY + 0.87 + 0.0321 * i.to_f64()), if i < 5 { -10.0 } else { -17.0 }, 5.0 - 0.1 * i.to_f32(), -0.5 + i.to_f32() / 48.0)
+    }
+    sc.cue_ns(foley, .FoleyLock, at(20.5), -2.0, -2.0, -0.2)
+    for i in 0..10 { sc.cue_ns(foley, .FoleySwitch, at(WALL + 0.25 * i.to_f64()), -8.0, (i % 4).to_f32(), if i % 2 == 0 { -0.3 } else { 0.3 }) }
+    sc.cue_ns(foley, .FoleySwoosh, at(TERMINAL), -9.0, 0.0, 0.0)
+    sc.riser_ns(audio.Rack.tension_riser(), at(27.0), at(END), -13.0)
+
+    sc.boom(audio.BoomSpec { at_ns: at(END), midi: 26.0, vel: 1.0, decay_ms: 1800.0 })
+    sc.glass_chord_ns(glass, at(END), audio.Chord.open_studio(audio.Key.d_minor(), 1, 4), 0.66, 1.0, 1.0, 4.0, 14.0)
+    sc.glass_chord_ns(glass, at(END + 1.0), audio.Chord.open_studio(audio.Key.d_minor(), 1, 5), 0.34, 1.0, 1.0, 4.0, 30.0)
+    sc.tail_fade(at(LENGTH - 1.6))
+    sc.bounce(audio.KitBank.empty())
+}
+
+// ── The scene ───────────────────────────────────────────────────────────────────────────────────
+
+pub fn launch_scene() -> bloodshot.Scene<Launch> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let anton = "assets/fonts/anton.ttf"
+    let mono = "assets/fonts/openmono-kinky-400.ttf"
+    let bold = "assets/fonts/openmono-brand-700.ttf"
+    if !bloodshot.register_font_file(anton, ANTON) || !bloodshot.register_font_file(mono, MONO) || !bloodshot.register_font_file(bold, BOLD) {
+        fail bloodshot.Error { kind: bloodshot.ErrorKind.Io, detail: "cannot load the fonts in assets/fonts" }
+    }
+    let peers = build_peers()
+    let mono_em = bloodshot.exact_advance("0", 100.0, MONO) / 100.0
+    let pieces = build_pieces(peers, 80.0 + mono_em * 16.0 * (2.5 + (TYPED.len + LINK.len).to_f32()))
+    let seq = bloodshot.Seq.new()
+    let beats: [(str, f64); 10] = [("Prompt", 0.0), ("Enter", ENTER), ("Swarm", 2.5), ("Hit", HIT), ("Race", RACE), ("Replay", SLOW), ("Memory", MEMORY), ("Words", WALL), ("Terminal", TERMINAL), ("End", END)]
+    for (name, s) in beats {
+        seq.seek(at(s))
+        let _ = seq.beat(name)
+    }
+    seq.seek(at(LENGTH))
+    let path = "target/bloodtorrent_launch.wav"
+    bloodshot.write_wav_i16(path, soundtrack(pieces))?
+
+    // Size the name so that its capitals are as tall as the drop.
+    let probe = bloodshot.TypeBox.measure(100.0, ANTON)
+    let title_pt = CAP / probe.cap * 100.0
+    let tb = bloodshot.TypeBox.measure(title_pt, ANTON)
+    bloodshot.Scene<Launch> {
+        title: "BloodTorrent", duration_ns: at(LENGTH), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Launch {
+            pieces, peers
+            title: bloodshot.exact_char_offsets("BLOODTORRENT", title_pt, ANTON)
+            title_pt
+            title_y: LOCKUP_Y + CAP * 0.5 - tb.cap_mid_rel
+            words: build_words()
+            snaps: load_session("$ASSETS/session.txt")?
+            stamp_race: bloodshot.exact_advance("2.76× FASTER", 36.0, BOLD) + 36.0 * 0.6
+            stamp_memory: bloodshot.exact_advance("11.3× LESS", 36.0, BOLD) + 36.0 * 0.6
+            mono: mono_em
+        }
+        fonts: [
+            bloodshot.FontSpec { slot: ANTON, spec: anton }
+            bloodshot.FontSpec { slot: MONO, spec: mono }
+            bloodshot.FontSpec { slot: BOLD, spec: bold }
+        ]
+        images: [
+            bloodshot.ImageSpec { slot: DROP, path: "$ASSETS/drop.png" }
+            bloodshot.ImageSpec { slot: DITHER, path: "$ASSETS/dither.png" }
+        ]
+        cuts: [at(HIT), at(RACE), at(SLOW), at(MEMORY), at(WALL), at(TERMINAL), at(END)]
+        auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(launch_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("BloodTorrent: ${e.detail}"); 1u8 }
+        }
+    }
+}
