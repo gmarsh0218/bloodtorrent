@@ -29,10 +29,16 @@ priv const RACE: f64 = 12.0
 priv const REAL: f64 = 13.0
 priv const SLOW: f64 = 14.0
 priv const MEMORY: f64 = 18.0
-priv const WALL: f64 = 22.0
-priv const TERMINAL: f64 = 25.0
-priv const END: f64 = 29.0
-priv const LENGTH: f64 = 34.0
+priv const FAR: f64 = 22.0
+priv const FAR_GO: f64 = 23.0
+priv const WALL: f64 = 28.0
+priv const WALL_2: f64 = 30.5
+priv const LOOKUP: f64 = 32.0
+priv const REPAIR: f64 = 36.0
+priv const SNEAK: f64 = 40.0
+priv const TERMINAL: f64 = 44.0
+priv const END: f64 = 48.0
+priv const LENGTH: f64 = 53.0
 
 // ── Measured with Blood 0.0.21: benchmarks/results/0.0.21/loopback.csv, 4 peers, medians of ten ─
 priv const OURS_S: f64 = 0.1468
@@ -40,6 +46,9 @@ priv const RQBIT_S: f64 = 0.4055
 priv const OURS_MIB: f32 = 12.68
 priv const RQBIT_MIB: f32 = 17.95
 priv const LIBTORRENT_MIB: f32 = 143.6
+// wan.csv, the 100 ms, 0.5% loss, 2 Gbit/s profile with 64 peers. Also medians of ten.
+priv const FAR_OURS_S: f64 = 3.3891
+priv const FAR_RQBIT_S: f64 = 3.3694
 /// The replay runs this many times slower than life.
 priv const SLOWER: f64 = 6.0
 
@@ -82,6 +91,10 @@ pub struct Launch {
     snaps: Vec<Snap>
     stamp_race: f32
     stamp_memory: f32
+    stamp_tie: f32
+    stamp_found: f32
+    stamp_fetched: f32
+    stamp_refused: f32
     mono: f32
 }
 
@@ -165,13 +178,17 @@ priv fn build_pieces(peers: [Peer], cursor_x: f32) -> Vec<Piece> {
 }
 
 priv fn build_words() -> Vec<Word> needs { bloodshot.TextHost } {
-    let rows: [[str; 3]; 4] = [["MAGNETS", "DHT", "PEX"], ["V1", "V2", "HYBRID"], ["ENCRYPTED", "uTP", ""], ["WEB SEEDS", "RESUME", ""]]
+    // Two walls of four rows. A word lights up every half beat.
+    let rows: [[str; 3]; 8] = [["MAGNETS", "DHT", "PEX"], ["V1", "V2", "HYBRID"], ["ENCRYPTED", "uTP", ""], ["WEB SEEDS", "RESUME", ""],
+        ["IPV6", "TRACKERS", ""], ["PORT MAPPING", "", ""], ["LAN DISCOVERY", "", ""], ["BANDWIDTH LIMITS", "", ""]]
     let words: Vec<Word> = []
     let width: f32 = 752.0
     let y: f32 = 34.0
     let k: u64 = 0
-    for r in 0..4 {
-        let line = "${rows[r][0]} ${rows[r][1]}"
+    for r in 0..8 {
+        if r == 4 { y = 28.0 }
+        let line = rows[r][0].clone()
+        if rows[r][1].len > 0 { line = "$line ${rows[r][1]}" }
         if rows[r][2].len > 0 { line = "$line ${rows[r][2]}" }
         let pt = std.f32.floor(width / bloodshot.exact_advance(line, 100.0, ANTON) * 100.0)
         let tb = bloodshot.TypeBox.measure(pt, ANTON)
@@ -448,9 +465,205 @@ priv fn memory(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stag
     say(mut v, mut stage, "than", "than libtorrent.", 64.0, 336.0, 20.0, MONO, fade(WHITE, bloodshot.ramp(t, at(20.7), bloodshot.ms(180))))
 }
 
+/// The same race over a bad network, in real time. A square is one of 128 pieces.
+priv fn far(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "ft", "NOW MAKE THE NETWORK BAD.", 64.0, 34.0, 60.0, ANTON, WHITE, t, FAR)
+    let a = bloodshot.ramp(t, at(FAR + 0.25), bloodshot.ms(150))
+    say(mut v, mut stage, "fs", "64 peers, 100 ms away, losing 1 packet in 200 each way.", 64.0, 118.0, 20.0, MONO, fade(WHITE, a))
+    let names: [str; 2] = ["bloodtorrent", "rqbit"]
+    let ends: [f64; 2] = [FAR_OURS_S, FAR_RQBIT_S]
+    let run = std.f64.max(0.0, bloodshot.secs(t).to_f64() - FAR_GO)
+    for k in 0..2 {
+        let x = 64.0 + 456.0 * k.to_f32()
+        let over = run >= ends[k]
+        let label = clock_text(std.f64.min(run, ends[k]))
+        say(mut v, mut stage, "fn$k", names[k], x, 169.0, 18.0, MONO, fade(if k == 0 { RED_TEXT } else { SOFT }, a))
+        say(mut v, mut stage, "fc$k", label, x + 374.0 - r.mono * 24.0 * label.len.to_f32(), 162.0, 24.0, BOLD, fade(if over { WHITE } else { DIM }, a))
+        // Nothing can arrive before the first few round trips.
+        let full = if over { 128.0 } else { std.f64.max(0.0, (run - 0.3) / (ends[k] - 0.3)) * 128.0 }
+        for i in 0..128 {
+            // Pieces come from everywhere, so they fill in no particular order.
+            let mix = (i * 37 + 11 + 18 * k) & 127
+            let order = ((mix ^ (mix >> 3)) * 29) & 127
+            let ink = if order.to_f64() + 0.5 <= full { if k == 0 { RED } else { STEEL } } else { EMPTY }
+            box(mut v, "f${k}_$i", x + 23.5 * (i % 16).to_f32(), 200.0 + 23.5 * (i / 16).to_f32(), 21.0, 21.0, ink)
+        }
+    }
+    stamp(mut v, mut stage, "tie", "A TIE", r.stamp_tie, 64.0, 416.0, 36.0, t, FAR + 4.5)
+    let b = bloodshot.ramp(t, at(FAR + 4.7), bloodshot.ms(180))
+    let bx = 64.0 + r.stamp_tie + 26.0
+    say(mut v, mut stage, "fj", "3.39 s against 3.37 s. call it even.", bx, 419.0, 20.0, MONO, fade(WHITE, b))
+    say(mut v, mut stage, "fh", "downloading and verifying 32 MiB, medians of ten.", bx, 446.0, 14.0, MONO, fade(SOFT, b))
+    say(mut v, mut stage, "ff", "in real time. emulated network, Blood 0.0.21, rqbit 9.1.0. one square is a piece.", 64.0, 498.0, 13.0, MONO, fade(DIM, a))
+}
+
+/// Small dots from one point to another, drawn up to `u`.
+priv fn dots(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x0: f32, y0: f32, x1: f32, y1: f32, u: f32, ink: ui.Color) {
+    if u <= 0.0 || ink.a <= 0.01 { return }
+    let len = std.f32.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))
+    let n = (len / 16.0).to_u64()
+    for i in 1..n {
+        let w = i.to_f32() / n.to_f32()
+        if w <= u { box(mut v, "$key$i", x0 + (x1 - x0) * w - 1.5, y0 + (y1 - y0) * w - 1.5, 3.0, 3.0, ink) }
+    }
+}
+
+/// Where the DHT node number `k` of round `q` sits: each round halves the distance to the hash.
+priv fn node_at(q: u64, k: u64) -> (f32, f32) {
+    let dist: [f32; 4] = [500.0, 260.0, 135.0, 62.0]
+    let open: [f32; 4] = [112.0, 88.0, 62.0, 44.0]
+    (832.0 - dist[q] + 34.0 * (noise(q * 3 + k, 21) - 0.5), 312.0 + open[q] * (k.to_f32() - 1.0) + 24.0 * (noise(q * 3 + k, 22) - 0.5))
+}
+
+/// The DHT, laid out by distance: bt on the left, the hash on the right. Drawn, not recorded.
+priv fn lookup(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "lt", "NO TRACKER? ASK AROUND.", 64.0, 34.0, 60.0, ANTON, WHITE, t, LOOKUP)
+    let a = bloodshot.ramp(t, at(LOOKUP + 0.25), bloodshot.ms(150))
+    say(mut v, mut stage, "ls", "the DHT: every answer names nodes closer to the hash.", 64.0, 118.0, 20.0, MONO, fade(SOFT, a))
+    let bx: f32 = 96.0
+    let by: f32 = 312.0
+    let hx: f32 = 832.0
+    let hy: f32 = 312.0
+    // Everyone else.
+    for i in 0..90 {
+        let x = 150.0 + 48.0 * (i % 15).to_f32() + 26.0 * (noise(i, 23) - 0.5)
+        let y = 184.0 + 51.0 * (i / 15).to_f32() + 32.0 * (noise(i, 24) - 0.5)
+        let clear = (x - hx).abs() > 34.0 || (y - hy).abs() > 34.0
+        let on = bloodshot.ramp(t, at(LOOKUP + 0.15) + bloodshot.ms((x * 0.5).to_u64()), bloodshot.ms(120))
+        if clear && on > 0.0 { box(mut v, "o$i", x - 3.5, y - 3.5, 7.0, 7.0, fade(ui.Color.srgb(58u8, 58u8, 58u8, 1.0), on)) }
+    }
+    for q in 0..4 {
+        let ask = at(LOOKUP + 1.0 + 0.5 * q.to_f64())
+        for k in 0..3 {
+            let (x, y) = node_at(q, k)
+            // They are known from the answers to the round before.
+            let known = if q == 0 { bloodshot.ramp(t, at(LOOKUP + 0.6), bloodshot.ms(100)) } else { bloodshot.ramp(t, ask - bloodshot.ms(120), bloodshot.ms(100)) }
+            let out = bloodshot.ramp(t, ask, bloodshot.ms(190))
+            let old = bloodshot.ramp(t, ask + bloodshot.ms(500), bloodshot.ms(250))
+            dots(mut v, "d${q}_${k}_", bx, by, x, y, out, fade(WHITE, 0.85 - 0.85 * old))
+            if known > 0.0 {
+                let _ = bloodshot.draw_panel_spec(mut v, "k${q}_$k", ui.Rect.new(x - 7.0, y - 7.0, 14.0, 14.0), bloodshot.PanelSpec {
+                    fill: bloodshot.mix_color(GROUND, WHITE, if out >= 1.0 { 1.0 } else { 0.0 }), border: fade(WHITE, known), border_w: 1.5
+                })
+            }
+            let back = bloodshot.ramp(t, ask + bloodshot.ms(200), bloodshot.ms(180))
+            if back > 0.0 && back < 1.0 && q < 3 { box(mut v, "a${q}_$k", x + (bx - x) * back - 4.0, y + (by - y) * back - 4.0, 8.0, 8.0, WHITE) }
+        }
+    }
+    // The last round knows who has the file.
+    for i in 0..12 {
+        let (x, y) = node_at(3, i % 3)
+        let go = at(LOOKUP + 2.72) + bloodshot.ms(i / 3 * 40)
+        let w = bloodshot.ramp(t, go, bloodshot.ms(230))
+        if w > 0.0 && w < 1.0 { box(mut v, "h$i", x + (bx - x) * w - 5.0, y + (by - y) * w - 5.0, 10.0, 10.0, RAW) }
+    }
+    let got = bloodshot.ramp(t, at(LOOKUP + 3.0), bloodshot.ms(110))
+    if got > 0.0 {
+        for i in 0..12 { box(mut v, "g$i", 76.0 + 14.0 * (i % 3).to_f32(), 340.0 + 14.0 * (i / 3).to_f32(), 12.0, 12.0, fade(RED, got)) }
+    }
+    box(mut v, "bt", bx - 11.0, by - 11.0, 22.0, 22.0, fade(RED, a))
+    say(mut v, mut stage, "btn", "bt", bx - r.mono * 18.0, by - 42.0, 18.0, MONO, fade(RED_TEXT, a))
+    let _ = bloodshot.draw_panel_spec(mut v, "hash", ui.Rect.new(hx - 13.0, hy - 13.0, 26.0, 26.0), bloodshot.PanelSpec { fill: GROUND, border: fade(RED, a), border_w: 3.0 })
+    say(mut v, mut stage, "hn", "8a7dd2ed", hx + 13.0 - r.mono * 16.0 * 5.5, hy + 108.0, 16.0, MONO, fade(RED_TEXT, a))
+    dots(mut v, "hl", hx, hy + 14.0, hx, hy + 106.0, 1.0, fade(RED_TEXT, a * 0.7))
+    stamp(mut v, mut stage, "found", "PEERS FOUND", r.stamp_found, 64.0, 462.0, 36.0, t, LOOKUP + 3.0)
+    say(mut v, mut stage, "lf", "a magnet link is all it needs.", 64.0 + r.stamp_found + 26.0, 473.0, 20.0, MONO, fade(WHITE, bloodshot.ramp(t, at(LOOKUP + 3.2), bloodshot.ms(180))))
+}
+
+/// The pieces that were damaged in the recorded run.
+priv const BROKEN: [u64; 3] = [41, 97, 158]
+
+/// A real download of 204 pieces with one byte changed in each of three, given to bt again.
+priv fn repair(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "bt", "BREAK 3 PIECES OF 204.", 64.0, 34.0, 60.0, ANTON, WHITE, t, REPAIR)
+    let a = bloodshot.ramp(t, at(REPAIR + 0.75), bloodshot.ms(150))
+    say(mut v, mut stage, "bs", "run bt again. it checks the file, and fetches what broke.", 64.0, 118.0, 20.0, MONO, fade(SOFT, a))
+    let step: f32 = 24.5
+    let size: f32 = 21.8
+    let y0: f32 = 180.0
+    let scan = bloodshot.ramp(t, at(REPAIR + 1.0), bloodshot.ms(750))
+    for i in 0..204 {
+        let x = 64.0 + step * (i % 34).to_f32()
+        let y = y0 + step * (i / 34).to_f32()
+        let hit: u64 = 3
+        for b in 0..3 { if BROKEN[b] == i { hit = b } }
+        // The check runs over the columns, and leaves what is good as it was.
+        let lit = std.f32.max(0.0, 1.0 - (scan * 36.0 - (i % 34).to_f32() - 0.5).abs() * 0.5)
+        let glow = if scan > 0.0 && scan < 1.0 { lit * 0.55 } else { 0.0 }
+        if hit == 3 {
+            box(mut v, "r$i", x, y, size, size, bloodshot.mix_color(RED, WHITE, glow))
+            continue
+        }
+        let broke = at(REPAIR + 0.25 + 0.125 * hit.to_f64())
+        let land = at(REPAIR + 2.0 + 0.125 * hit.to_f64())
+        if t < broke || t >= land {
+            box(mut v, "r$i", x, y, size, size, RED)
+            continue
+        }
+        let found = scan * 36.0 > (i % 34).to_f32() + 0.5
+        let _ = bloodshot.draw_panel_spec(mut v, "r$i", ui.Rect.new(x, y, size, size), bloodshot.PanelSpec {
+            fill: GROUND, border: if found { WHITE } else { STEEL }, border_w: if found { 2.0 } else { 1.0 }
+        })
+        // Four shards drop out of the hole.
+        let fall = bloodshot.ramp(t, broke, bloodshot.ms(420))
+        if fall < 1.0 {
+            for c in 0..4 {
+                let side = if c % 2 == 0 { -1.0 } else { 1.0 }
+                box(mut v, "c${i}_$c", x + 5.0 * (c % 2).to_f32() * 2.0 + side * 16.0 * fall, y + 10.0 * (c / 2).to_f32() - 12.0 * fall + 90.0 * fall * fall, 9.0, 9.0, fade(RAW, 1.0 - fall))
+            }
+        }
+        let w = bloodshot.ramp(t, land - bloodshot.ms(300), bloodshot.ms(300))
+        if w > 0.0 { box(mut v, "in$i", x + 160.0 * (1.0 - w), y + 330.0 * (1.0 - w * w), size, size, RAW) }
+    }
+    let one: f32 = if t >= at(REPAIR + 1.75) { 1.0 } else { 0.0 }
+    let two: f32 = if t >= at(REPAIR + 2.25) { 1.0 } else { 0.0 }
+    say(mut v, mut stage, "b1", "98%  201/204 pieces", 64.0, 338.0, 20.0, MONO, fade(if two > 0.0 { DIM } else { WHITE }, one))
+    say(mut v, mut stage, "b2", "seeding  204/204 pieces", 64.0, 364.0, 20.0, MONO, fade(WHITE, two))
+    stamp(mut v, mut stage, "fetched", "3 FETCHED, NOT 204", r.stamp_fetched, 64.0, 420.0, 36.0, t, REPAIR + 2.5)
+    say(mut v, mut stage, "bf", "from a real run: a 50 MiB file, one byte changed in each of three pieces.", 64.0, 498.0, 13.0, MONO, fade(DIM, a))
+}
+
+priv const SNEAKED: str = "    let keys = std.sys.Fs.read_text(\"/home/you/.ssh/id_ed25519\")"
+
+/// A file read, slipped into the bencode parser, and what the compiler said about it.
+priv fn sneak(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    rise(mut v, mut stage, "st", "SNEAK A FILE READ INTO THE PARSER.", 64.0, 34.0, 54.0, ANTON, WHITE, t, SNEAK)
+    let a = bloodshot.ramp(t, at(SNEAK + 0.25), bloodshot.ms(150))
+    let pt: f32 = 15.0
+    let adv = r.mono * pt
+    let _ = bloodshot.draw_panel_spec(mut v, "code", ui.Rect.new(64.0, 126.0, 832.0, 252.0), bloodshot.PanelSpec {
+        fill: fade(ui.Color.srgb(16u8, 16u8, 16u8, 1.0), a), border: fade(ui.Color.srgb(58u8, 58u8, 58u8, 1.0), a), border_w: 1.0
+    })
+    let caught = t >= at(SNEAK + 2.0)
+    let x = 84.0 + adv * 4.0
+    say(mut v, mut stage, "cp", "pkg/bencode/bencode.blood", 84.0, 142.0, 13.0, MONO, fade(DIM, a))
+    say(mut v, mut stage, "c39", "39", 84.0, 170.0, pt, MONO, fade(DIM, a))
+    say(mut v, mut stage, "c39t", "pub fn decode(src: [u8], limits: DecodeLimits) -> Doc fails { DecodeError } {", x, 170.0, pt, MONO, fade(SOFT, a))
+    say(mut v, mut stage, "c40", "40", 84.0, 194.0, pt, MONO, fade(if caught { RED_TEXT } else { DIM }, a))
+    let n = (bloodshot.ramp(t, at(SNEAK + 0.5), bloodshot.ms(900)) * SNEAKED.len.to_f32()).to_u64()
+    if n > 0 { say(mut v, mut stage, "c40t", SNEAKED[0..n], x, 194.0, pt, MONO, if caught { RED_TEXT } else { WHITE }) }
+    if t < at(SNEAK + 1.5) { box(mut v, "cc", x + adv * n.to_f32(), 194.0, adv, 17.0, fade(RED, a)) }
+    if t >= at(SNEAK + 1.5) {
+        say(mut v, mut stage, "e0", "$", 84.0, 246.0, pt, MONO, DIM)
+        say(mut v, mut stage, "e0t", "blood check", 84.0 + adv * 2.0, 246.0, pt, MONO, WHITE)
+    }
+    if caught {
+        say(mut v, mut stage, "e1", "[check] rejected service_wiring: this call needs `std.sys.Fs`,", 84.0, 278.0, pt, MONO, RED_TEXT)
+        say(mut v, mut stage, "e2", "which the enclosing definition does not hold", 84.0, 302.0, pt, MONO, RED_TEXT)
+        say(mut v, mut stage, "e3", "error: 1 definition(s) refused", 84.0, 334.0, pt, BOLD, RED_TEXT)
+    }
+    stamp(mut v, mut stage, "ref", "REFUSED", r.stamp_refused, 64.0, 416.0, 36.0, t, SNEAK + 2.5)
+    let b = bloodshot.ramp(t, at(SNEAK + 2.7), bloodshot.ms(180))
+    let bx = 64.0 + r.stamp_refused + 26.0
+    say(mut v, mut stage, "s1", "in Blood, a function that can touch your files", bx, 413.0, 18.0, MONO, fade(WHITE, b))
+    say(mut v, mut stage, "s2", "has to say so in its signature.", bx, 438.0, 18.0, MONO, fade(WHITE, b))
+    say(mut v, mut stage, "sf", "real compiler output, Blood 0.0.21. shortened.", 64.0, 498.0, 13.0, MONO, fade(DIM, a))
+}
+
 priv fn wall(r: Launch, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
     for i in 0..r.words.len() {
         let w = r.words[i]
+        if (w.on >= at(WALL_2)) != (t >= at(WALL_2)) { continue }
         let lit = bloodshot.ramp(t, w.on, bloodshot.ms(40))
         let next = if i + 1 < r.words.len() { r.words[i + 1].on } else { at(TERMINAL) }
         let cool = bloodshot.ramp(t, next, bloodshot.ms(120))
@@ -516,10 +729,18 @@ impl bloodshot.Painter for Launch {
                 reveal(r, t, mut v, mut stage)
             } else if t < at(MEMORY) {
                 race(r, held, mut v, mut stage)
-            } else if t < at(WALL) {
+            } else if t < at(FAR) {
                 memory(r, t, mut v, mut stage)
-            } else if t < at(TERMINAL) {
+            } else if t < at(WALL) {
+                far(r, held, mut v, mut stage)
+            } else if t < at(LOOKUP) {
                 wall(r, t, mut v, mut stage)
+            } else if t < at(REPAIR) {
+                lookup(r, t, mut v, mut stage)
+            } else if t < at(SNEAK) {
+                repair(r, t, mut v, mut stage)
+            } else if t < at(TERMINAL) {
+                sneak(r, held, mut v, mut stage)
             } else if t < at(END) {
                 terminal(r, t, held, mut v, mut stage)
             } else {
@@ -531,7 +752,8 @@ impl bloodshot.Painter for Launch {
 
 // ── Sound ───────────────────────────────────────────────────────────────────────────────────────
 
-/// Bars are two seconds long. Bar 5 is the hit, 7 the race, 10 memory, 12 the words, 15 (and a half) the end.
+/// Bars are two seconds long. Bar 5 is the hit, 7 the race, 10 memory, 12 the bad network,
+/// 15 the words, 17 the lookup, 19 the repair, 21 the refusal, 23 the terminal, 25 the end.
 priv fn soundtrack(pieces: [Piece]) -> audio.Buffer {
     let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), at(LENGTH))
     let kit = audio.Rack.braun_kit()
@@ -589,27 +811,49 @@ priv fn soundtrack(pieces: [Piece]) -> audio.Buffer {
     sc.drums(kit, .Kick, 8u32, 9u32, "x...x...x...x...", "9...8...9...8...")
     // Memory opens on half the drums, and fills up with the squares.
     sc.drums(kit, .Kick, 10u32, 10u32, "x.......x.....x.", "9.......8.....6.")
-    sc.drums(kit, .Kick, 11u32, 14u32, "x...x...x...x...", "9...8...9...8...")
+    sc.drums(kit, .Kick, 11u32, 11u32, "x...x...x...x...", "9...8...9...8...")
+    // The bad network has almost no drums: the clock runs over a drone.
+    sc.drums(kit, .Kick, 12u32, 12u32, "x...............", "9...............")
+    sc.drums(kit, .Kick, 13u32, 13u32, "x.......x.......", "6.......6.......")
+    sc.drums(kit, .Kick, 14u32, 14u32, "x...x.......x.xx", "7...9.......6.78")
+    sc.drums(kit, .Kick, 15u32, 18u32, "x...x...x...x...", "9...8...9...8...")
+    sc.drums(kit, .Kick, 19u32, 19u32, "x.xxx...x.......", "9.678...8.......")
+    sc.drums(kit, .Kick, 20u32, 20u32, "x...x...x...x...", "8...9...8...8...")
+    sc.drums(kit, .Kick, 22u32, 22u32, "....x.....x.x.xx", "....9.....5.6.78")
+    sc.drums(kit, .Kick, 23u32, 23u32, "x...x...x...x...", "9...8...9...8...")
+    sc.drums(kit, .Kick, 24u32, 24u32, "x...x...x.......", "9...8...8.......")
     sc.drums(kit, .Clap, 8u32, 9u32, "....x.......x...", "....7.......7...")
     sc.drums(kit, .Clap, 11u32, 11u32, "....x.......x.xx", "....7.......7.56")
-    // A clap under every word on the wall.
-    sc.drums(kit, .Clap, 12u32, 12u32, "x.x.x.x.x.x.x.x.", "4.4.5.5.6.6.7.7.")
-    sc.drums(kit, .Clap, 13u32, 13u32, "x.x.x.......x...", "7.8.9.......7...")
-    sc.drums(kit, .Clap, 14u32, 14u32, "....x.......x...", "....7.......7...")
+    // A clap under every word on the walls.
+    sc.drums(kit, .Clap, 15u32, 15u32, "x.x.x.x.x.x.x.x.", "4.4.5.5.6.6.7.7.")
+    sc.drums(kit, .Clap, 16u32, 16u32, "x.x.x.x.x.x.x...", "7.8.5.5.6.7.9...")
+    sc.drums(kit, .Clap, 17u32, 18u32, "....x.......x...", "....7.......7...")
+    sc.drums(kit, .Clap, 20u32, 20u32, "....x.......x...", "....7.......7...")
+    sc.drums(kit, .Clap, 22u32, 22u32, "....x...........", "....9...........")
+    sc.drums(kit, .Clap, 23u32, 23u32, "....x.......x...", "....7.......7...")
+    sc.drums(kit, .Clap, 24u32, 24u32, "....x.....x.xx..", "....7.....5.56..")
     sc.drums(kit, .ClosedHat, 8u32, 9u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
     sc.drums(kit, .ClosedHat, 10u32, 10u32, "..x...x...x...x.", "..4...4...4...4.")
-    sc.drums(kit, .ClosedHat, 11u32, 14u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
-    let low: [(u32, str); 7] = [(8u32, "1..1..1.1..3..1."), (9u32, "6..6..6.4..4..5."), (10u32, "1~~~....1~~....."), (11u32, "1..1..1.1..3..5."),
-        (12u32, "6..6..6.6..6..6."), (13u32, "4..4..4.1..1..1."), (14u32, "1..1..1.6..4..5.")]
+    sc.drums(kit, .ClosedHat, 11u32, 11u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
+    sc.drums(kit, .ClosedHat, 13u32, 13u32, "..x...x...x...x.", "..3...3...3...3.")
+    sc.drums(kit, .ClosedHat, 15u32, 18u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
+    sc.drums(kit, .ClosedHat, 20u32, 20u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
+    sc.drums(kit, .ClosedHat, 23u32, 23u32, "x.xxx.xxx.xxx.xx", "4.254.254.254.25")
+    sc.drums(kit, .ClosedHat, 24u32, 24u32, "x.xxx.xxx.xx....", "4.254.254.25....")
+    let low: [(u32, str); 12] = [(8u32, "1..1..1.1..3..1."), (9u32, "6..6..6.4..4..5."), (10u32, "1~~~....1~~....."), (11u32, "1..1..1.1..3..5."),
+        (15u32, "6..6..6.6..6..6."), (16u32, "4..4..4.4..5..5."), (17u32, "1..1..1.1..3..1."), (18u32, "6..6..6.4..4..5."), (19u32, "1~~~....1~~....."),
+        (20u32, "4..4..4.5..5..5."), (23u32, "1..1..1.6..4..5."), (24u32, "1..1..1.1.......")]
     for (bar, line) in low { sc.bass(sub, bar, bar, line, "8..6..7.8..6..7.", 1, 0.0) }
+    sc.reese(sub, 12u32, 14u32, "1~~~~~~~~~~~~~~~", "1...............", 1, 0.0, audio.ReeseTone {})
+    sc.reese(sub, 21u32, 21u32, "1~~~~~~~~~~~~~~~", "1...............", 1, 0.0, audio.ReeseTone {})
     sc.pluck(glass, 8u32, 9u32, "1.5.8.5.3.7.5.8.", "4.3.5.3.4.3.4.3.", 4)
     sc.pluck(glass, 11u32, 11u32, "1.5.8.5.3.7.5.8.", "4.3.5.3.4.3.4.3.", 4)
-    sc.pluck(glass, 13u32, 14u32, "8.5.a.8.7.5.8.3.", "5.3.5.3.4.3.5.3.", 4)
-    sc.drums(kit, .Kick, 15u32, 15u32, "x...x...........", "8...7...........")
-    sc.drums(kit, .Clap, 15u32, 15u32, "....x.xx........", "....6.56........")
-    sc.drums(kit, .ClosedHat, 15u32, 15u32, "x.xxx.xx........", "4.254.45........")
-    sc.bass(sub, 15u32, 15u32, "1..1..1.........", "7..5..6.........", 1, 0.0)
-    sc.pluck(glass, 15u32, 15u32, "1.5.8.5.........", "4.3.5.4.........", 4)
+    // A call and its answer, one step higher in each round of the lookup.
+    sc.pluck(glass, 17u32, 17u32, "........1.5.3.7.", "........5.4.5.4.", 4)
+    sc.pluck(glass, 18u32, 18u32, "5.8.7.a.8.5.3.5.", "5.4.6.5.6.3.4.3.", 4)
+    sc.pluck(glass, 20u32, 20u32, "8.5.a.8.7.5.8.3.", "5.3.5.3.4.3.5.3.", 4)
+    sc.pluck(glass, 23u32, 23u32, "8.5.a.8.7.5.8.3.", "5.3.5.3.4.3.5.3.", 4)
+    sc.pluck(glass, 24u32, 24u32, "8.5.a.8.7.5.....", "5.3.5.3.4.3.....", 4)
     // Ready, set: three ticks, then two finishes in life and in the replay.
     for i in 0..3 { sc.cue_ns(foley, .FoleyTick, at(REAL - 0.75 + 0.25 * i.to_f64()), -6.0, 4.0, 0.0) }
     sc.cue_ns(foley, .FoleyThock, at(REAL + OURS_S), -3.0, 4.0, -0.2)
@@ -622,9 +866,32 @@ priv fn soundtrack(pieces: [Piece]) -> audio.Buffer {
         sc.cue_ns(foley, .FoleyTick, at(MEMORY + 0.87 + 0.0321 * i.to_f64()), if i < 5 { -10.0 } else { -17.0 }, 5.0 - 0.1 * i.to_f32(), -0.5 + i.to_f32() / 48.0)
     }
     sc.cue_ns(foley, .FoleyLock, at(20.5), -2.0, -2.0, -0.2)
-    for i in 0..10 { sc.cue_ns(foley, .FoleySwitch, at(WALL + 0.25 * i.to_f64()), -8.0, (i % 4).to_f32(), if i % 2 == 0 { -0.3 } else { 0.3 }) }
+    // The bad network: pieces trickle in, then both finish at once.
+    for i in 0..3 { sc.cue_ns(foley, .FoleyTick, at(FAR_GO - 0.75 + 0.25 * i.to_f64()), -6.0, 4.0, 0.0) }
+    for i in 0..44 {
+        let s = FAR_GO + 0.35 + (FAR_OURS_S - 0.5) * (i.to_f64() + noise(i, 31).to_f64()) / 44.0
+        sc.cue_ns(foley, .FoleyTick, at(s), -16.0 - 4.0 * noise(i, 32), 5.0 * noise(i, 33), if i % 2 == 0 { -0.5 } else { 0.5 })
+    }
+    sc.cue_ns(foley, .FoleyThock, at(FAR_GO + FAR_RQBIT_S), -5.0, -4.0, 0.3)
+    sc.cue_ns(foley, .FoleyThock, at(FAR_GO + FAR_OURS_S), -4.0, 4.0, -0.3)
+    sc.cue_ns(foley, .FoleyLock, at(FAR + 4.5), -2.0, -2.0, 0.0)
+    // Questions go out on the beat.
+    for q in 0..4 { sc.cue_ns(foley, .FoleySwoosh, at(LOOKUP + 1.0 + 0.5 * q.to_f64()), -17.0, 2.0 * q.to_f32(), -0.4 + 0.25 * q.to_f32()) }
+    sc.cue_ns(foley, .FoleyLock, at(LOOKUP + 3.0), -2.0, -2.0, -0.2)
+    for i in 0..3 {
+        sc.cue_ns(foley, .FoleyThock, at(REPAIR + 0.25 + 0.125 * i.to_f64()), -5.0, -5.0 - i.to_f32(), -0.3 + 0.3 * i.to_f32())
+        sc.cue_ns(foley, .FoleyThock, at(REPAIR + 2.0 + 0.125 * i.to_f64()), -4.0, 3.0 + 2.0 * i.to_f32(), -0.3 + 0.3 * i.to_f32())
+    }
+    sc.cue_ns(foley, .FoleySwoosh, at(REPAIR + 1.0), -12.0, 3.0, 0.0)
+    sc.cue_ns(foley, .FoleyLock, at(REPAIR + 2.5), -2.0, -2.0, 0.0)
+    // Typing where it should not.
+    for i in 0..22 { sc.cue_ns(foley, .FoleyTick, at(SNEAK + 0.52 + 0.041 * i.to_f64() + 0.012 * noise(i, 41).to_f64()), -12.0 - 5.0 * noise(i, 42), 3.0 * noise(i, 43), -0.2) }
+    sc.cue_ns(foley, .FoleyThock, at(SNEAK + 1.5), -5.0, -2.0, -0.2)
+    sc.cue_ns(foley, .FoleySwitch, at(SNEAK + 2.0), -4.0, -4.0, 0.0)
+    sc.cue_ns(foley, .FoleyLock, at(SNEAK + 2.5), -1.0, -4.0, 0.0)
+    for i in 0..15 { sc.cue_ns(foley, .FoleySwitch, at(WALL + 0.25 * i.to_f64()), -8.0, (i % 4).to_f32(), if i % 2 == 0 { -0.3 } else { 0.3 }) }
     sc.cue_ns(foley, .FoleySwoosh, at(TERMINAL), -9.0, 0.0, 0.0)
-    sc.riser_ns(audio.Rack.tension_riser(), at(27.0), at(END), -13.0)
+    sc.riser_ns(audio.Rack.tension_riser(), at(46.0), at(END), -13.0)
 
     sc.boom(audio.BoomSpec { at_ns: at(END), midi: 26.0, vel: 1.0, decay_ms: 1800.0 })
     sc.cue_ns(foley, .FoleyLock, at(END), -3.0, -5.0, 0.0)
@@ -647,7 +914,7 @@ pub fn launch_scene() -> bloodshot.Scene<Launch> needs { std.sys.Fs, bloodshot.T
     let mono_em = bloodshot.exact_advance("0", 100.0, MONO) / 100.0
     let pieces = build_pieces(peers, 80.0 + mono_em * 16.0 * (2.5 + (TYPED.len + LINK.len).to_f32()))
     let seq = bloodshot.Seq.new()
-    let beats: [(str, f64); 10] = [("Prompt", 0.0), ("Enter", ENTER), ("Swarm", 2.5), ("Hit", HIT), ("Race", RACE), ("Replay", SLOW), ("Memory", MEMORY), ("Words", WALL), ("Terminal", TERMINAL), ("End", END)]
+    let beats: [(str, f64); 14] = [("Prompt", 0.0), ("Enter", ENTER), ("Swarm", 2.5), ("Hit", HIT), ("Race", RACE), ("Replay", SLOW), ("Memory", MEMORY), ("Far", FAR), ("Words", WALL), ("Lookup", LOOKUP), ("Repair", REPAIR), ("Sneak", SNEAK), ("Terminal", TERMINAL), ("End", END)]
     for (name, s) in beats {
         seq.seek(at(s))
         let _ = seq.beat(name)
@@ -672,6 +939,10 @@ pub fn launch_scene() -> bloodshot.Scene<Launch> needs { std.sys.Fs, bloodshot.T
             snaps: load_session("$ASSETS/session.txt")?
             stamp_race: bloodshot.exact_advance("2.76× FASTER", 36.0, BOLD) + 36.0 * 0.6
             stamp_memory: bloodshot.exact_advance("11.3× LESS", 36.0, BOLD) + 36.0 * 0.6
+            stamp_tie: bloodshot.exact_advance("A TIE", 36.0, BOLD) + 36.0 * 0.6
+            stamp_found: bloodshot.exact_advance("PEERS FOUND", 36.0, BOLD) + 36.0 * 0.6
+            stamp_fetched: bloodshot.exact_advance("3 FETCHED, NOT 204", 36.0, BOLD) + 36.0 * 0.6
+            stamp_refused: bloodshot.exact_advance("REFUSED", 36.0, BOLD) + 36.0 * 0.6
             mono: mono_em
         }
         fonts: [
@@ -683,7 +954,7 @@ pub fn launch_scene() -> bloodshot.Scene<Launch> needs { std.sys.Fs, bloodshot.T
             bloodshot.ImageSpec { slot: DROP, path: "$ASSETS/drop.png" }
             bloodshot.ImageSpec { slot: DITHER, path: "$ASSETS/dither.png" }
         ]
-        cuts: [at(HIT), at(RACE), at(SLOW), at(MEMORY), at(WALL), at(TERMINAL), at(END)]
+        cuts: [at(HIT), at(RACE), at(SLOW), at(MEMORY), at(FAR), at(WALL), at(WALL_2), at(LOOKUP), at(REPAIR), at(SNEAK), at(TERMINAL), at(END)]
         auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
     }
 }
