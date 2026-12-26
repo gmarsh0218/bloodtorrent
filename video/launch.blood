@@ -12,6 +12,7 @@ priv const SOFT: ui.Color = ui.Color.srgb(162u8, 162u8, 162u8, 1.0)
 priv const DIM: ui.Color = ui.Color.srgb(137u8, 137u8, 137u8, 1.0)
 priv const STEEL: ui.Color = ui.Color.srgb(140u8, 140u8, 140u8, 1.0)
 priv const EMPTY: ui.Color = ui.Color.srgb(33u8, 33u8, 33u8, 1.0)
+priv const RAW: ui.Color = ui.Color.srgb(138u8, 68u8, 80u8, 1.0)
 priv const ANTON: u8 = 16u8
 priv const MONO: u8 = 17u8
 priv const BOLD: u8 = 18u8
@@ -318,17 +319,22 @@ priv fn swarm(r: Launch, t: u64, held: u64, mut v: ui.View<bloodshot.PreviewMsg>
             fill: bloodshot.mix_color(GROUND, WHITE, sent), border: SOFT, border_w: 1.5
         })
     }
-    for i in 0..n {
-        let p = r.pieces[i]
-        if t < p.dep { continue }
-        // It speeds up all the way into its slot, and stops dead.
-        let w = bloodshot.ramp(t, p.dep, p.land - p.dep)
-        let u = w * w
-        let k = 1.0 - u
-        let x = k * k * p.sx + 2.0 * u * k * p.cx + u * u * p.x
-        let y = k * k * p.sy + 2.0 * u * k * p.cy + u * u * p.y
-        let hot = bloodshot.flash(t, p.land, bloodshot.ms(260))
-        box(mut v, "p$i", x - size * 0.5, y - size * 0.5, size, size, bloodshot.mix_color(RED, WHITE, hot * 0.75))
+    // Pieces fly behind the ones in place, muted, and turn red once they are checked. Red ones in
+    // flight would flash too often for WCAG 2.3.1. The cursor and the last piece fly alone.
+    for landed in [false, true] {
+        for i in 0..n {
+            let p = r.pieces[i]
+            if t < p.dep || (t >= p.land) != landed { continue }
+            // It speeds up all the way into its slot, and stops dead.
+            let w = bloodshot.ramp(t, p.dep, p.land - p.dep)
+            let u = w * w
+            let k = 1.0 - u
+            let x = k * k * p.sx + 2.0 * u * k * p.cx + u * u * p.x
+            let y = k * k * p.sy + 2.0 * u * k * p.cy + u * u * p.y
+            let alone = i == 0 || i == n - 1
+            let ink = if alone { RED } else { bloodshot.mix_color(RAW, RED, bloodshot.ramp(t, p.land, bloodshot.ms(70))) }
+            box(mut v, "p$i", x - size * 0.5, y - size * 0.5, size, size, ink)
+        }
     }
     rise(mut v, mut stage, "h1", "ONE FILE.", 64.0, 92.0, 78.0, ANTON, WHITE, t, 2.5)
     rise(mut v, mut stage, "h2", "CUT TO PIECES.", 64.0, 180.0, 78.0, ANTON, WHITE, t, 4.0)
@@ -621,6 +627,7 @@ priv fn soundtrack(pieces: [Piece]) -> audio.Buffer {
     sc.riser_ns(audio.Rack.tension_riser(), at(27.0), at(END), -13.0)
 
     sc.boom(audio.BoomSpec { at_ns: at(END), midi: 26.0, vel: 1.0, decay_ms: 1800.0 })
+    sc.cue_ns(foley, .FoleyLock, at(END), -3.0, -5.0, 0.0)
     sc.glass_chord_ns(glass, at(END), audio.Chord.open_studio(audio.Key.d_minor(), 1, 4), 0.66, 1.0, 1.0, 4.0, 14.0)
     sc.glass_chord_ns(glass, at(END + 1.0), audio.Chord.open_studio(audio.Key.d_minor(), 1, 5), 0.34, 1.0, 1.0, 4.0, 30.0)
     sc.tail_fade(at(LENGTH - 1.6))
